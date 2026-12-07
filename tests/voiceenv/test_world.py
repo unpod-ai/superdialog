@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from superdialog.voiceenv.world import (
+    World,
     compute_db_diff,
     get_dict_hash,
     normalize_for_comparison,
@@ -199,3 +200,109 @@ def test_diff_reports_reordered_ordinary_list() -> None:
     expected = {"t": {"r": {"seats": ["a", "b"]}}}
     actual = {"t": {"r": {"seats": ["b", "a"]}}}
     assert compute_db_diff(expected, actual)["tables_modified"]["t"]
+
+
+# --- grade A world -----------------------------------------------------------
+
+
+def _cancel(params: dict[str, Any], db: dict[str, Any], call_index: int) -> dict:
+    db["reservations"][params["pnr"]]["status"] = "cancelled"
+    return {"ok": True, "call_index": call_index}
+
+
+def _lookup(params: dict[str, Any], db: dict[str, Any], call_index: int) -> dict:
+    return db["reservations"][params["pnr"]]
+
+
+def _world() -> World:
+    handlers = {("post", "/cancel"): _cancel, ("GET", "/reservation"): _lookup}
+    return World.from_fixture(FIXTURE, handlers)
+
+
+async def _call(world: World, method: str, url: str, body: Any = None) -> Any:
+    return await world.http(method=method, url=url, headers={}, body=body, timeout=5.0)
+
+
+async def test_post_routes_to_handler_and_records_state_change() -> None:
+    world = _world()
+    before = get_dict_hash(world.db)
+    status, result = await _call(
+        world, "POST", "https://api.example.com/cancel", {"pnr": PNR}
+    )
+    assert (status, result) == (200, {"ok": True, "call_index": 0})
+    assert _reservation(world.db)["status"] == "cancelled"
+    [call] = world.calls
+    assert call.call_index == 0
+    assert (call.method, call.path, call.params) == ("POST", "/cancel", {"pnr": PNR})
+    assert call.status == 200
+    assert call.state_before_hash == before
+    assert call.state_after_hash == get_dict_hash(world.db) != before
+
+
+async def test_get_uses_query_params_and_ignores_host() -> None:
+    world = _world()
+    status, result = await _call(world, "get", f"http://x/reservation?pnr={PNR}")
+    assert status == 200
+    assert result["confirmation_number"] == PNR
+    [call] = world.calls
+    assert call.params == {"pnr": PNR}
+    assert call.state_before_hash == call.state_after_hash
+
+
+async def test_call_index_increments_across_calls() -> None:
+    world = _world()
+    await _call(world, "GET", f"/reservation?pnr={PNR}")
+    status, result = await _call(world, "POST", "/cancel", {"pnr": PNR})
+    assert result["call_index"] == 1
+    assert [c.call_index for c in world.calls] == [0, 1]
+
+
+async def test_unknown_route_is_404_and_recorded() -> None:
+    world = _world()
+    status, result = await _call(world, "DELETE", "/cancel", {"pnr": PNR})
+    assert status == 404
+    assert "DELETE /cancel" in result["error"]
+    assert world.calls[0].status == 404
+
+
+async def test_handler_error_is_500_and_recorded() -> None:
+    world = _world()
+    status, result = await _call(world, "POST", "/cancel", {"pnr": "NOPE"})
+    assert status == 500
+    assert "KeyError" in result["error"]
+    call = world.calls[0]
+    assert call.status == 500
+    assert call.state_before_hash == call.state_after_hash
+
+
+async def test_missing_body_passes_empty_params() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _echo(params: dict[str, Any], db: dict[str, Any], i: int) -> dict:
+        seen.append(params)
+        return {}
+
+    world = World({}, {("POST", "/echo"): _echo})
+    assert await _call(world, "POST", "http://h/echo") == (200, {})
+    assert seen == [{}]
+
+
+def test_check_matches_expected_state(db: dict[str, Any]) -> None:
+    world = World(copy.deepcopy(db), {})
+    _reservation(db)["bookings"][0]["fare_paid"] = 312  # normalises equal
+    result = world.check(db)
+    assert (result.state, result.task_completion, result.diff) == (
+        "verified",
+        1,
+        None,
+    )
+
+
+async def test_check_mismatch_returns_diff(db: dict[str, Any]) -> None:
+    world = _world()
+    await _call(world, "POST", "/cancel", {"pnr": PNR})
+    result = world.check(db)
+    assert result.task_completion == 0
+    assert result.diff is not None
+    record = result.diff["tables_modified"]["reservations"]["records_modified"]
+    assert record[PNR]["fields_modified"]["status"]["actual"] == "cancelled"

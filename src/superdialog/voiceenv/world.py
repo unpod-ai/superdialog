@@ -1,9 +1,14 @@
-"""The episode world: state hashing and the table/record/field diff."""
+"""The episode world: state hashing, the state diff and the grade-A sandbox."""
 
 import hashlib
 import json
 import math
-from typing import Any
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
+
+from pydantic import BaseModel, ConfigDict
 
 # Ported from ServiceNow EVA (MIT) src/eva/utils/hash_utils.py@d52de21
 # Changes: hash_file/hash_directory dropped; get_dict_hash no longer skips a
@@ -176,3 +181,111 @@ def _compute_list_diff(
 
 
 # End of the EVA port.
+
+
+Handler = Callable[[dict[str, Any], dict[str, Any], int], dict[str, Any]]
+"""A tool handler: ``fn(params, db, call_index) -> result``; may mutate ``db``."""
+
+
+class TaskResult(BaseModel):
+    """The task check at the spec's verification grade."""
+
+    model_config = ConfigDict(frozen=True)
+
+    state: Literal["verified", "unavailable"]
+    task_completion: int | None
+    diff: dict[str, Any] | None = None
+
+
+class ToolCallRecord(BaseModel):
+    """One routed tool call with the world-state hash before and after it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    call_index: int
+    method: str
+    path: str
+    params: Any
+    state_before_hash: str
+    state_after_hash: str
+    status: int
+
+
+def check_state(expected: dict[str, Any], actual: dict[str, Any]) -> TaskResult:
+    """``task_completion`` 1 if the normalised states hash equal, else 0 + diff."""
+    if get_dict_hash(expected) == get_dict_hash(actual):
+        return TaskResult(state="verified", task_completion=1)
+    diff = compute_db_diff(expected, actual)
+    return TaskResult(state="verified", task_completion=0, diff=diff)
+
+
+class World:
+    """Grade-A sandbox: an in-memory DB that declared HTTP tools act on.
+
+    ``handlers`` maps ``(METHOD, path)`` to a :data:`Handler`. ``db`` is
+    mutated in place; ``calls`` records every routed call in order.
+    """
+
+    def __init__(
+        self, db: dict[str, Any], handlers: dict[tuple[str, str], Handler]
+    ) -> None:
+        self.db = db
+        self.calls: list[ToolCallRecord] = []
+        self._handlers = {(m.upper(), p): fn for (m, p), fn in handlers.items()}
+
+    @classmethod
+    def from_fixture(
+        cls, path: str | Path, handlers: dict[tuple[str, str], Handler]
+    ) -> "World":
+        """Load the initial DB from a fixture JSON file."""
+        return cls(json.loads(Path(path).read_text()), handlers)
+
+    async def http(
+        self,
+        *,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: Any,
+        timeout: float,
+    ) -> tuple[int, Any]:
+        """Route a call by method and URL path; the playbook ``HttpFn`` shape.
+
+        Host, headers and timeout are ignored. GET passes its query params to
+        the handler, other methods their JSON body. Returns 404 for an unknown
+        route and 500 if the handler raises.
+        """
+        method = method.upper()
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        if method == "GET":
+            params = dict(parse_qsl(parts.query, keep_blank_values=True))
+        else:
+            params = {} if body is None else body
+        before = get_dict_hash(self.db)
+        status, result = self._dispatch(method, path, params)
+        self.calls.append(
+            ToolCallRecord(
+                call_index=len(self.calls),
+                method=method,
+                path=path,
+                params=params,
+                state_before_hash=before,
+                state_after_hash=get_dict_hash(self.db),
+                status=status,
+            )
+        )
+        return status, result
+
+    def _dispatch(self, method: str, path: str, params: Any) -> tuple[int, Any]:
+        handler = self._handlers.get((method, path))
+        if handler is None:
+            return 404, {"error": f"no handler for {method} {path}"}
+        try:
+            return 200, handler(params, self.db, len(self.calls))
+        except Exception as exc:  # the handler's failure is the agent's 500
+            return 500, {"error": f"{type(exc).__name__}: {exc}"}
+
+    def check(self, expected: dict[str, Any]) -> TaskResult:
+        """Grade-A task check of the current DB against ``expected``."""
+        return check_state(expected, self.db)
