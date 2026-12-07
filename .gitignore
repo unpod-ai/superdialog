@@ -41,6 +41,7 @@ eval-out
 examples/datasets
 *.yaml
 !tests/fixtures/playbooks/*.yaml
+!src/superdialog/voiceenv/prompts/*.yaml
 *.sh
 
 # Live eval replays of real production calls. These carry the client's own
