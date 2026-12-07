@@ -48,7 +48,17 @@ def cmd_gen_dataset(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    """`superdialog eval run` — A/B evaluate a dataset and write a report."""
+    """`superdialog eval run` — A/B evaluate a dataset and write a report.
+
+    With ``--env`` it runs a VoiceEnv directory instead.
+    """
+    if getattr(args, "env", None):
+        from superdialog.eval.voiceenv_cli import cmd_env_run
+
+        return cmd_env_run(args)
+    missing = [f"--{n}" for n in ("playbook", "dataset", "out") if not getattr(args, n)]
+    if missing:
+        raise SystemExit(f"eval run: A/B mode needs {', '.join(missing)} (or --env)")
     load_dotenv()
     from superdialog.eval.dataset.models import EvalCase, EvalDataset
     from superdialog.eval.endpoints.in_process import (

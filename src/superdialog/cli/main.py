@@ -873,6 +873,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # -- eval subcommand group ----------------------------------------------
     from superdialog.eval.cli import cmd_bench, cmd_gen_dataset, cmd_run, cmd_serve
+    from superdialog.eval.voiceenv_cli import cmd_env_report
 
     eval_cmd = sub.add_parser("eval", help="A/B eval harness + legacy flow audit")
     eval_sub = eval_cmd.add_subparsers(dest="eval_cmd", required=True)
@@ -897,9 +898,15 @@ def _build_parser() -> argparse.ArgumentParser:
     gen_p.add_argument("--out", default=None)
     gen_p.set_defaults(fn=cmd_gen_dataset)
 
-    run_p = eval_sub.add_parser("run", help="A/B evaluate a dataset, write report")
-    run_p.add_argument("--playbook", required=True)
-    run_p.add_argument("--dataset", required=True)
+    run_p = eval_sub.add_parser(
+        "run", help="A/B evaluate a dataset, or run a VoiceEnv dir with --env"
+    )
+    run_p.add_argument(
+        "--env", default=None, help="VoiceEnv dir (env.yaml + scenarios/)"
+    )
+    run_p.add_argument("--run-id", default=None, help="VoiceEnv run id")
+    run_p.add_argument("--playbook", default=None, help="A/B mode (required)")
+    run_p.add_argument("--dataset", default=None, help="A/B mode (required)")
     run_p.add_argument("--modes", default="vanilla,playbook")
     run_p.add_argument("--agent-model", default="openai/gpt-4.1-mini")
     run_p.add_argument("--director-model", default=None)
@@ -910,8 +917,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--metrics", default="task_success,slot_accuracy,guardrail,efficiency"
     )
     run_p.add_argument("--repeats", type=int, default=1)
-    run_p.add_argument("--out", required=True)
+    run_p.add_argument("--out", default=None, help="A/B: required; VoiceEnv: runs dir")
     run_p.set_defaults(fn=cmd_run)
+
+    report_p = eval_sub.add_parser("report", help="Print a VoiceEnv run's report")
+    report_p.add_argument("run_id")
+    report_p.add_argument("--out", default=None, help="Runs dir (voiceenv-runs)")
+    report_p.set_defaults(fn=cmd_env_report)
 
     bench_p = eval_sub.add_parser(
         "bench", help="One shot: gen dataset (if missing) + A/B every --models entry"
