@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 
-import superdialog.voiceenv as voiceenv
+from superdialog import voiceenv
 
 ROOT = Path(voiceenv.__file__).parent
 ALLOWED = {ROOT / "adapters" / "superdialog.py"}
