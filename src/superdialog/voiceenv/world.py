@@ -5,10 +5,12 @@ import json
 import math
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, ConfigDict
+
+from .spec import WorldSpec
 
 # Ported from ServiceNow EVA (MIT) src/eva/utils/hash_utils.py@d52de21
 # Changes: hash_file/hash_directory dropped; get_dict_hash no longer skips a
@@ -289,3 +291,32 @@ class World:
     def check(self, expected: dict[str, Any]) -> TaskResult:
         """Grade-A task check of the current DB against ``expected``."""
         return check_state(expected, self.db)
+
+
+class SidecarVerifier(Protocol):
+    """Grade B: reads a real test backend's state once the call has ended."""
+
+    async def fetch_state(self) -> dict[str, Any]:
+        """Return the backend state, shaped like ``expected_final_state``."""
+        ...
+
+
+async def check_task(
+    spec: WorldSpec,
+    *,
+    world: World | None = None,
+    verifier: SidecarVerifier | None = None,
+) -> TaskResult:
+    """Check the task at the spec's grade: A world, B verifier, C unavailable.
+
+    A verifier error propagates: a backend outage is not an agent failure.
+    """
+    if spec.tools == "none" or spec.expected_final_state is None:
+        return TaskResult(state="unavailable", task_completion=None)
+    if spec.tools == "sandbox":
+        if world is None:
+            raise ValueError("a sandbox (grade A) check needs a World")
+        return world.check(spec.expected_final_state)
+    if verifier is None:
+        raise ValueError("a sidecar (grade B) check needs a SidecarVerifier")
+    return check_state(spec.expected_final_state, await verifier.fetch_state())
