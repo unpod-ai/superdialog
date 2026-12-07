@@ -101,6 +101,7 @@ class DialogMachine:
         barrier_timeout: float = 0.4,
         hold_timeout: float | None = None,
         settle_before_speak: bool = False,
+        http: Any = None,
     ) -> None:
         # Back-compat: the first param used to be `flow`; accept it by keyword.
         if source is None and flow is not None:
@@ -115,6 +116,7 @@ class DialogMachine:
                 barrier_timeout,
                 hold_timeout,
                 settle_before_speak,
+                http,
             )
             return
         # graph engine: a path string under engine="flow" loads via Flow.load.
@@ -132,6 +134,7 @@ class DialogMachine:
         barrier_timeout: float = 0.4,
         hold_timeout: float | None = None,
         settle_before_speak: bool = False,
+        http: Any = None,
     ) -> None:
         """Wire the Playbook backend lazily; build it on first turn/start."""
         if not (llm or director_llm):
@@ -145,6 +148,9 @@ class DialogMachine:
         self._barrier_timeout = barrier_timeout
         self._hold_timeout = hold_timeout
         self._settle_before_speak = settle_before_speak
+        # HTTP callable for declared tools; None means the production httpx one.
+        # Eval sandboxes (voiceenv) inject a fake to keep tool calls offline.
+        self._pb_http = http
         # Test seams: inject scripted Talker/Director so tests stay offline.
         self._talker_override: Any = None
         self._director_override: Any = None
@@ -268,7 +274,7 @@ class DialogMachine:
             "playbook": pb,
             "talker_llm": final_talker,
             "director_llm": final_director,
-            "http": httpx_http,
+            "http": self._pb_http or httpx_http,
             "python_tools": _python_tools_from(self._pb_tools),
             "barrier_timeout": self._barrier_timeout,
             "settle_before_speak": self._settle_before_speak,

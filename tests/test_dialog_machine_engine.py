@@ -117,3 +117,26 @@ def test_graph_only_methods_raise_in_playbook_mode(tmp_path) -> None:
     ):
         with pytest.raises(NotImplementedError, match="PlaybookAgent"):
             call()
+
+
+async def test_playbook_mode_uses_injected_http(tmp_path) -> None:
+    """An injected http callable reaches the tool executor (voiceenv sandbox)."""
+
+    async def fake_http(**_: object) -> tuple[int, object]:
+        return 200, {}
+
+    p = tmp_path / "play.yaml"
+    p.write_text(MINIMAL_YAML)
+    dm = DialogMachine(str(p), llm="openai/gpt-4o-mini", http=fake_http)
+    agent = dm._ensure_backend()
+    assert agent.runtime._executor._http is fake_http
+
+
+async def test_playbook_mode_defaults_to_httpx_http(tmp_path) -> None:
+    from superdialog.playbook import httpx_http
+
+    p = tmp_path / "play.yaml"
+    p.write_text(MINIMAL_YAML)
+    dm = DialogMachine(str(p), llm="openai/gpt-4o-mini")
+    agent = dm._ensure_backend()
+    assert agent.runtime._executor._http is httpx_http
