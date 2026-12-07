@@ -678,6 +678,13 @@ class DialogMachine:
         }
 
     @property
+    def event_log(self) -> Any:
+        """The Playbook engine's append-only EventLog; ``None`` for the graph."""
+        if self._engine != "playbook":
+            return None
+        return self._ensure_backend().event_log
+
+    @property
     def is_complete(self) -> bool:
         """True if the machine is at a final node."""
         if self._engine == "playbook":
