@@ -13,10 +13,18 @@ class OpenAICompatEndpoint:
     """
 
     def __init__(
-        self, base_url: str, model: str, session_id: str, client: Any = None
+        self,
+        base_url: str,
+        model: str,
+        session_id: str,
+        client: Any = None,
+        api_key: str | None = None,
     ) -> None:
         import httpx
 
+        # Bearer auth for servers that require it (e.g. supervoice's
+        # /v1/chat/completions); omitted entirely when no key is given.
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._model = model
         self._base_session = session_id
         self._session = session_id
@@ -26,6 +34,7 @@ class OpenAICompatEndpoint:
     async def _post(self, messages: list[dict[str, str]]) -> str:
         resp = await self._client.post(
             "/v1/chat/completions",
+            headers=self._headers,
             json={
                 "model": self._model,
                 "user": self._session,
