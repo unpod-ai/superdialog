@@ -10,8 +10,10 @@ from typing import Any
 
 import pytest
 
+from superdialog.voiceenv.spec import WorldSpec
 from superdialog.voiceenv.world import (
     World,
+    check_task,
     compute_db_diff,
     get_dict_hash,
     normalize_for_comparison,
@@ -306,3 +308,71 @@ async def test_check_mismatch_returns_diff(db: dict[str, Any]) -> None:
     assert result.diff is not None
     record = result.diff["tables_modified"]["reservations"]["records_modified"]
     assert record[PNR]["fields_modified"]["status"]["actual"] == "cancelled"
+
+
+# --- grading by verification grade ----------------------------------------
+
+
+class _Backend:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+
+    async def fetch_state(self) -> dict[str, Any]:
+        return self.state
+
+
+class _DownBackend:
+    async def fetch_state(self) -> dict[str, Any]:
+        raise ConnectionError("backend down")
+
+
+def _grade(tools: str, expected: dict[str, Any] | None = None) -> WorldSpec:
+    fixture = FIXTURE if tools == "sandbox" else None
+    return WorldSpec.model_validate(
+        {"tools": tools, "fixture": fixture, "expected_final_state": expected}
+    )
+
+
+async def test_grade_c_is_unavailable() -> None:
+    result = await check_task(_grade("none"))
+    assert (result.state, result.task_completion, result.diff) == (
+        "unavailable",
+        None,
+        None,
+    )
+
+
+async def test_grade_a_checks_the_world(db: dict[str, Any]) -> None:
+    world = World(copy.deepcopy(db), {})
+    assert (await check_task(_grade("sandbox", db), world=world)).task_completion
+    _reservation(world.db)["status"] = "changed"
+    result = await check_task(_grade("sandbox", db), world=world)
+    assert result.task_completion == 0
+    assert result.diff is not None
+
+
+async def test_grade_b_checks_the_backend_state(db: dict[str, Any]) -> None:
+    spec = _grade("sidecar", db)
+    match = await check_task(spec, verifier=_Backend(copy.deepcopy(db)))
+    assert (match.state, match.task_completion) == ("verified", 1)
+    changed = copy.deepcopy(db)
+    del changed["refunds"]
+    miss = await check_task(spec, verifier=_Backend(changed))
+    assert miss.task_completion == 0
+    assert miss.diff is not None
+    assert miss.diff["tables_removed"] == ["refunds"]
+
+
+async def test_backend_failure_propagates(db: dict[str, Any]) -> None:
+    with pytest.raises(ConnectionError):
+        await check_task(_grade("sidecar", db), verifier=_DownBackend())
+
+
+@pytest.mark.parametrize(
+    ("tools", "needs"), [("sandbox", "World"), ("sidecar", "SidecarVerifier")]
+)
+async def test_missing_grade_collaborator_raises(
+    db: dict[str, Any], tools: str, needs: str
+) -> None:
+    with pytest.raises(ValueError, match=needs):
+        await check_task(_grade(tools, db))
