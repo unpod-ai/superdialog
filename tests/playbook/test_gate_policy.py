@@ -156,6 +156,47 @@ async def test_unannotated_slot_inherits_checkpoint_gate() -> None:
     assert director._slot_gate("nickname", cp) == "soft"  # per-slot override
 
 
+# A checkpoint with NO authored gate: Checkpoint.gate defaults to "hard" (Talker
+# barrier), but its unannotated slots must not inherit that implicit default.
+IMPLICIT_GATE_YAML = textwrap.dedent("""
+    journeys:
+      book:
+        checkpoints:
+          - id: collect
+            slots:
+              name: {type: str}
+              service: {type: str}
+            advance_when:
+              - {when: "name and service given", judge: llm, to: book.done,
+                 requires: [name, service]}
+          - id: done
+            terminal: true
+""")
+
+
+async def test_unannotated_slot_ignores_implicit_checkpoint_gate() -> None:
+    """Implicit cp gate (not authored) -> unannotated slots are soft."""
+    director = Director(Playbook.from_yaml(IMPLICIT_GATE_YAML), CannedLLM({}))
+    cp = director._pb.checkpoint("book.collect")
+    assert cp.gate == "hard"  # model default, still drives the Talker barrier
+    assert director._slot_gate("name", cp) == "soft"
+
+
+async def test_implicit_gate_checkpoint_advances_on_fill() -> None:
+    """Regression: requires on unannotated slots no longer deadlock the cp."""
+    pb = Playbook.from_yaml(IMPLICIT_GATE_YAML)
+    state = _state(pb, "book.collect", "I'm Sam, I need a haircut")
+    llm = CannedLLM(
+        {"slots": {"name": "Sam", "service": "haircut"}, "advance": "book.done"}
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    writes = _writes(decision)
+    assert writes["name"].status == "confirmed"
+    assert writes["service"].status == "confirmed"
+    adv = _advances(decision)
+    assert adv and adv[0].to_checkpoint == "book.done"
+
+
 # ---------------------------------------------------------------------------
 # Task 6.3 — fast-classifier barrier release
 # ---------------------------------------------------------------------------
