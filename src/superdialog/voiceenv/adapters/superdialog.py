@@ -6,10 +6,12 @@ EventLog into EpisodeEvents and wires the runtime's HTTP tools to the world.
 """
 
 import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
 from superdialog.eval.endpoints.in_process import InProcessPlaybook
+from superdialog.playbook.eval.models import CorpusSpec, PersonaSpec
 from superdialog.playbook.events import (
     AdvanceEvent,
     DegradedEvent,
@@ -19,7 +21,9 @@ from superdialog.playbook.events import (
     ToolCallEvent,
     ToolResultEvent,
 )
+from superdialog.playbook.models import Playbook
 
+from ..spec import EpisodeSpec
 from ..transports import AgentEvent
 from ..world import World
 
@@ -143,3 +147,100 @@ def playbook_endpoint(
         talker_model=talker_model,
         http=world.http if world is not None else None,
     )
+
+
+def playbook_tools(playbook_path: str | Path) -> list[dict[str, Any]]:
+    """The playbook's declared tools, shaped for the judges.
+
+    ``tool_type`` is EVA's split: ``read`` for reversible tools, ``write``
+    for anything with a side effect (the playbook's own rewind tiering).
+    """
+    playbook = Playbook.load(str(playbook_path))
+    return [
+        {
+            "name": t.id,
+            "type": t.type,
+            "method": t.method.upper(),
+            "url": t.url,
+            "arguments": sorted(t.args),
+            "tool_type": "read" if t.effective_tier == "reversible" else "write",
+        }
+        for t in playbook.tools
+    ]
+
+
+#: Budget for a converted persona; corpus personas carry turns, not time.
+CORPUS_MAX_DURATION_S = 300.0
+
+
+def specs_from_corpus(
+    corpus: CorpusSpec,
+    *,
+    playbook_ref: str,
+    clock: str,
+    language: str = "English",
+    trials: int = 3,
+) -> list[EpisodeSpec]:
+    """Turn a ``CorpusSpec``'s personas into grade-C ``voiceenv/v1`` specs.
+
+    Each persona becomes one adaptive-caller scenario: its goal, traits,
+    opening, topics (as must-have criteria) and ground-truth slots (as
+    facts). Edge scenarios are not converted: each starts mid-flow at a
+    checkpoint, which a spec that starts at the greeting cannot reach.
+    Specs are validated here, so a bad corpus fails before anything is
+    written. Add a world and oracles by hand to make them gradeable.
+    """
+    base = _slug(playbook_ref.partition("@")[0])
+    return [
+        _persona_spec(
+            p, f"{base}.{_slug(p.name)}", playbook_ref, clock, language, trials
+        )
+        for p in corpus.persona_tests
+    ]
+
+
+def _persona_spec(
+    persona: PersonaSpec,
+    spec_id: str,
+    playbook_ref: str,
+    clock: str,
+    language: str,
+    trials: int,
+) -> EpisodeSpec:
+    seed = int(hashlib.sha256(spec_id.encode()).hexdigest()[:8], 16)
+    return EpisodeSpec.model_validate(
+        {
+            "schema": "voiceenv/v1",
+            "id": spec_id,
+            "seed": seed,
+            "clock": clock,
+            "agent": {"kind": "playbook", "ref": playbook_ref},
+            "user": {
+                "goal": persona.goal,
+                "decision_tree": {
+                    "must_have_criteria": persona.topics,
+                    "resolution_condition": (
+                        f"The agent has fully handled your goal: {persona.goal}"
+                    ),
+                    "failure_condition": (
+                        "The agent cannot handle your goal, or tries to end "
+                        "the call before it is handled."
+                    ),
+                },
+                "facts": persona.ground_truth_slots,
+                "persona": {"behavior": persona.traits, "language": language},
+                "opening": persona.opening,
+            },
+            "world": {"tools": "none"},
+            "transport": "text",
+            "budgets": {
+                "max_turns": persona.max_turns,
+                "max_duration_s": CORPUS_MAX_DURATION_S,
+            },
+            "trials": trials,
+        }
+    )
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "persona"

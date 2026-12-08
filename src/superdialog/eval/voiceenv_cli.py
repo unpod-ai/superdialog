@@ -20,7 +20,12 @@ from dotenv import load_dotenv
 from superdialog.eval.endpoints.base import ConversationEndpoint
 from superdialog.eval.endpoints.openai_client import OpenAICompatEndpoint
 from superdialog.llm.resolver import resolve_llm
-from superdialog.voiceenv.adapters.superdialog import check_ref, playbook_endpoint
+from superdialog.voiceenv.adapters.superdialog import (
+    check_ref,
+    playbook_endpoint,
+    playbook_tools,
+    specs_from_corpus,
+)
 from superdialog.voiceenv.env import EnvConfig, load_env, load_handlers
 from superdialog.voiceenv.judges import ConfigError, Judge, check_judge_provider
 from superdialog.voiceenv.runner import (
@@ -83,6 +88,16 @@ def build_context(
             return ""
         return _playbook_path(env_dir, config, spec.agent).read_text(encoding="utf-8")
 
+    tools_by_path: dict[Path, list[dict]] = {}
+
+    def tools(spec: EpisodeSpec) -> list[dict]:
+        if not isinstance(spec.agent, PlaybookAgent):
+            return []
+        path = _playbook_path(env_dir, config, spec.agent)
+        if path not in tools_by_path:
+            tools_by_path[path] = playbook_tools(path)
+        return tools_by_path[path]
+
     def make_adaptive(spec: EpisodeSpec) -> AdaptiveLLMUser:
         return AdaptiveLLMUser(
             spec.user, user_llm, clock=spec.clock, opts=config.user_opts
@@ -95,6 +110,7 @@ def build_context(
         judge=judge,
         handlers=load_handlers(config.handlers),
         agent_instructions=instructions,
+        agent_tools=tools,
         thresholds=config.thresholds,
         concurrency=config.concurrency,
     )
@@ -138,4 +154,35 @@ def cmd_env_report(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     print(format_report(summary))
+    return 0
+
+
+def cmd_import_corpus(args: argparse.Namespace) -> int:
+    """Write a corpus's personas as ``voiceenv/v1`` scenario files."""
+    import yaml
+
+    from superdialog.playbook.eval.models import CorpusSpec
+
+    corpus = CorpusSpec.model_validate(
+        yaml.safe_load(Path(args.corpus).read_text(encoding="utf-8"))
+    )
+    specs = specs_from_corpus(
+        corpus,
+        playbook_ref=args.playbook_ref,
+        clock=args.clock,
+        language=args.language,
+        trials=args.trials,
+    )
+    out = Path(args.out)
+    targets = [out / f"{s.id}.yaml" for s in specs]
+    existing = [str(t) for t in targets if t.exists()]
+    if existing:
+        print(f"refusing to overwrite {existing}", file=sys.stderr)
+        return 1
+    out.mkdir(parents=True, exist_ok=True)
+    for spec, target in zip(specs, targets, strict=True):
+        data = spec.model_dump(mode="json", by_alias=True, exclude_defaults=True)
+        target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    skipped = len(corpus.edge_scenarios)
+    print(f"wrote {len(specs)} specs to {out} ({skipped} edge scenarios skipped)")
     return 0

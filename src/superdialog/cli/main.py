@@ -873,7 +873,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # -- eval subcommand group ----------------------------------------------
     from superdialog.eval.cli import cmd_bench, cmd_gen_dataset, cmd_run, cmd_serve
-    from superdialog.eval.voiceenv_cli import cmd_env_report
+    from superdialog.eval.voiceenv_cli import cmd_env_report, cmd_import_corpus
 
     eval_cmd = sub.add_parser("eval", help="A/B eval harness + legacy flow audit")
     eval_sub = eval_cmd.add_subparsers(dest="eval_cmd", required=True)
@@ -924,6 +924,17 @@ def _build_parser() -> argparse.ArgumentParser:
     report_p.add_argument("run_id")
     report_p.add_argument("--out", default=None, help="Runs dir (voiceenv-runs)")
     report_p.set_defaults(fn=cmd_env_report)
+
+    corpus_p = eval_sub.add_parser(
+        "import-corpus", help="Write a playbook corpus's personas as VoiceEnv specs"
+    )
+    corpus_p.add_argument("--corpus", required=True, help="CorpusSpec JSON/YAML")
+    corpus_p.add_argument("--playbook-ref", required=True, help="<id>[@fingerprint]")
+    corpus_p.add_argument("--out", required=True, help="e.g. <env>/scenarios/corpus")
+    corpus_p.add_argument("--clock", required=True, help="Pinned ISO time with offset")
+    corpus_p.add_argument("--language", default="English")
+    corpus_p.add_argument("--trials", type=int, default=3)
+    corpus_p.set_defaults(fn=cmd_import_corpus)
 
     bench_p = eval_sub.add_parser(
         "bench", help="One shot: gen dataset (if missing) + A/B every --models entry"

@@ -404,3 +404,62 @@ def test_crashing_agent_fails_its_trials_without_aborting(tmp_path: Path) -> Non
         ).read_text()
     )
     assert result["attempts"] == 1 and "boom" in result["error"]
+
+
+def test_declared_tools_reach_the_judges(tmp_path: Path) -> None:
+    tools = [
+        {"name": "lookup", "tool_type": "read"},
+        {"name": "book_slot", "tool_type": "write"},
+    ]
+    judge = FakeJudge(good_judge)
+    adaptive = spec(trials=1)  # no script: the fidelity judge runs too
+
+    def make_user(_s: EpisodeSpec) -> ScriptedUser:
+        return ScriptedUser(SCRIPT)
+
+    ctx = RunContext(
+        **{
+            **vars(_ctx(tmp_path, judge=judge)),
+            "make_user": make_user,
+            "agent_tools": lambda s: tools,
+        }
+    )
+    _run([adaptive], ctx, tmp_path / "runs")
+    faith = next(p for p in judge.prompts if "remains faithful" in p)
+    assert '"name": "lookup"' in faith and '"name": "book_slot"' in faith
+    fidelity = next(
+        p for p in judge.prompts if "determining whether a simulated user" in p
+    )
+    assert '"name": "book_slot"' in fidelity
+    assert '"name": "lookup"' not in fidelity  # only write tools
+
+
+def test_import_corpus_command(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    from superdialog.eval.voiceenv_cli import cmd_import_corpus
+    from superdialog.voiceenv.spec import load_spec
+
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(
+        json.dumps(
+            {
+                "persona_tests": [{"name": "Asha", "traits": "calm", "goal": "Book"}],
+                "edge_scenarios": [
+                    {"checkpoint_id": "a.b", "utterance": "x", "expected_advance": None}
+                ],
+            }
+        )
+    )
+    out = tmp_path / "env" / "scenarios" / "corpus"
+    args = argparse.Namespace(
+        corpus=str(corpus),
+        playbook_ref="clinic",
+        out=str(out),
+        clock="2026-12-07T10:30:00+05:30",
+        language="Hinglish",
+        trials=3,
+    )
+    assert cmd_import_corpus(args) == 0
+    assert "1 edge scenarios skipped" in capsys.readouterr().out
+    written = load_spec(out / "clinic.asha.yaml")
+    assert written.user.persona.language == "Hinglish"
+    assert cmd_import_corpus(args) == 1  # never overwrites

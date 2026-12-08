@@ -64,6 +64,9 @@ class RunContext:
     handlers: dict[tuple[str, str], Handler] = field(default_factory=dict)
     make_verifier: Callable[[EpisodeSpec], SidecarVerifier] | None = None
     agent_instructions: Callable[[EpisodeSpec], str] = lambda _spec: ""
+    # The agent's declared tools, as dicts with ``name`` and ``tool_type``
+    # (``read`` | ``write``); the judges check tool use against them.
+    agent_tools: Callable[[EpisodeSpec], list[dict[str, Any]]] = lambda _spec: []
     thresholds: PassThresholds = field(default_factory=PassThresholds)
     concurrency: int = 20
 
@@ -173,7 +176,15 @@ async def run_trial(
         if ctx.judge is not None and not spec.user.script:
             verdicts.append(
                 await user_behavioral_fidelity(
-                    spec, a.log.events, a.outcome.end_reason, ctx.judge
+                    spec,
+                    a.log.events,
+                    a.outcome.end_reason,
+                    ctx.judge,
+                    write_tools=[
+                        t
+                        for t in ctx.agent_tools(spec)
+                        if t.get("tool_type") == "write"
+                    ],
                 )
             )
         for v in verdicts:
@@ -240,9 +251,7 @@ async def score_episode(
             ctx.judge,
             violations=violations,
             agent_instructions=ctx.agent_instructions(spec),
-            # TODO: pass the playbook's declared tools once the adapter
-            # exposes them; the judge then sees the agent's tool contract.
-            agent_tools=[],
+            agent_tools=ctx.agent_tools(spec),
             current_date_time=spec.clock.isoformat(),
         ),
         m.conversation_progression(events, ctx.judge),
