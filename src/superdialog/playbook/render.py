@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._guidelines import DATE_DISCIPLINE, compose_guidelines, datetime_anchor_line
+from ._spoken import hindi_words
 from .expr import ExprError, evaluate
 from .models import Playbook
 from .state import ConversationState, TranscriptEntry
@@ -32,6 +33,8 @@ _log = logging.getLogger(__name__)
 # ({{ results.x.data.name|default('there') }}) — attribute access on a
 # missing root must defer to the |default filter, not raise mid-speech.
 _jinja = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False)
+# {{ price|hindi_words }}: a figure spoken correctly, not left to the model.
+_jinja.filters["hindi_words"] = hindi_words
 
 # Small share of the token budget reserved for recent transcript, so that even
 # on a KB-heavy step (where the KB block is injected) the Talker still sees the

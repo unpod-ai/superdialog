@@ -216,3 +216,32 @@ def test_normalize_date_strips_leading_filler_word() -> None:
 
 def test_normalize_date_month_name_with_comma_year() -> None:
     assert normalize_date("August 15, 2026", None) == "2026-08-15"
+
+
+def test_normalize_date_hindi_day_words() -> None:
+    # Wednesday 2026-06-24.
+    now = datetime(2026, 6, 24, tzinfo=timezone.utc)
+    for spoken, want in [
+        ("kal", "2026-06-25"),
+        ("कल", "2026-06-25"),
+        ("कल का।", "2026-06-25"),
+        ("kal subah", "2026-06-25"),
+        ("aaj", "2026-06-24"),
+        ("आज ही", "2026-06-24"),
+        ("parson", "2026-06-26"),
+        ("परसों", "2026-06-26"),
+        ("narson", "2026-06-27"),
+        ("somvar", "2026-06-29"),
+        ("सोमवार को", "2026-06-29"),
+        ("shukravar", "2026-06-26"),
+    ]:
+        assert normalize_date(spoken, now) == want, spoken
+    # "agle" reads exactly like English "next".
+    assert normalize_date("agle shukravar", now) == normalize_date("next friday", now)
+
+
+def test_normalize_date_hindi_only_when_whole_phrase_is_a_day() -> None:
+    now = datetime(2026, 6, 24, tzinfo=timezone.utc)
+    # A sentence that merely contains "kal" is not a date.
+    assert normalize_date("kal baat karte hain", now) == "kal baat karte hain"
+    assert normalize_date("ka", now) == "ka"

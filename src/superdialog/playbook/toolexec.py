@@ -113,6 +113,28 @@ def _render(template: str, ns: dict[str, Any]) -> str:
     return _jinja.from_string(template).render(**ns)
 
 
+def _render_args(body: dict[str, Any], ns: dict[str, Any]) -> dict[str, Any]:
+    """A python tool's args from its ``body``: strings render, others pass as-is.
+
+    A value that renders empty is LEFT OUT rather than sent as "": the tool can
+    then tell "not known yet" from a real value and refuse with a clear
+    "missing X" instead of acting on an empty string. Nested dicts and lists
+    render the same way, so a body can build structured args.
+    """
+
+    def one(value: Any) -> Any:
+        if isinstance(value, str):
+            return _render(value, ns).strip()
+        if isinstance(value, dict):
+            return {k: v for k, v in ((k, one(v)) for k, v in value.items()) if v != ""}
+        if isinstance(value, list):
+            return [v for v in (one(v) for v in value) if v != ""]
+        return value
+
+    out = one(body)
+    return out if isinstance(out, dict) else {}
+
+
 _SECRET_KEY_RE = re.compile(
     r"secret|token|password|passwd|api[_-]?key|auth|credential|bearer|jwt"
     r"|signature|private[_-]?key|access[_-]?key|otp|pin",
@@ -279,6 +301,37 @@ class ToolExecutor:
         ns = _template_ns(state)
         events: list[Event] = []
         if spec.type == "python":
+            # A python tool run from on_enter or a pipeline step gets no args
+            # from its caller, so its `body` (the same Jinja over slots / env /
+            # results an http tool's body uses) supplies them. Without this a
+            # host-registered tool that needs input (a PIN, a date) was always
+            # called with {} -- it could only ever be a no-input tool.
+            if not args and spec.body:
+                try:
+                    args = _render_args(spec.body, ns)
+                except TemplateError as exc:
+                    return [
+                        ToolCallEvent(tool=spec.id, args={}),
+                        ToolResultEvent(
+                            tool=spec.id,
+                            store_as=spec.store_response_as,
+                            ok=False,
+                            error=f"template error: {exc}",
+                        ),
+                    ]
+                if spec.args:
+                    try:
+                        args = coerce_args(args, spec.args)
+                    except (TypeError, ValueError) as exc:
+                        return [
+                            ToolCallEvent(tool=spec.id, args=args),
+                            ToolResultEvent(
+                                tool=spec.id,
+                                store_as=spec.store_response_as,
+                                ok=False,
+                                error=f"bad args: {exc}",
+                            ),
+                        ]
             fn = self._python_tools.get(spec.id)
             if fn is None:
                 return [
