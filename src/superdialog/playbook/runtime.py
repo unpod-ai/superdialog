@@ -553,6 +553,20 @@ class PlaybookRuntime:
             if await self._run_checkpoint_pipeline(cp, cp.pipeline, pass_through):
                 return True
             # pipeline finished without routing: fall through to expr rules
+        # Just jumped onto a resume=True detour target and the caller has not
+        # heard the answer yet: hold here even if the target's own expr rule
+        # is already satisfied, or the off-flow question goes unanswered and
+        # the detour is skipped outright. After the caller's turn, expr rules
+        # (corroborated advances) apply as usual. auto checkpoints are meant
+        # to speak-then-advance with zero turns, so they are not held.
+        on_detour_entry = (
+            not cp.auto
+            and state.entered_via_resume
+            and state.resume_stack
+            and state.user_turns_in_checkpoint == 0
+        )
+        if on_detour_entry:
+            return False
         decision = await self._director.evaluate(self.state, expr_only=True)
         if decision.events:
             advanced = any(isinstance(e, AdvanceEvent) for e in decision.events)
@@ -560,19 +574,26 @@ class PlaybookRuntime:
                 isinstance(e, SlotWriteEvent) and e.key == "error_context"
                 for e in decision.events
             )
-            # Only surface cp's own line as an exit line if the caller
-            # actually had a live turn at this checkpoint since entering it.
-            # Without this guard, a checkpoint whose expr condition is
-            # ALREADY satisfied the instant it's (re-)entered -- most
-            # visibly on a resume=True interrupt's detour returning to a
-            # checkpoint whose exit slot was captured during the detour
-            # itself -- re-speaks its own intro line only to immediately
-            # leave again in the same breath, since _speak_verbatim's dedup
-            # is scoped to checkpoint_entered_version and a resume re-entry
-            # bumps that version just like a fresh entry. The caller already
-            # heard this line during whichever turn was genuinely current;
-            # zero live turns here means nothing new to say before moving on.
-            if advanced and not failure_routed and state.user_turns_in_checkpoint >= 1:
+            # Don't re-speak cp's own line on a RE-entry the caller has not
+            # taken a turn in. A checkpoint whose expr condition is ALREADY
+            # satisfied the instant it's re-entered -- most visibly on a
+            # resume=True interrupt's detour returning to a checkpoint whose
+            # exit slot was captured during the detour itself -- would
+            # re-speak its intro line only to leave again in the same
+            # breath, since _speak_verbatim's dedup is scoped to
+            # checkpoint_entered_version and a resume re-entry bumps that
+            # version just like a fresh entry. The caller already heard the
+            # line on the earlier visit (cp is in `completed`).
+            #
+            # A FIRST entry with zero turns must still speak: that is the
+            # normal llm-advance -> on-entry pipeline -> expr exit path (e.g.
+            # a booking confirm checkpoint whose say_verbatim announces the
+            # result). Gating on user_turns alone silenced those lines.
+            already_heard = (
+                state.user_turns_in_checkpoint == 0
+                and state.checkpoint_id in state.completed
+            )
+            if advanced and not failure_routed and not already_heard:
                 self._speak_verbatim(cp, pass_through)
             await self._apply_with_entry(decision.events, pass_through)
             return True
