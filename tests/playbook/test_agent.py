@@ -615,3 +615,56 @@ def test_traversal_source_prefers_playbook_file_over_host_label() -> None:
         "static-label"
     )
     assert _agent(pb)._traversal_source == ""
+
+
+_GOODBYE_YAML = """
+persona: "You are a booking assistant."
+journeys:
+  main:
+    checkpoints:
+      - id: ask
+        goal: "Ask if anything else"
+        guidance: "Ask if they need anything else."
+        advance_when:
+          - {when: "caller is done", judge: llm, to: main.close}
+      - id: close
+        terminal: true
+        outcome: done
+        say_verbatim: "Thank you, goodbye."
+"""
+
+
+async def _spoken(agent: PlaybookAgent, text: str) -> list[str]:
+    return [c.text async for c in agent.stream_turn(text) if c.text]
+
+
+async def test_gated_terminal_verbatim_is_spoken_once() -> None:
+    # The default (hard) gate makes the Talker wait for the Director, so it
+    # renders the terminal step's say_verbatim itself; the runtime's copy of
+    # the same line in pass-through must not be spoken a second time.
+    agent = PlaybookAgent(
+        playbook=Playbook.from_yaml(_GOODBYE_YAML),
+        talker_llm=StreamLLM(["Anything", " else?"]),
+        director_llm=CannedLLM({"slots": {}, "advance": "main.close", "note": None}),
+        http=FakeHttp([]),
+    )
+    spoken = "".join(await _spoken(agent, "no, that's all"))
+    assert spoken.count("Thank you, goodbye.") == 1
+
+
+async def test_pass_through_after_talker_speech_is_space_separated() -> None:
+    # A soft step speaks speculatively; the pass-through that follows must not
+    # be glued onto the Talker's last word ("hain" + "Koi" -> "hainKoi").
+    yaml_text = _GOODBYE_YAML.replace(
+        '        goal: "Ask if anything else"',
+        '        goal: "Ask if anything else"\n        gate: soft',
+    )
+    agent = PlaybookAgent(
+        playbook=Playbook.from_yaml(yaml_text),
+        talker_llm=StreamLLM(["Anything", " else?"]),
+        director_llm=CannedLLM({"slots": {}, "advance": "main.close", "note": None}),
+        http=FakeHttp([]),
+    )
+    spoken = "".join(await _spoken(agent, "no, that's all"))
+    assert "Thank you, goodbye." in spoken
+    assert "?Thank" not in spoken
