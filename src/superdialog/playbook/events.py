@@ -29,6 +29,10 @@ class SlotWriteEvent(_Base):
     status: Literal["provisional", "confirmed"]
     by: Literal["talker", "director", "tool", "compiler"]
     entity: str = "caller"  # whose slot; "caller" stays backward compatible
+    # The caller corrected a CONFIRMED slot to a new value: the write replaces
+    # it even as provisional (it is re-confirmed like any hard-slot fill).
+    # Without this the fold's never-downgrade rule drops the correction.
+    correction: bool = False
 
 
 class AdvanceEvent(_Base):

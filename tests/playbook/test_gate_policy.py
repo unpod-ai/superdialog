@@ -408,3 +408,111 @@ async def test_readback_skipped_on_expr_only_pass() -> None:
     state = _readback_state(pb, "yes")
     decision = await Director(pb, CannedLLM({})).evaluate(state, expr_only=True)
     assert not _writes(decision)
+
+
+# ---------------------------------------------------------------------------
+# Caller corrections to a confirmed hard slot ("yes" ... then a change of mind)
+# ---------------------------------------------------------------------------
+
+
+def _confirmed_phone_log(pb: Playbook, user: str) -> EventLog:
+    log = EventLog()
+    log.append(
+        AdvanceEvent(from_checkpoint=None, to_checkpoint="intake.collect", rule="init")
+    )
+    log.append(
+        SlotWriteEvent(key="phone", value="555-0100", status="confirmed", by="director")
+    )
+    log.append(UtteranceEvent(role="assistant", text="And your name?"))
+    log.append(UtteranceEvent(role="user", text=user))
+    return log
+
+
+def _apply(log: EventLog, decision, pb: Playbook) -> ConversationState:
+    for e in decision.events:
+        log.append(e)
+    return ConversationState.fold(log, playbook=pb)
+
+
+async def test_anchored_correction_replaces_confirmed_slot_and_blocks() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    log = _confirmed_phone_log(pb, "Sam. Actually my number is 555-0199")
+    state = ConversationState.fold(log, playbook=pb)
+    llm = CannedLLM(
+        {
+            "slots": {"name": "Sam", "phone": "555-0199"},
+            "spans": {"phone": "555-0199"},
+            "advance": "intake.done",
+        }
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    write = _writes(decision)["phone"]
+    assert write.value == "555-0199"
+    assert write.status == "provisional"
+    assert write.correction is True
+    assert not _advances(decision)  # the corrected value must be read back first
+    notes = [e for e in decision.events if isinstance(e, SteeringNoteEvent)]
+    assert notes and "confirmation of: phone" in notes[-1].text
+
+    folded = _apply(log, decision, pb)
+    assert folded.slots["phone"].value == "555-0199"
+    assert folded.slots["phone"].status == "provisional"
+
+    # Read-back of the corrected value, caller says "yes": confirmed, advances.
+    log.append(UtteranceEvent(role="assistant", text="So 555-0199, right?"))
+    log.append(UtteranceEvent(role="user", text="yes"))
+    state = ConversationState.fold(log, playbook=pb)
+    decision = await Director(pb, CannedLLM({"advance": "intake.done"})).evaluate(state)
+    assert _writes(decision)["phone"].status == "confirmed"
+    assert _writes(decision)["phone"].value == "555-0199"
+    adv = _advances(decision)
+    assert adv and adv[0].to_checkpoint == "intake.done"
+
+
+async def test_unanchored_reextraction_cannot_unseat_confirmed_slot() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    log = _confirmed_phone_log(pb, "Sam")
+    state = ConversationState.fold(log, playbook=pb)
+    llm = CannedLLM(
+        {"slots": {"name": "Sam", "phone": "555-0199"}, "advance": "intake.done"}
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    assert _writes(decision)["phone"].correction is False
+    folded = _apply(log, decision, pb)
+    assert folded.slots["phone"].value == "555-0100"  # never-downgrade holds
+    assert folded.slots["phone"].status == "confirmed"
+
+
+def test_fold_correction_runs_invalidates() -> None:
+    pb = Playbook.from_yaml(
+        textwrap.dedent("""
+        journeys:
+          j:
+            checkpoints:
+              - id: c
+                slots:
+                  date: {type: str, gate: hard, invalidates: [slot_id]}
+                  slot_id: {type: str}
+              - id: done
+                terminal: true
+        """)
+    )
+    log = EventLog()
+    log.append(AdvanceEvent(from_checkpoint=None, to_checkpoint="j.c", rule="init"))
+    log.append(
+        SlotWriteEvent(key="date", value="fri", status="confirmed", by="director")
+    )
+    log.append(SlotWriteEvent(key="slot_id", value="s1", status="confirmed", by="tool"))
+    log.append(
+        SlotWriteEvent(
+            key="date",
+            value="sat",
+            status="provisional",
+            by="director",
+            correction=True,
+        )
+    )
+    state = ConversationState.fold(log, playbook=pb)
+    assert state.slots["date"].value == "sat"
+    assert state.slots["date"].status == "provisional"
+    assert "slot_id" not in state.slots

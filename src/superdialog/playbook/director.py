@@ -1234,7 +1234,8 @@ class Director:
                 continue
             # G37 anchor check: the Director points at evidence ("spans"),
             # the engine verifies it against the caller's actual turn.
-            if not self._anchor_ok(spans.get(key), value, coerced, slot_spec, state):
+            anchored = self._anchor_ok(spans.get(key), value, coerced, slot_spec, state)
+            if not anchored:
                 events.append(
                     DegradedEvent(
                         component="director",
@@ -1243,13 +1244,28 @@ class Director:
                 )
                 if self._anchor_mode(slot_spec) == "enforce":
                     continue
+            status = self._write_status(key, cp, confidence)
+            # Caller changed their mind about a confirmed slot ("yes" ... then
+            # "actually make it the 12th"). A provisional write would be
+            # dropped by never-downgrade and the old value kept silently;
+            # mark it a correction so it replaces the slot and gets read back
+            # again. Only with evidence in the caller's own turn (anchored),
+            # so an unsupported re-extraction can never unseat a confirmed
+            # value; authoritative slots never reach here.
+            correction = (
+                anchored
+                and status == "provisional"
+                and existing is not None
+                and existing.status == "confirmed"
+            )
             events.append(
                 SlotWriteEvent(
                     key=key,
                     value=coerced,
-                    status=self._write_status(key, cp, confidence),
+                    status=status,
                     by="director",
                     entity=cp.entity,
+                    correction=correction,
                 )
             )
         # F2: behavior-derived language slots. The SLOT RULE forbids inferring
@@ -1295,6 +1311,7 @@ class Director:
                     existing
                     and existing.status == "confirmed"
                     and e.status == "provisional"
+                    and not e.correction
                 ):
                     continue
                 peek.slots[skey] = SlotValue(
