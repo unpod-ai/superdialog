@@ -873,12 +873,22 @@ class Director:
 
     def _slot_gate(self, key: str, cp: Checkpoint) -> str:
         """Effective gate for ``key``: the slot's own ``gate`` if set, else the
-        checkpoint's. Lets risk be annotated per slot (D5) while unannotated
-        slots inherit the checkpoint gate (current behavior)."""
+        checkpoint's gate when the author SET one, else soft.
+
+        Only an authored checkpoint gate is inherited. ``Checkpoint.gate``
+        defaults to "hard" so the Talker barriers on the Director; inheriting
+        that implicit default made every unannotated slot hard, Director writes
+        land provisional at hard gates, and nothing promotes them without
+        fast release -- so any ``requires`` on such a slot could never be met
+        and the checkpoint never advanced. Explicitly risky slots stay hard via
+        their own ``gate`` (and date slots default hard, see SlotSpec).
+        """
         spec = cp.slots.get(key) or self._pb.slot_spec(key)
         if spec is not None and spec.gate is not None:
             return spec.gate
-        return cp.gate
+        if "gate" in cp.model_fields_set:
+            return cp.gate
+        return "soft"
 
     def _requires_met(
         self, requires: list[str], cp: Checkpoint, state: ConversationState
