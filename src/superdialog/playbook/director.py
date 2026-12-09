@@ -130,6 +130,10 @@ _BARE_AFFIRMATION_RE = re.compile(
 _CONFIRMATION_RULE_RE = re.compile(
     r"^\s*caller\s+(?:confirms?|accepts?|agrees?)\b", re.IGNORECASE
 )
+#: The blocked-advance steer (see Director._steer_text) and the hard-slot keys
+#: it asked the Talker to read back for confirmation.
+_STEER_PREFIX = "Cannot move on yet"
+_CONFIRM_STEER_RE = re.compile(r"still need confirmation of: ([^;.]+)")
 
 
 #: Use vs MENTION of a bye token. "goodbye" as something the caller SAYS is a
@@ -272,6 +276,23 @@ def _norm(text: Any) -> str:
     # "basically", span "no" inside "i know"). Shadow measures the real
     # drift rate first; harden on that data, not speculation.
     return " ".join(str(text).split()).casefold()
+
+
+def _with_slot_writes(
+    state: ConversationState, writes: list[Event]
+) -> ConversationState:
+    """A copy of ``state`` with ``writes`` applied (fold semantics for slots)."""
+    out = state.model_copy(deep=True)
+    for e in writes:
+        if isinstance(e, SlotWriteEvent):
+            out.slots[_ekey(e.entity, e.key)] = SlotValue(
+                value=e.value,
+                status=e.status,
+                by=e.by,
+                version=out.version,
+                entity=e.entity,
+            )
+    return out
 
 
 def _last_user_text(state: ConversationState) -> str:
@@ -1051,7 +1072,72 @@ class Director:
             return DirectorDecision()
         cp_ref = state.checkpoint_id
         cp = self._pb.checkpoint(cp_ref)
+        promoted = [] if expr_only else self._readback_promotions(cp, state)
+        if not promoted:
+            return await self._evaluate(cp, cp_ref, state, expr_only)
+        decision = await self._evaluate(
+            cp, cp_ref, _with_slot_writes(state, promoted), expr_only
+        )
+        if decision.degraded:
+            return decision
+        events = list(promoted) + list(decision.events)
+        if not any(isinstance(e, (AdvanceEvent, SteeringNoteEvent)) for e in events):
+            # The read-back is done: drop the now-stale "still need
+            # confirmation" steer so the Talker does not ask again.
+            events.append(SteeringNoteEvent(text="", kind="steer"))
+        return decision.model_copy(update={"events": events})
 
+    def _readback_promotions(
+        self, cp: Checkpoint, state: ConversationState
+    ) -> list[Event]:
+        """Confirm provisional hard slots the caller just affirmed on read-back.
+
+        A hard slot's verdict write is provisional so one verdict can never
+        confirm its own ``requires``. The second step is the blocked-advance
+        steer ("still need confirmation of: X"), which makes the Talker read X
+        back; a bare "yes" on the NEXT caller turn is that confirmation. Same
+        two-step shape as the Supervisor's compensate confirm. Without fast
+        release this was the only way such slots could ever be confirmed --
+        nothing else promoted them, so e.g. date slots blocked forever.
+
+        Deterministic and narrow: only the keys the steer named, only slots
+        still provisional with an unchanged value, never authoritative slots,
+        and only when the caller's turn is nothing but an affirmation.
+        """
+        note = state.steering_note or ""
+        if state.steering_kind != "steer" or not note.startswith(_STEER_PREFIX):
+            return []
+        match = _CONFIRM_STEER_RE.search(note)
+        if match is None:
+            return []
+        if not _BARE_AFFIRMATION_RE.fullmatch(_last_user_text(state).strip()):
+            return []
+        events: list[Event] = []
+        for key in (k.strip() for k in match.group(1).split(",")):
+            spec = cp.slots.get(key) or self._pb.slot_spec(key)
+            if spec is None or spec.authoritative:
+                continue
+            existing = state.slots.get(_ekey(cp.entity, key))
+            if existing is None or existing.status != "provisional":
+                continue
+            events.append(
+                SlotWriteEvent(
+                    key=key,
+                    value=existing.value,
+                    status="confirmed",
+                    by="director",
+                    entity=cp.entity,
+                )
+            )
+        return events
+
+    async def _evaluate(
+        self,
+        cp: Checkpoint,
+        cp_ref: str,
+        state: ConversationState,
+        expr_only: bool,
+    ) -> DirectorDecision:
         expr_events = self._expr_advance(cp, state, cp_ref)
         if expr_events:
             return DirectorDecision(events=expr_events)
@@ -1148,7 +1234,8 @@ class Director:
                 continue
             # G37 anchor check: the Director points at evidence ("spans"),
             # the engine verifies it against the caller's actual turn.
-            if not self._anchor_ok(spans.get(key), value, coerced, slot_spec, state):
+            anchored = self._anchor_ok(spans.get(key), value, coerced, slot_spec, state)
+            if not anchored:
                 events.append(
                     DegradedEvent(
                         component="director",
@@ -1157,13 +1244,28 @@ class Director:
                 )
                 if self._anchor_mode(slot_spec) == "enforce":
                     continue
+            status = self._write_status(key, cp, confidence)
+            # Caller changed their mind about a confirmed slot ("yes" ... then
+            # "actually make it the 12th"). A provisional write would be
+            # dropped by never-downgrade and the old value kept silently;
+            # mark it a correction so it replaces the slot and gets read back
+            # again. Only with evidence in the caller's own turn (anchored),
+            # so an unsupported re-extraction can never unseat a confirmed
+            # value; authoritative slots never reach here.
+            correction = (
+                anchored
+                and status == "provisional"
+                and existing is not None
+                and existing.status == "confirmed"
+            )
             events.append(
                 SlotWriteEvent(
                     key=key,
                     value=coerced,
-                    status=self._write_status(key, cp, confidence),
+                    status=status,
                     by="director",
                     entity=cp.entity,
+                    correction=correction,
                 )
             )
         # F2: behavior-derived language slots. The SLOT RULE forbids inferring
@@ -1209,6 +1311,7 @@ class Director:
                     existing
                     and existing.status == "confirmed"
                     and e.status == "provisional"
+                    and not e.correction
                 ):
                     continue
                 peek.slots[skey] = SlotValue(
@@ -1503,7 +1606,7 @@ class Director:
             parts.append(f"still need: {', '.join(missing)}")
         if unconfirmed:
             parts.append(f"still need confirmation of: {', '.join(unconfirmed)}")
-        return f"Cannot move on yet — {'; '.join(parts)}. Ask for these naturally."
+        return f"{_STEER_PREFIX} — {'; '.join(parts)}. Ask for these naturally."
 
 
 def _same_decision(llm: dict[str, Any], routed: dict[str, Any] | None) -> bool:
