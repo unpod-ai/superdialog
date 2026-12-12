@@ -285,7 +285,7 @@ class World:
             return 404, {"error": f"no handler for {method} {path}"}
         try:
             return 200, handler(params, self.db, len(self.calls))
-        except Exception as exc:  # the handler's failure is the agent's 500
+        except Exception as exc:  # noqa: BLE001 - the handler's failure is a 500
             return 500, {"error": f"{type(exc).__name__}: {exc}"}
 
     def check(self, expected: dict[str, Any]) -> TaskResult:

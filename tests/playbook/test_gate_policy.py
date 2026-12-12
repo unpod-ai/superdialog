@@ -16,6 +16,7 @@ from superdialog.playbook.events import (
     AdvanceEvent,
     EventLog,
     SlotWriteEvent,
+    SteeringNoteEvent,
     UtteranceEvent,
 )
 from superdialog.playbook.models import Playbook
@@ -156,6 +157,47 @@ async def test_unannotated_slot_inherits_checkpoint_gate() -> None:
     assert director._slot_gate("nickname", cp) == "soft"  # per-slot override
 
 
+# A checkpoint with NO authored gate: Checkpoint.gate defaults to "hard" (Talker
+# barrier), but its unannotated slots must not inherit that implicit default.
+IMPLICIT_GATE_YAML = textwrap.dedent("""
+    journeys:
+      book:
+        checkpoints:
+          - id: collect
+            slots:
+              name: {type: str}
+              service: {type: str}
+            advance_when:
+              - {when: "name and service given", judge: llm, to: book.done,
+                 requires: [name, service]}
+          - id: done
+            terminal: true
+""")
+
+
+async def test_unannotated_slot_ignores_implicit_checkpoint_gate() -> None:
+    """Implicit cp gate (not authored) -> unannotated slots are soft."""
+    director = Director(Playbook.from_yaml(IMPLICIT_GATE_YAML), CannedLLM({}))
+    cp = director._pb.checkpoint("book.collect")
+    assert cp.gate == "hard"  # model default, still drives the Talker barrier
+    assert director._slot_gate("name", cp) == "soft"
+
+
+async def test_implicit_gate_checkpoint_advances_on_fill() -> None:
+    """Regression: requires on unannotated slots no longer deadlock the cp."""
+    pb = Playbook.from_yaml(IMPLICIT_GATE_YAML)
+    state = _state(pb, "book.collect", "I'm Sam, I need a haircut")
+    llm = CannedLLM(
+        {"slots": {"name": "Sam", "service": "haircut"}, "advance": "book.done"}
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    writes = _writes(decision)
+    assert writes["name"].status == "confirmed"
+    assert writes["service"].status == "confirmed"
+    adv = _advances(decision)
+    assert adv and adv[0].to_checkpoint == "book.done"
+
+
 # ---------------------------------------------------------------------------
 # Task 6.3 — fast-classifier barrier release
 # ---------------------------------------------------------------------------
@@ -287,3 +329,190 @@ def test_date_slot_explicit_soft_is_respected() -> None:
     ''')
     pb = Playbook.from_yaml(yaml_text)
     assert pb.checkpoint("j.collect").slots["when"].gate == "soft"
+
+
+# ---------------------------------------------------------------------------
+# Read-back confirmation: a bare "yes" after the confirmation steer confirms
+# the provisional hard slots that steer named.
+# ---------------------------------------------------------------------------
+
+_CONFIRM_STEER = (
+    "Cannot move on yet — still need confirmation of: phone. Ask for these naturally."
+)
+
+
+def _readback_state(pb: Playbook, user: str, steer: str | None = _CONFIRM_STEER):
+    log = EventLog()
+    log.append(
+        AdvanceEvent(from_checkpoint=None, to_checkpoint="intake.collect", rule="init")
+    )
+    log.append(UtteranceEvent(role="user", text="I'm Sam, 555-0100"))
+    log.append(
+        SlotWriteEvent(key="name", value="Sam", status="confirmed", by="director")
+    )
+    log.append(
+        SlotWriteEvent(
+            key="phone", value="555-0100", status="provisional", by="director"
+        )
+    )
+    if steer is not None:
+        log.append(SteeringNoteEvent(text=steer, kind="steer"))
+    log.append(UtteranceEvent(role="assistant", text="That's 555-0100, right?"))
+    log.append(UtteranceEvent(role="user", text=user))
+    return ConversationState.fold(log, playbook=pb)
+
+
+async def test_readback_affirmation_confirms_and_advances() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    state = _readback_state(pb, "yes")
+    llm = CannedLLM({"slots": {"phone": "555-0100"}, "advance": "intake.done"})
+    decision = await Director(pb, llm).evaluate(state)
+    writes = _writes(decision)
+    assert writes["phone"].status == "confirmed"
+    assert writes["phone"].value == "555-0100"
+    adv = _advances(decision)
+    assert adv and adv[0].to_checkpoint == "intake.done"
+
+
+async def test_readback_needs_a_bare_affirmation() -> None:
+    """'yes, but ...' carries new content: no deterministic promotion."""
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    state = _readback_state(pb, "yes but it's 555-0199")
+    llm = CannedLLM({"slots": {"phone": "555-0199"}, "advance": "intake.done"})
+    decision = await Director(pb, llm).evaluate(state)
+    assert _writes(decision)["phone"].status == "provisional"
+    assert not _advances(decision)
+
+
+async def test_affirmation_without_confirm_steer_promotes_nothing() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    state = _readback_state(pb, "yes", steer=None)
+    llm = CannedLLM({"slots": {}, "advance": "intake.done"})
+    decision = await Director(pb, llm).evaluate(state)
+    assert "phone" not in _writes(decision)
+    assert not _advances(decision)
+
+
+async def test_readback_without_advance_clears_stale_steer() -> None:
+    """Confirmed but the verdict stays: drop the 'still need confirmation' steer."""
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    state = _readback_state(pb, "yes")
+    decision = await Director(pb, CannedLLM({"slots": {}})).evaluate(state)
+    assert _writes(decision)["phone"].status == "confirmed"
+    notes = [e for e in decision.events if isinstance(e, SteeringNoteEvent)]
+    assert notes and notes[-1].text == ""
+
+
+async def test_readback_skipped_on_expr_only_pass() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    state = _readback_state(pb, "yes")
+    decision = await Director(pb, CannedLLM({})).evaluate(state, expr_only=True)
+    assert not _writes(decision)
+
+
+# ---------------------------------------------------------------------------
+# Caller corrections to a confirmed hard slot ("yes" ... then a change of mind)
+# ---------------------------------------------------------------------------
+
+
+def _confirmed_phone_log(pb: Playbook, user: str) -> EventLog:
+    log = EventLog()
+    log.append(
+        AdvanceEvent(from_checkpoint=None, to_checkpoint="intake.collect", rule="init")
+    )
+    log.append(
+        SlotWriteEvent(key="phone", value="555-0100", status="confirmed", by="director")
+    )
+    log.append(UtteranceEvent(role="assistant", text="And your name?"))
+    log.append(UtteranceEvent(role="user", text=user))
+    return log
+
+
+def _apply(log: EventLog, decision, pb: Playbook) -> ConversationState:
+    for e in decision.events:
+        log.append(e)
+    return ConversationState.fold(log, playbook=pb)
+
+
+async def test_anchored_correction_replaces_confirmed_slot_and_blocks() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    log = _confirmed_phone_log(pb, "Sam. Actually my number is 555-0199")
+    state = ConversationState.fold(log, playbook=pb)
+    llm = CannedLLM(
+        {
+            "slots": {"name": "Sam", "phone": "555-0199"},
+            "spans": {"phone": "555-0199"},
+            "advance": "intake.done",
+        }
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    write = _writes(decision)["phone"]
+    assert write.value == "555-0199"
+    assert write.status == "provisional"
+    assert write.correction is True
+    assert not _advances(decision)  # the corrected value must be read back first
+    notes = [e for e in decision.events if isinstance(e, SteeringNoteEvent)]
+    assert notes and "confirmation of: phone" in notes[-1].text
+
+    folded = _apply(log, decision, pb)
+    assert folded.slots["phone"].value == "555-0199"
+    assert folded.slots["phone"].status == "provisional"
+
+    # Read-back of the corrected value, caller says "yes": confirmed, advances.
+    log.append(UtteranceEvent(role="assistant", text="So 555-0199, right?"))
+    log.append(UtteranceEvent(role="user", text="yes"))
+    state = ConversationState.fold(log, playbook=pb)
+    decision = await Director(pb, CannedLLM({"advance": "intake.done"})).evaluate(state)
+    assert _writes(decision)["phone"].status == "confirmed"
+    assert _writes(decision)["phone"].value == "555-0199"
+    adv = _advances(decision)
+    assert adv and adv[0].to_checkpoint == "intake.done"
+
+
+async def test_unanchored_reextraction_cannot_unseat_confirmed_slot() -> None:
+    pb = Playbook.from_yaml(PER_SLOT_YAML)
+    log = _confirmed_phone_log(pb, "Sam")
+    state = ConversationState.fold(log, playbook=pb)
+    llm = CannedLLM(
+        {"slots": {"name": "Sam", "phone": "555-0199"}, "advance": "intake.done"}
+    )
+    decision = await Director(pb, llm).evaluate(state)
+    assert _writes(decision)["phone"].correction is False
+    folded = _apply(log, decision, pb)
+    assert folded.slots["phone"].value == "555-0100"  # never-downgrade holds
+    assert folded.slots["phone"].status == "confirmed"
+
+
+def test_fold_correction_runs_invalidates() -> None:
+    pb = Playbook.from_yaml(
+        textwrap.dedent("""
+        journeys:
+          j:
+            checkpoints:
+              - id: c
+                slots:
+                  date: {type: str, gate: hard, invalidates: [slot_id]}
+                  slot_id: {type: str}
+              - id: done
+                terminal: true
+        """)
+    )
+    log = EventLog()
+    log.append(AdvanceEvent(from_checkpoint=None, to_checkpoint="j.c", rule="init"))
+    log.append(
+        SlotWriteEvent(key="date", value="fri", status="confirmed", by="director")
+    )
+    log.append(SlotWriteEvent(key="slot_id", value="s1", status="confirmed", by="tool"))
+    log.append(
+        SlotWriteEvent(
+            key="date",
+            value="sat",
+            status="provisional",
+            by="director",
+            correction=True,
+        )
+    )
+    state = ConversationState.fold(log, playbook=pb)
+    assert state.slots["date"].value == "sat"
+    assert state.slots["date"].status == "provisional"
+    assert "slot_id" not in state.slots

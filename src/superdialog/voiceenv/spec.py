@@ -73,6 +73,8 @@ class UserSpec(_Frozen):
     facts: dict[str, Any] = Field(default_factory=dict)
     persona: Persona
     opening: str | None = None
+    # Fixed caller turns: when set, a ScriptedUser replays them (regressions).
+    script: tuple[str, ...] = ()
 
 
 class WorldSpec(_Frozen):

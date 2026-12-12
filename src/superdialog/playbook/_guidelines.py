@@ -359,6 +359,67 @@ _ORDINAL_WORD_RE = re.compile(
 )
 
 
+# Hindi / Hinglish day words, spoken in Indian calls in either script. The
+# Director is told to pass the caller's relative words through untouched (see
+# DATE_DISCIPLINE), so "kal" / "कल" arrive here as-is; without this table they
+# fell through unparsed and a `type: date` slot silently stayed empty, leaving
+# a booking flow stuck on "which day?". "kal" means both yesterday and
+# tomorrow; it is read as tomorrow because a date slot in a voice call is
+# almost always a booking date (`future_only` slots reject the past anyway).
+_HINDI_DAY_WORDS = {
+    "aaj": "today", "aj": "today", "आज": "today",
+    "kal": "tomorrow", "kl": "tomorrow", "कल": "tomorrow",
+    "parson": "day after tomorrow", "parso": "day after tomorrow",
+    "parsoon": "day after tomorrow", "परसों": "day after tomorrow",
+    "परसो": "day after tomorrow",
+    "narson": "3 days", "narso": "3 days", "नरसों": "3 days", "नरसो": "3 days",
+    "somvar": "monday", "somwar": "monday", "सोमवार": "monday",
+    "mangalvar": "tuesday", "mangalwar": "tuesday", "मंगलवार": "tuesday",
+    "budhvar": "wednesday", "budhwar": "wednesday", "बुधवार": "wednesday",
+    "guruvar": "thursday", "guruwar": "thursday", "veervar": "thursday",
+    "brihaspativar": "thursday", "गुरुवार": "thursday", "वीरवार": "thursday",
+    "बृहस्पतिवार": "thursday",
+    "shukravar": "friday", "shukrawar": "friday", "शुक्रवार": "friday",
+    "shanivar": "saturday", "shaniwar": "saturday", "शनिवार": "saturday",
+    "ravivar": "sunday", "raviwar": "sunday", "itvaar": "sunday",
+    "itwar": "sunday", "रविवार": "sunday", "इतवार": "sunday",
+}
+_HINDI_NEXT = {"agle", "agla", "agli", "अगले", "अगला", "अगली"}
+# Words a caller wraps a day in ("kal ka", "सोमवार को", "parson subah wala"):
+# particles and times of day, which say nothing about WHICH day.
+_HINDI_FILLER = {
+    "ka", "ki", "ke", "ko", "liye", "wala", "wali", "vala", "din", "hi",
+    "subah", "sube", "dopahar", "shaam", "sham", "raat",
+    "का", "की", "के", "को", "लिए", "वाला", "वाली", "दिन", "ही",
+    "सुबह", "दोपहर", "शाम", "रात",
+}
+
+
+def _hindi_day_to_english(text: str) -> str:
+    """'कल का' -> 'tomorrow', 'agle somvar' -> 'next monday'; other text as-is.
+
+    Only rewrites when EVERY word is a known day word, "next" marker or filler,
+    so a sentence that merely contains "kal" is never mistaken for a date.
+    """
+    words = text.split()
+    if not words:
+        return text
+    day: str | None = None
+    nxt = False
+    for w in words:
+        if w in _HINDI_DAY_WORDS and day is None:
+            day = _HINDI_DAY_WORDS[w]
+        elif w in _HINDI_NEXT:
+            nxt = True
+        elif w not in _HINDI_FILLER:
+            return text
+    if day is None:
+        return text
+    if nxt and day in _WEEKDAYS:
+        return f"next {day}"
+    return day
+
+
 def _sub_ordinal_words(text: str) -> str:
     return _ORDINAL_WORD_RE.sub(lambda m: str(_ORDINAL_WORDS[m.group(1)]), text)
 
@@ -424,11 +485,13 @@ def normalize_date(value: object, now: datetime | None):
     """
     if not isinstance(value, str):
         return value
-    v = re.sub(r"[?!.,]+$", "", value.strip().lower()).strip()
+    # "।" is the Devanagari full stop: a Hindi STT transcript ends with it.
+    v = re.sub(r"[?!.,।]+$", "", value.strip().lower()).strip()
     # A caller frames a date with a leading filler word ("on August 15",
     # "for the 15th") more often than bare -- strip it once so every pattern
     # below (weekday, day-of-month, month-day) matches either form the same.
     v = re.sub(r"^(?:on|for|at)\s+", "", v)
+    v = _hindi_day_to_english(v)
     # "ninth" -> "9" before every digit-based pattern below runs.
     v = _sub_ordinal_words(v)
     if now is not None:

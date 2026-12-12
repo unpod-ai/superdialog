@@ -635,8 +635,23 @@ class PlaybookAgent:
         # Reached only on normal completion — a GeneratorExit raised at the
         # yield above propagates out of the finally, so the host's aclose()
         # stays clean and the pass-through below is skipped on abort.
+        #
+        # A Talker that waited on the Director (hard gate) renders from the
+        # ADVANCED state, so on a terminal step it has already streamed the
+        # very say_verbatim the runtime also put in pass-through: the caller
+        # heard the goodbye twice. A line the Talker already spoke is not
+        # repeated. Each line that is spoken is separated from what came
+        # before by a space: hosts concatenate chunks, and "…hain" + "Koi
+        # baat nahi…" reached TTS as one glued word "hainKoi".
+        already = {
+            c.text.strip() for c in talker_chunks if c.text and not c.filler
+        }
+        spoke_any = any(c.text for c in talker_chunks)
         for line in pass_through:
-            yield StreamChunk(text=line)
+            if line.strip() in already:
+                continue
+            yield StreamChunk(text=(" " + line) if spoke_any else line)
+            spoke_any = True
         if suppress:
             full = " ".join(pass_through).strip()
         else:

@@ -90,8 +90,11 @@ class InProcessPlaybook:
         director_model: str | None = None,
         talker_model: str | None = None,
         traversal_dir: str | None = None,
+        http: Any = None,
     ) -> None:
         self._path = playbook_path
+        # Declared-tool HTTP callable; None keeps the production httpx one.
+        self._http = http
         self._talker = talker_model or agent_model
         self._director = director_model or agent_model
         self._traversal_dir = traversal_dir
@@ -108,6 +111,7 @@ class InProcessPlaybook:
             hold_timeout=_OFFLINE_HOLD_S,
             settle_before_speak=True,
             traversal_dir=self._traversal_dir,
+            http=self._http,
         )
         # Duck-typed: real DialogMachine has it; test fakes may not.
         register = getattr(machine, "register_llm_callback", None)

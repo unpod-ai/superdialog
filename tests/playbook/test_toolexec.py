@@ -720,3 +720,74 @@ async def test_ssrf_opt_out_permits_localhost() -> None:
     ex = ToolExecutor(http=FakeHttp([(200, {"data": {}})]), allow_private_hosts=True)
     events = await ex.execute(_get("http://localhost:8000/x"), _state())
     assert events[-1].ok is True
+
+
+async def test_python_tool_args_render_from_body() -> None:
+    # An on_enter python tool is called with no args; its body supplies them
+    # from slots, the way an http tool's body does.
+    got: list[dict] = []
+
+    async def fn(args, state):
+        got.append(args)
+        return {"ok": True}
+
+    spec = ToolSpec(
+        id="check_area",
+        type="python",
+        body={
+            "address": "{{ slots.pin }}",
+            "package_name": "{{ slots.named_test }}",
+            "booking_confirmed": True,
+            "missing": "{{ slots.not_there }}",
+        },
+        store_response_as="area",
+    )
+    ex = ToolExecutor(http=FakeHttp([]), python_tools={"check_area": fn})
+    events = await ex.execute(spec, _state(pin="140301", named_test="LFT"))
+    assert got == [{"address": "140301", "package_name": "LFT", "booking_confirmed": True}]
+    call = next(e for e in events if isinstance(e, ToolCallEvent))
+    assert call.args == got[0]
+    assert any(isinstance(e, ToolResultEvent) and e.ok for e in events)
+
+
+async def test_python_tool_body_args_are_coerced_by_declared_args() -> None:
+    got: list[dict] = []
+
+    async def fn(args, state):
+        got.append(args)
+        return {}
+
+    spec = ToolSpec(
+        id="create_member",
+        type="python",
+        body={"age": "{{ slots.age }}"},
+        args={"age": SlotSpec(type="int")},
+    )
+    ex = ToolExecutor(http=FakeHttp([]), python_tools={"create_member": fn})
+    await ex.execute(spec, _state(age="26"))
+    assert got == [{"age": 26}]
+
+
+async def test_python_tool_explicit_args_win_over_body() -> None:
+    got: list[dict] = []
+
+    async def fn(args, state):
+        got.append(args)
+        return {}
+
+    spec = ToolSpec(id="t", type="python", body={"x": "{{ slots.x }}"})
+    ex = ToolExecutor(http=FakeHttp([]), python_tools={"t": fn})
+    await ex.execute(spec, _state(x="from-slot"), args={"x": "explicit"})
+    assert got == [{"x": "explicit"}]
+
+
+async def test_python_tool_without_body_still_gets_empty_args() -> None:
+    got: list[dict] = []
+
+    async def fn(args, state):
+        got.append(args)
+        return {}
+
+    ex = ToolExecutor(http=FakeHttp([]), python_tools={"t": fn})
+    await ex.execute(ToolSpec(id="t", type="python"), _state())
+    assert got == [{}]

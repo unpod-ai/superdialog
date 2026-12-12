@@ -200,8 +200,9 @@ class ConversationState(BaseModel):
                     existing
                     and existing.status == "confirmed"
                     and e.status == "provisional"
+                    and not e.correction
                 ):
-                    continue  # never downgrade
+                    continue  # never downgrade (except a caller correction)
                 unchanged = existing is not None and existing.value == e.value
                 s.slots[skey] = SlotValue(
                     value=copy.deepcopy(e.value),
