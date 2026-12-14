@@ -46,6 +46,12 @@ class LitellmProvider:
         #     flush=True,
         # )
         merged = {**self.default_opts, **apply_json_mode(opts)}
+        # complete() reads ONE response. A caller's stream flag (it arrives
+        # through stream()'s empty-stream retry below) made litellm return a
+        # CustomStreamWrapper, and `.choices` raised: the closing round of a
+        # prompt brain crashed on vLLM Gemma.
+        merged.pop("stream", None)
+        merged.pop("stream_options", None)
         _resolve_dynamic_credentials(merged)
         t0 = time.perf_counter()
         try:
