@@ -796,6 +796,16 @@ async def test_tool_only_round_has_no_ttft() -> None:
     assert records[1].first_token_at is not None
 
 
+async def test_round_record_names_the_model() -> None:
+    records: list[RoundRecord] = []
+    agent = agent_with(FakeProvider([["hi"]]))
+    agent.hooks = PromptHooks(on_round_end=records.append)
+
+    await agent.turn("go")
+
+    assert records[0].model == "fake/model"
+
+
 async def test_hook_failure_is_contained() -> None:
     def boom(*_: Any) -> None:
         raise ValueError("hook broke")

@@ -88,6 +88,8 @@ class RoundRecord:
     usage: dict[str, Any] | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: BaseException | None = None
+    #: The provider's model id, or "" when it does not expose one.
+    model: str = ""
 
 
 @dataclass
@@ -499,6 +501,7 @@ class PromptAgent:
                         usage=usage,
                         tool_calls=[dict(c) for c in calls],
                         error=error,
+                        model=str(getattr(self._provider, "model", "") or ""),
                     ),
                 )
             if closing and calls:
