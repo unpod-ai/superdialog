@@ -37,7 +37,11 @@ def _normalize_tool_calls(raw: list[dict[str, Any]]) -> list[ToolCall]:
 
 
 class LLMAgent:
-    """Bare-bones chat agent backed by an :class:`LLMProvider`."""
+    """Bare-bones chat agent backed by an :class:`LLMProvider`.
+
+    It returns tool calls without running them; use :class:`PromptAgent` for
+    an agent that executes its tools.
+    """
 
     def __init__(
         self,
