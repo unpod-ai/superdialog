@@ -1,9 +1,9 @@
 """SuperDialog -- standalone dialog state machine framework."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 from .agent import Agent, TurnResult
-from .agents import LLMAgent
+from .agents import ROUND_BREAK, LLMAgent, PromptAgent, PromptHooks
 from .chat_context import ChatContext, ChatMessage
 from .dialog_machine import DialogMachine
 from .flow import Flow, FlowSet, create_dialog_flow
@@ -48,7 +48,10 @@ __all__ = [
     "NullObserver",
     "NullSessionStore",
     "Observer",
+    "PromptAgent",
+    "PromptHooks",
     "PythonTool",
+    "ROUND_BREAK",
     "Session",
     "SessionHandle",
     "SessionRecord",
