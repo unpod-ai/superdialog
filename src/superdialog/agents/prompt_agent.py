@@ -275,6 +275,20 @@ class PromptAgent:
         """Add a system message to history; the next request carries it."""
         self._messages.append({"role": "system", "content": text})
 
+    def request_messages(
+        self, text: str, *, directive: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The messages :meth:`stream` sends for ``text``, in order: the prompt,
+        ``system_extras()``, history, ``directive`` (if any), the user message.
+        """
+        extra = [{"role": "system", "content": directive}] if directive else []
+        return [
+            *self._system_messages(),
+            *self._messages,
+            *extra,
+            {"role": "user", "content": text},
+        ]
+
     async def turn(
         self,
         text: str,
@@ -300,13 +314,7 @@ class PromptAgent:
         only the text already yielded. Recording runs synchronously in
         ``finally``, because an ``await`` under ``GeneratorExit`` raises.
         """
-        extra = [{"role": "system", "content": directive}] if directive else []
-        messages = [
-            *self._system_messages(),
-            *self._messages,
-            *extra,
-            {"role": "user", "content": text},
-        ]
+        messages = self.request_messages(text, directive=directive)
         spoken: list[str] = []
         self._turn_no += 1
         self._reset_turn_state()

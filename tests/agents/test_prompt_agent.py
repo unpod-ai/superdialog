@@ -708,6 +708,23 @@ async def test_language_directive() -> None:
     assert all(m["content"] != "Reply in Hindi." for m in agent.messages)
 
 
+async def test_request_messages_is_what_stream_sends() -> None:
+    provider = FakeProvider([["a"], ["b"]])
+    agent = agent_with(
+        provider, system_extras=lambda: [{"role": "system", "content": "today"}]
+    )
+    await collect(agent.stream("hello"))
+
+    expected = agent.request_messages("again", directive="Reply in Hindi.")
+    await collect(agent.stream("again", directive="Reply in Hindi."))
+
+    assert provider.messages(1) == expected
+    assert expected[-2:] == [
+        {"role": "system", "content": "Reply in Hindi."},
+        {"role": "user", "content": "again"},
+    ]
+
+
 async def test_system_extras_called_per_request() -> None:
     seen: list[int] = []
 
