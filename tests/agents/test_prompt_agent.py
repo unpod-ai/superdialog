@@ -937,3 +937,103 @@ def test_merge_tool_deltas_drops_nameless_calls() -> None:
     assert _merge_tool_deltas(deltas) == [
         {"id": "id_lookup_0", "name": "lookup", "arguments": '{"a": 1}'}
     ]
+
+
+# ── closing round, tool names and hang-ups (ported from supervoice PR 144) ──
+
+
+def _schema(name: str) -> dict[str, Any]:
+    return {"type": "function", "name": name, "parameters": {"type": "object"}}
+
+
+async def test_no_request_carries_a_stream_option() -> None:
+    """A stream flag leaked into the provider's empty-stream retry and crashed it."""
+    provider = FakeProvider([[tool_call("lookup")], ["done"]])
+    await collect(lookup_agent(provider).stream("go"))
+
+    assert all("stream" not in r["opts"] for r in provider.requests)
+
+
+async def test_a_self_hosted_closing_round_is_offered_no_tools() -> None:
+    provider = FakeProvider([[tool_call("lookup")], ["The price is 499."]])
+    agent = agent_with(
+        provider,
+        python_tools={"lookup": make_tool()},
+        tool_schemas={"lookup": LOOKUP_SCHEMA},
+        closing_round_tools=False,
+    )
+    agent.MAX_TOOL_ROUNDS = 1
+
+    assert "".join(await collect(agent.stream("price?"))) == "The price is 499."
+    assert provider.requests[0]["tools"]
+    closing = provider.requests[1]
+    assert closing["tools"] is None and "tool_choice" not in closing["opts"]
+
+
+async def test_a_tool_call_written_as_text_is_never_spoken_or_kept() -> None:
+    provider = FakeProvider(
+        [[tool_call("lookup")], ["Your slot is booked. ", "call:", 'book{"id": 7}']]
+    )
+    agent = lookup_agent(provider)
+    agent.MAX_TOOL_ROUNDS = 1
+
+    spoken = "".join(await collect(agent.stream("book it")))
+
+    assert spoken == "Your slot is booked. "
+    assert "call:" not in agent.messages[-1]["content"]
+
+
+async def test_a_held_tail_that_is_not_a_call_is_spoken() -> None:
+    provider = FakeProvider([[tool_call("lookup")], ["Please ca", "ll me back."]])
+    agent = lookup_agent(provider)
+    agent.MAX_TOOL_ROUNDS = 1
+
+    assert "".join(await collect(agent.stream("x"))) == "Please call me back."
+
+
+async def test_a_hyphenated_name_runs_the_registered_tool() -> None:
+    calls: list[dict[str, Any]] = []
+    provider = FakeProvider([[tool_call("lookup-item", {"q": 1})], ["Found."]])
+    agent = agent_with(
+        provider,
+        python_tools={"lookup_item": make_tool("ok", calls)},
+        tool_schemas={"lookup_item": _schema("lookup_item")},
+    )
+
+    await collect(agent.stream("find it"))
+
+    assert calls == [{"q": 1}]
+    request = next(m for m in agent.messages if m.get("tool_calls"))
+    assert request["tool_calls"][0]["function"]["name"] == "lookup_item"
+
+
+def _ends_call(name: str, content: str) -> bool:
+    return name == "end_call" and json.loads(content).get("status") == "ending_call"
+
+
+async def test_a_successful_hang_up_stops_the_turn() -> None:
+    provider = FakeProvider([["Goodbye! ", tool_call("end_call")], ["extra round"]])
+    agent = agent_with(
+        provider,
+        python_tools={"end_call": make_tool({"status": "ending_call"})},
+        tool_schemas={"end_call": _schema("end_call")},
+        ends_call=_ends_call,
+    )
+
+    spoken = await collect(agent.stream("that's all"))
+
+    assert len(provider.requests) == 1
+    assert "extra round" not in "".join(spoken)
+
+
+async def test_a_refused_hang_up_keeps_the_turn_going() -> None:
+    provider = FakeProvider([[tool_call("end_call")], ["Anything else?"]])
+    agent = agent_with(
+        provider,
+        python_tools={"end_call": make_tool({"status": "refused"})},
+        tool_schemas={"end_call": _schema("end_call")},
+        ends_call=_ends_call,
+    )
+
+    assert "".join(await collect(agent.stream("bye"))) == "Anything else?"
+    assert len(provider.requests) == 2

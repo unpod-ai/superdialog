@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
@@ -173,6 +174,59 @@ def _joined(parts: list[str]) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
+#: A tool call the model wrote as TEXT: Gemma's ``<|tool_call>call:name{...}``
+#: (any tool tag), or ``call:name{...}`` once the server strips special tokens.
+_TOOL_CALL_TEXT_RE = re.compile(
+    r"<\|?\s*/?\s*tool_call\s*[|>]|(?<!\S)call:(?=[A-Za-z_])", re.IGNORECASE
+)
+#: How such a call starts: a tail that is a prefix of one is held back.
+_TOOL_CALL_OPENERS = ("call:", "<|tool_call", "<tool_call")
+
+
+def _tool_call_tail(text: str) -> int:
+    """Where a trailing fragment that may still open a tool call starts.
+
+    ``len(text)`` when there is none: ``"... ca"`` waits for ``"ll:x"``.
+    """
+    for start in (max(text.rfind(" "), text.rfind("\n")) + 1, text.rfind("<")):
+        frag = text[start:].lower() if start >= 0 else ""
+        if frag and any(o.startswith(frag) for o in _TOOL_CALL_OPENERS):
+            return start
+    return len(text)
+
+
+class _SpeechOnly:
+    """The closing round's text, cut where a tool call written as text starts.
+
+    With no tools offered (or with ``tool_choice="none"`` a self-hosted server
+    ignores) the model may still write a call, which comes back as content. It
+    must reach neither the listener nor history. A tail that may still grow
+    into one is held until it can be told apart.
+    """
+
+    def __init__(self) -> None:
+        self.held = ""
+        self.dropped = ""
+
+    def feed(self, text: str) -> str:
+        if self.dropped or not text:
+            return ""
+        self.held += text
+        found = _TOOL_CALL_TEXT_RE.search(self.held)
+        if found:
+            # Only the call's name is kept: its arguments carry caller data.
+            self.dropped = self.held[found.start() :].split("{", 1)[0][:80] or "?"
+            self.held = self.held[: found.start()]
+        cut = len(self.held) if self.dropped else _tool_call_tail(self.held)
+        out, self.held = self.held[:cut], self.held[cut:]
+        return out
+
+    def flush(self) -> str:
+        out = "" if self.dropped else self.held
+        self.held = ""
+        return out
+
+
 class PromptAgent:
     """Tool-calling prompt engine. Implements the :class:`~superdialog.Agent`
     protocol, plus :meth:`stream`, :meth:`greet`, :meth:`recover` and
@@ -190,6 +244,12 @@ class PromptAgent:
             prompt. Keeps the prompt byte-stable (cacheable) while per-request
             facts such as today's date stay current.
         hooks: Optional observation hooks.
+        closing_round_tools: Offer the tools (with ``tool_choice="none"``) on
+            the closing round. Pass ``False`` for a backend that ignores
+            ``tool_choice`` (self-hosted vLLM, SGLang).
+        ends_call: ``(tool name, result) -> bool``: True when that result ends
+            the conversation (a successful hang-up). The turn then stops
+            instead of asking the model for another round.
     """
 
     #: Bound on tool rounds in one turn. After the last one, a single closing
@@ -222,11 +282,15 @@ class PromptAgent:
         tool_schemas: dict[str, dict[str, Any]] | None = None,
         system_extras: Callable[[], list[dict[str, Any]]] | None = None,
         hooks: PromptHooks | None = None,
+        closing_round_tools: bool = True,
+        ends_call: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._prompt = prompt
         self._provider: LLMProvider = resolve_llm(llm) if isinstance(llm, str) else llm
         self._system_extras = system_extras
         self.hooks = hooks or PromptHooks()
+        self._closing_round_tools = closing_round_tools
+        self._ends_call = ends_call
         self._python_tools: dict[str, Any] = dict(python_tools or {})
         schemas = tool_schemas or {}
         self._tools_payload = [
@@ -450,13 +514,8 @@ class PromptAgent:
         """The tool-round loop. Appends each round's reply to ``spoken``."""
         for round_idx in range(self.MAX_TOOL_ROUNDS + 1):
             closing = round_idx == self.MAX_TOOL_ROUNDS
-            opts: dict[str, Any] = {"stream": True}
-            if self._tools_payload:
-                # Tools stay in the closing request so the prompt prefix (and
-                # its cache) is unchanged; tool_choice="none" forbids a call.
-                opts["tools"] = self._tools_payload
-                if closing:
-                    opts["tool_choice"] = "none"
+            opts = self._round_opts(closing)
+            speech = _SpeechOnly() if closing else None
             info = RoundInfo(turn=self._turn_no, round=round_idx + 1)
             deltas: list[dict[str, Any]] = []
             parts: list[str] = []
@@ -475,13 +534,17 @@ class PromptAgent:
                     if delta:
                         deltas.append(delta)
                     text = chunk.text
+                    if speech is not None:
+                        text = speech.feed(text or "")
                     if not text:
                         continue
-                    if first_token_at is None:
-                        first_token_at = time.perf_counter()
-                        self._fire("on_first_token", info)
+                    first_token_at = first_token_at or self._first_token(info)
                     parts.append(text)
                     yield text
+                if speech is not None and (tail := speech.flush()):
+                    first_token_at = first_token_at or self._first_token(info)
+                    parts.append(tail)
+                    yield tail
             except Exception as exc:
                 error = exc
                 raise
@@ -504,13 +567,20 @@ class PromptAgent:
                         model=str(getattr(self._provider, "model", "") or ""),
                     ),
                 )
-            if closing and calls:
+            if speech is not None and speech.dropped:
                 _log.warning(
-                    "[prompt-agent] closing round still asked for %s; not run",
-                    [c.get("name") for c in calls],
+                    "[prompt-agent] turn %s: closing round wrote a tool call as "
+                    "text; not spoken: %r",
+                    info.turn,
+                    speech.dropped,
                 )
-            if not calls or closing:
+            if closing:
+                self._warn_closing_round(info.turn, "".join(parts), calls)
                 return
+            if not calls:
+                return
+            for call in calls:
+                call["name"] = self._tool_name(call["name"])
             reply = "".join(parts)
             if reply.strip():
                 # Let the host speak this round's words before the tools run.
@@ -519,6 +589,7 @@ class PromptAgent:
             messages.append(request)
             self._turn_trace.append(request)
             self._turn_traced_rounds += 1
+            ended = False
             for i, call in enumerate(calls):
                 name = str(call.get("name") or "")
                 self._fire("on_tool_start", name)
@@ -538,6 +609,70 @@ class PromptAgent:
                         "content": self._history_tool_content(content),
                     }
                 )
+                ended = ended or (
+                    self._ends_call is not None and self._ends_call(name, content)
+                )
+            if ended:
+                _log.info(
+                    "[prompt-agent] turn %s: call ended; no further rounds", info.turn
+                )
+                return
+
+    def _round_opts(self, closing: bool) -> dict[str, Any]:
+        """One round's provider options.
+
+        No ``stream`` flag: every provider's ``stream()`` sets its own, and one
+        passed through leaked into the empty-stream retry's ``complete()``. A
+        hosted API enforces ``tool_choice="none"``, so the closing round keeps
+        the tools and the cached prompt prefix. A self-hosted vLLM or SGLang
+        route does not: the model still wrote a call, the server dropped it,
+        and the round came back empty. ``closing_round_tools=False`` offers
+        such a route no tools on that one round.
+        """
+        if not self._tools_payload:
+            return {}
+        if not closing:
+            return {"tools": self._tools_payload}
+        if not self._closing_round_tools:
+            return {}
+        return {"tools": self._tools_payload, "tool_choice": "none"}
+
+    def _first_token(self, info: RoundInfo) -> float:
+        self._fire("on_first_token", info)
+        return time.perf_counter()
+
+    def _warn_closing_round(
+        self, turn: int, reply: str, calls: list[dict[str, Any]]
+    ) -> None:
+        """Log what the closing round got wrong. Nothing is made up to say."""
+        if calls:
+            _log.warning(
+                "[prompt-agent] turn %s: closing round still asked for %s; not run",
+                turn,
+                [c.get("name") for c in calls],
+            )
+        if not reply.strip():
+            _log.warning(
+                "[prompt-agent] turn %s: closing round returned no text; "
+                "nothing more is spoken this turn",
+                turn,
+            )
+
+    def _tool_name(self, name: str) -> str:
+        """The registered tool ``name`` means, accepting ``-`` for ``_``.
+
+        Models write ``action-home-serviceability`` for a tool registered as
+        ``action_home_serviceability``; each such call used to be answered
+        "unknown tool". The exact name always wins; an unregistered name is
+        returned as is, and reported unknown.
+        """
+        if name in self._python_tools:
+            return name
+        fixed = name.replace("-", "_")
+        if fixed not in self._python_tools:
+            return name
+        _log.info("[prompt-agent] tool %r called as %r", fixed, name)
+        return fixed
 
     async def _run_tool(self, call: dict[str, Any]) -> str:
         """Run one tool call; return its result as tool-message content.
