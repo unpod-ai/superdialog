@@ -1007,6 +1007,55 @@ async def test_a_hyphenated_name_runs_the_registered_tool() -> None:
     assert request["tool_calls"][0]["function"]["name"] == "lookup_item"
 
 
+@pytest.mark.parametrize("called", ["Get_Docs", "GET-DOCS", " get_docs ", "get-docs"])
+async def test_a_case_or_space_variant_runs_the_registered_tool(called: str) -> None:
+    calls: list[dict[str, Any]] = []
+    provider = FakeProvider([[tool_call(called, {"q": 1})], ["Found."]])
+    agent = agent_with(
+        provider,
+        python_tools={"get_docs": make_tool("ok", calls)},
+        tool_schemas={"get_docs": _schema("get_docs")},
+    )
+
+    await collect(agent.stream("find it"))
+
+    assert calls == [{"q": 1}]
+    request = next(m for m in agent.messages if m.get("tool_calls"))
+    assert request["tool_calls"][0]["function"]["name"] == "get_docs"
+
+
+async def test_an_exact_name_beats_a_case_match() -> None:
+    exact: list[dict[str, Any]] = []
+    other: list[dict[str, Any]] = []
+    provider = FakeProvider([[tool_call("Get_Docs", {"q": 1})], ["Found."]])
+    agent = agent_with(
+        provider,
+        python_tools={
+            "Get_Docs": make_tool("a", exact),
+            "get_docs": make_tool("b", other),
+        },
+        tool_schemas={"Get_Docs": _schema("Get_Docs"), "get_docs": _schema("get_docs")},
+    )
+
+    await collect(agent.stream("find it"))
+
+    assert exact == [{"q": 1}] and other == []
+
+
+async def test_an_unmatched_name_is_still_unknown() -> None:
+    calls: list[dict[str, Any]] = []
+    provider = FakeProvider([[tool_call("get_docs_v2")], ["Sorry."]])
+    agent = agent_with(
+        provider,
+        python_tools={"get_docs": make_tool("ok", calls)},
+        tool_schemas={"get_docs": _schema("get_docs")},
+    )
+
+    await collect(agent.stream("find it"))
+
+    assert calls == []
+
+
 def _ends_call(name: str, content: str) -> bool:
     return name == "end_call" and json.loads(content).get("status") == "ending_call"
 

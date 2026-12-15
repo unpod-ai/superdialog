@@ -658,21 +658,29 @@ class PromptAgent:
                 turn,
             )
 
-    def _tool_name(self, name: str) -> str:
-        """The registered tool ``name`` means, accepting ``-`` for ``_``.
+    @staticmethod
+    def _tool_key(name: str) -> str:
+        """A tool name reduced to what a model can vary: case, spaces, ``-``/``_``."""
+        return name.strip().lower().replace("-", "_")
 
-        Models write ``action-home-serviceability`` for a tool registered as
-        ``action_home_serviceability``; each such call used to be answered
-        "unknown tool". The exact name always wins; an unregistered name is
-        returned as is, and reported unknown.
+    def _tool_name(self, name: str) -> str:
+        """The registered tool ``name`` means.
+
+        Models write ``action-home-serviceability``, ``Get_Docs`` or `` get_docs ``
+        for a tool registered as ``action_home_serviceability`` / ``get_docs``;
+        each such call used to be answered "unknown tool", and the model then
+        answered without the tool. A name matches on its key (stripped,
+        lower-cased, ``-`` as ``_``). The exact name always wins; an unmatched
+        name is returned as is, and reported unknown.
         """
         if name in self._python_tools:
             return name
-        fixed = name.replace("-", "_")
-        if fixed not in self._python_tools:
-            return name
-        _log.info("[prompt-agent] tool %r called as %r", fixed, name)
-        return fixed
+        key = self._tool_key(name)
+        for registered in self._python_tools:
+            if self._tool_key(registered) == key:
+                _log.info("[prompt-agent] tool %r called as %r", registered, name)
+                return registered
+        return name
 
     async def _run_tool(self, call: dict[str, Any]) -> str:
         """Run one tool call; return its result as tool-message content.
