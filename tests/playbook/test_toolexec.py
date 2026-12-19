@@ -685,6 +685,66 @@ async def test_response_under_cap_returns_json(monkeypatch) -> None:
     await client.aclose()
 
 
+def _must_not_run(_request):
+    raise AssertionError("shared client used despite an injected one")
+
+
+async def test_injected_client_replaces_shared_client(monkeypatch) -> None:
+    import httpx
+
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"via": "injected"})
+
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(_must_not_run))
+    monkeypatch.setattr(toolexec, "_client", shared)
+    injected = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    status, data = await toolexec.httpx_http(
+        method="GET",
+        url="https://api.test/x",
+        headers={},
+        body=None,
+        timeout=5.0,
+        client=injected,
+    )
+    assert (status, data) == (200, {"via": "injected"})
+    assert seen == ["https://api.test/x"]
+    await injected.aclose()
+    await shared.aclose()
+
+
+async def test_injected_client_refusal_fails_the_tool(monkeypatch) -> None:
+    """A name that passes validate_url's text check is stopped by the host's client.
+
+    ``10.20.0.20.sslip.io`` resolves to a private IP, but validate_url never
+    resolves DNS. The host's guarded client is the layer that refuses it; the
+    executor must surface that refusal as a failed result, never a success.
+    """
+    from functools import partial
+
+    import httpx
+
+    monkeypatch.setattr(toolexec, "_backoff", lambda a: 0.0)
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(_must_not_run))
+    monkeypatch.setattr(toolexec, "_client", shared)
+    attempts: list[str] = []
+
+    def refuse(request):
+        attempts.append(request.url.host)
+        raise httpx.ConnectError("blocked: resolves to an internal address")
+
+    guarded = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    ex = ToolExecutor(http=partial(toolexec.httpx_http, client=guarded))
+    events = await ex.execute(_get("http://10.20.0.20.sslip.io/x"), _state())
+    assert events[-1].ok is False
+    assert "blocked" in (events[-1].error or "")
+    assert attempts and set(attempts) == {"10.20.0.20.sslip.io"}
+    await guarded.aclose()
+    await shared.aclose()
+
+
 # --- task 5: SSRF guard on the rendered URL -------------------------------
 
 
