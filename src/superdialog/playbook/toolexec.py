@@ -521,8 +521,8 @@ class ToolExecutor:
 
 
 #: One shared AsyncClient, built lazily, never closed — so an HTTPS tool call
-#: does not pay a fresh TCP+TLS handshake every time. Tests inject a
-#: MockTransport by setting this module global before calling httpx_http.
+#: does not pay a fresh TCP+TLS handshake every time. Used only when the
+#: caller injects no ``client`` (see httpx_http).
 _client: "Any | None" = None
 
 
@@ -542,8 +542,15 @@ async def httpx_http(
     headers: dict[str, str],
     body: Any,
     timeout: float,
+    client: Any | None = None,
 ) -> tuple[int, Any]:
-    """Production HTTP callable backed by a shared httpx client.
+    """Production HTTP callable backed by an httpx ``AsyncClient``.
+
+    ``client`` lets the host own egress policy: bind its own client (e.g. one
+    whose transport refuses internal addresses at connect time) with
+    ``functools.partial(httpx_http, client=guarded)`` and pass that as
+    ``http=``. The host owns that client's lifetime. ``None`` uses the shared
+    module client, which only has ``validate_url``'s text check in front of it.
 
     Caps the response at 1 MiB: a content-length precheck plus a byte count
     during the streamed read (so a chunked hostile body can't OOM before the
@@ -551,7 +558,7 @@ async def httpx_http(
     failed ToolResultEvent and does NOT retry it (an oversized body stays
     oversized). JSON is returned parsed; non-JSON as ``{"text": ...}``.
     """
-    client = _get_client()
+    client = client if client is not None else _get_client()
     async with client.stream(
         method, url, headers=headers, json=body, timeout=timeout
     ) as resp:
