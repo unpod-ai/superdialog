@@ -579,7 +579,10 @@ class PlaybookAgent:
                 # authoritative reply. (Live-streamed Talker chunks were
                 # already yielded; that is an accepted streaming limitation.)
                 advanced = self.runtime.state.checkpoint_id != entry_cp
-                suppress = advanced and bool(pass_through)
+                # Same when it spoke the very line the runtime already logged.
+                suppress = bool(pass_through) and (
+                    advanced or talker_text in [p.strip() for p in pass_through]
+                )
                 if talker_text and not suppress:
                     # The runtime never sees Talker speech; log it here —
                     # exactly once, partial or complete.

@@ -874,7 +874,8 @@ tools:
   - {id: hold_slot, method: POST, url: "...", tier: compensable,
      compensate: release_hold}
   - {id: release_hold, method: POST, url: "..."}
-  - {id: charge_card, method: POST, url: "...", tier: irreversible}
+  - {id: charge_card, method: POST, url: "...", tier: irreversible,
+     requires: [card_ref, amount]}
 ```
 
 **Rewind** (`playbook/runtime.py::PlaybookRuntime.rewind`) restores
@@ -898,6 +899,43 @@ uses to advance; an `irreversible` one needs every required slot
 *confirmed*, plus - when the host passes
 `PlaybookAgent(intercept_llm=...)` - a single fast classifier call that
 fails **closed**.
+
+**List what a risky tool needs in `requires`.** The checkpoint's required
+slots are those of the step *running* the tool, and a booking step usually
+has none because an earlier step collected them. `requires` belongs to the
+tool, so it holds wherever the tool runs:
+
+- `irreversible`: every key confirmed. `compensable`: every key filled, and
+  confirmed if any step gates it `hard`. Keys are what the tool's templates
+  read: `dob`, or `partner:dob` for another entity.
+- While a detail is unsettled the step is held: none of its tools run, its
+  `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
+  give or correct the detail right there. Unless the slot says `gate: soft`,
+  it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
+  confirms it. Then the tools run. A terminal step ends only after that.
+- The caller can still decline, say goodbye or ask something else: `llm`
+  rules and interrupts work on a held step. Leaving it logs what was not sent
+  as a `DegradedEvent` and tells the Talker not to claim it. A terminal step
+  left this way ends without its `say_verbatim` and with no `outcome`. The
+  *next* step's scripted line and outcome are yours to get right, so reach a
+  success step through `pipeline.ok` or `results.X.ok`, never an `llm` rule.
+- Give the step a `turn_budget` and `on_failure` so an unanswered question
+  cannot hold the call open.
+- If the caller cannot supply the key (only a tool or rule sets it, and it
+  did not), nobody is asked: the tool stays unsent and the step's `expr`
+  rules run, so give it a failure route such as `not results.hold.ok`.
+- A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
+  the event is not replayed.
+- A pipeline is checked as a whole before its first step, ignoring each
+  tool's `when`, so put only always-needed keys on a conditional tool.
+- Two places cannot ask: a `strict` step, and in a `multi_entity` playbook a
+  step whose entity is not the one missing a detail. Put `requires` on the
+  advance rule that leads there too.
+
+Loading fails on an unknown key, on a key only the same pipeline sets, or on
+`requires` without a risky tier. It warns about a risky tool that would run
+with nothing to check. Not checked: a tool run as `middleware.refresh_with`
+or as another tool's `compensate`.
 
 ### Loop 2 — the Supervisor (opt-in)
 

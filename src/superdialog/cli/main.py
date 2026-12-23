@@ -586,6 +586,7 @@ async def _playbook_chat_loop(playbook_path: str, model: str) -> None:
 
     from superdialog.llm.litellm_provider import LitellmProvider
     from superdialog.playbook import Playbook, httpx_http
+    from superdialog.playbook.events import UtteranceEvent
     from superdialog.playbook.runtime import PlaybookRuntime
     from superdialog.playbook.talker import Talker
 
@@ -616,10 +617,16 @@ async def _playbook_chat_loop(playbook_path: str, model: str) -> None:
 
     async def _speak() -> None:
         print("agent> ", end="", flush=True)
+        version, said = runtime.state.version, ""
         async for chunk in talker.speak(runtime.state):
             if chunk.text:
+                said += chunk.text
                 print(chunk.text, end="", flush=True)
         print()
+        if said.strip():  # "yes" only confirms a read-back that is in the log
+            runtime.log.append(
+                UtteranceEvent(role="assistant", text=said, spoke_from_version=version)
+            )
 
     print(f"Playbook demo on {model} — type 'quit' to exit.\n")
     pass_through = await runtime.start()

@@ -704,6 +704,8 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
 - an `advance_when[].requires` key not declared in any checkpoint's `slots`
   and not written by that rule's own `set` (a typo'd key at a hard gate
   would deadlock the checkpoint)
+- a tool's `requires` without a `compensable`/`irreversible` tier, naming a
+  key nothing can set, or one only its own pipeline sets
 
 ### `PlaybookAgent`
 
@@ -832,7 +834,9 @@ risk (`runtime.py::PlaybookRuntime._intercept`): reversible/unannotated -
 no check; compensable - a pure expr guard (required slots meet the same
 per-slot gate the Director uses, no repair in flight); irreversible - every
 required slot must be *confirmed*, plus, when an `intercept_llm` is
-configured, one fast classifier call that **fails closed**. Unannotated
+configured, one fast classifier call that **fails closed**. In both tiers
+the tool's own `requires` is checked too, whichever step runs it, and holds
+the step while the caller is asked (`playbook/holds.py`). Unannotated
 playbooks never activate the guard.
 
 **Quiescence guarantee:** when `start()` or `on_user_text()` returns, the
@@ -944,6 +948,7 @@ Judge semantics:
 | `ttl_seconds` / `on_expire` | `None` | Reserved - TTL scheduling is deferred |
 | `args` | `dict[str, SlotSpec] = {}` | Typed call args, coerced before execution |
 | `tier` | `"reversible" \| "compensable" \| "irreversible" \| None` | Reversibility tier governing rewind and interception. `None` (default) infers conservatively at rewind time and never activates the interception guard |
+| `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed for `irreversible`, slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
 | `compensate` | `str \| None` | Tool id that undoes an ok result on rewind (required for a compensable tool to be rewindable) |
 
 `ToolSpec.effective_tier` (property) is the tier rewind safety actually

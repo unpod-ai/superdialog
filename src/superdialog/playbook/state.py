@@ -27,7 +27,6 @@ from .events import (
 )
 from .models import Playbook, SlotSpec
 
-
 #: A resume-stack entry older than this many subsequent advances is stale:
 #: "resuming" to it would teleport the caller minutes backward. Reaped by the
 #: fold (pure — no event needed; the non-resume is visible in traversals).
@@ -108,10 +107,13 @@ class ConversationState(BaseModel):
     slots: dict[str, SlotValue] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
+    tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     scratchpad: list[str] = Field(default_factory=list)
     steering_note: str | None = None
     steering_kind: str = "steer"
+    # State version behind the last assistant line; 0 for canned prompts.
+    spoke_from_version: int = 0
     summary: str = ""
     silence_count: int = 0  # silences since checkpoint entry (reset on advance)
     ended: bool = False
@@ -147,14 +149,23 @@ class ConversationState(BaseModel):
         # advances `continue` above before reaching the AdvanceEvent branch,
         # so they never bump it — dead detours don't age live ones.
         adv_seq = 0
+        calls: list[ToolCallEvent] = []
         for e in log.replay():
             s.version = e.version
+            if isinstance(e, ToolCallEvent):
+                calls.append(e)  # a revert does not un-send a request
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the
                 # caller heard, so this runs BEFORE the dead-version check.
                 for i in range(len(s.transcript) - 1, -1, -1):
                     if s.transcript[i].version == e.utterance_version:
+                        if (
+                            "?" in s.transcript[i].text
+                            and "?" not in e.heard_text
+                            and all(m.role == "user" for m in s.transcript[i + 1 :])
+                        ):
+                            s.spoke_from_version = 0  # cut off before the question
                         s.transcript[i] = TranscriptEntry(
                             role=s.transcript[i].role,
                             text=e.heard_text,
@@ -190,6 +201,8 @@ class ConversationState(BaseModel):
                         # N-turn hysteresis only if [turn-trace] shows
                         # oscillation.
                         s.language = e.language
+                else:
+                    s.spoke_from_version = e.spoke_from_version or 0
             elif isinstance(e, SlotWriteEvent):
                 spec = specs.get(e.key)
                 if spec and spec.authoritative and e.by == "talker":
@@ -287,6 +300,9 @@ class ConversationState(BaseModel):
                     s.now = None
             elif isinstance(e, SessionEndEvent):
                 s.ended, s.outcome = True, e.outcome
+        s.tools_called = {
+            c.tool for c in calls if c.version > s.checkpoint_entered_version
+        }
         return s
 
     # convenience used by expr judge and renderer

@@ -22,6 +22,7 @@ from .events import (
     SteeringNoteEvent,
 )
 from .expr import ExprError, evaluate
+from .holds import Hold, agrees, find_hold, needs_text, with_tool_slots
 from .models import Checkpoint, Playbook, SlotSpec
 from .state import ConversationState, SlotValue, _ekey
 
@@ -893,23 +894,7 @@ class Director:
         return isinstance(verdict, dict) and verdict.get("goodbye") is True
 
     def _slot_gate(self, key: str, cp: Checkpoint) -> str:
-        """Effective gate for ``key``: the slot's own ``gate`` if set, else the
-        checkpoint's gate when the author SET one, else soft.
-
-        Only an authored checkpoint gate is inherited. ``Checkpoint.gate``
-        defaults to "hard" so the Talker barriers on the Director; inheriting
-        that implicit default made every unannotated slot hard, Director writes
-        land provisional at hard gates, and nothing promotes them without
-        fast release -- so any ``requires`` on such a slot could never be met
-        and the checkpoint never advanced. Explicitly risky slots stay hard via
-        their own ``gate`` (and date slots default hard, see SlotSpec).
-        """
-        spec = cp.slots.get(key) or self._pb.slot_spec(key)
-        if spec is not None and spec.gate is not None:
-            return spec.gate
-        if "gate" in cp.model_fields_set:
-            return cp.gate
-        return "soft"
+        return self._pb.slot_gate(key, cp)
 
     def _requires_met(
         self, requires: list[str], cp: Checkpoint, state: ConversationState
@@ -1071,12 +1056,21 @@ class Director:
         if state.checkpoint_id is None or state.ended:
             return DirectorDecision()
         cp_ref = state.checkpoint_id
-        cp = self._pb.checkpoint(cp_ref)
-        promoted = [] if expr_only else self._readback_promotions(cp, state)
+        cp = with_tool_slots(self._pb, self._pb.checkpoint(cp_ref))
+        hold = find_hold(self._pb, state)
+        # The caller is being asked for a tool's details: the LLM-free shortcuts
+        # must not leave the step before the answer is read.
+        held = hold is not None and hold.askable
+        if expr_only:
+            promoted = []
+        elif hold is not None and held:
+            promoted = self._agreed_details(hold, cp, state)
+        else:
+            promoted = self._readback_promotions(cp, state)
         if not promoted:
-            return await self._evaluate(cp, cp_ref, state, expr_only)
+            return await self._evaluate(cp, cp_ref, state, expr_only, held)
         decision = await self._evaluate(
-            cp, cp_ref, _with_slot_writes(state, promoted), expr_only
+            cp, cp_ref, _with_slot_writes(state, promoted), expr_only, held
         )
         if decision.degraded:
             return decision
@@ -1086,6 +1080,38 @@ class Director:
             # confirmation" steer so the Talker does not ask again.
             events.append(SteeringNoteEvent(text="", kind="steer"))
         return decision.model_copy(update={"events": events})
+
+    def _agreed_details(
+        self, hold: Hold, cp: Checkpoint, state: ConversationState
+    ) -> list[Event]:
+        """The caller's "yes" confirms the details a held step read back.
+
+        Only when the last thing they heard was the Talker speaking on this
+        step with the current values in view, and nothing is missing (then the
+        open question is the missing one). A strict step reads nothing back.
+        """
+        seen = max(
+            state.checkpoint_entered_version,
+            *(state.slots[k].version for k in hold.unconfirmed),
+            0,
+        )
+        if (
+            cp.strict
+            or hold.missing
+            or state.spoke_from_version < seen
+            or not agrees(_last_user_text(state))
+        ):
+            return []
+        return [
+            SlotWriteEvent(
+                key=key.rpartition(":")[2],
+                value=state.slots[key].value,
+                status="confirmed",
+                by="director",
+                entity=state.slots[key].entity,
+            )
+            for key in hold.unconfirmed
+        ]
 
     def _readback_promotions(
         self, cp: Checkpoint, state: ConversationState
@@ -1137,14 +1163,17 @@ class Director:
         cp_ref: str,
         state: ConversationState,
         expr_only: bool,
+        held: bool = False,
     ) -> DirectorDecision:
-        expr_events = self._expr_advance(cp, state, cp_ref)
+        expr_events = [] if held else self._expr_advance(cp, state, cp_ref)
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
             return DirectorDecision()
 
-        affirmation_events = self._bare_affirmation_advance(cp, state, cp_ref)
+        affirmation_events = (
+            [] if held else self._bare_affirmation_advance(cp, state, cp_ref)
+        )
         if affirmation_events:
             return DirectorDecision(events=affirmation_events)
 
@@ -1365,9 +1394,10 @@ class Director:
                         detail=f"unknown_interrupt_id:{interrupt_id}",
                     )
                 )
+            waiting = self._pb.checkpoint(cp_ref).terminal  # or it would have ended
             if spec is not None and (
                 spec.to == cp_ref or spec.to in state.resume_stack
-            ):
+            ) and not (waiting and gb is not None and spec.id == gb.id):
                 # Already at (or inside the detour of) this interrupt's target.
                 # Re-firing would push the current step onto its own resume
                 # stack and later "resume" back to itself, stranding the real
@@ -1402,6 +1432,7 @@ class Director:
                 wrap_pending = (state.steering_note or "").startswith(_WRAP_MARKER)
                 if (
                     missing
+                    and not held  # already asked for; the caller still leaves
                     and not wrap_pending
                     and self._pb.checkpoint(spec.to).terminal
                     and _wrap_would_complete(self._pb, cp, peek)
@@ -1601,12 +1632,8 @@ class Director:
             and state.slots[k].status != "confirmed"
             and self._slot_gate(k, cp) == "hard"
         ]
-        parts = []
-        if missing:
-            parts.append(f"still need: {', '.join(missing)}")
-        if unconfirmed:
-            parts.append(f"still need confirmation of: {', '.join(unconfirmed)}")
-        return f"{_STEER_PREFIX} — {'; '.join(parts)}. Ask for these naturally."
+        needs = needs_text(missing, unconfirmed)
+        return f"{_STEER_PREFIX} — {needs}. Ask for these naturally."
 
 
 def _same_decision(llm: dict[str, Any], routed: dict[str, Any] | None) -> bool:

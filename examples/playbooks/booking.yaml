@@ -141,6 +141,11 @@ tools:
     # The response lands in results.booking_result for exprs and templates.
     store_response_as: booking_result
     timeout: 10
+    # A real-world write this playbook cannot undo. `requires` holds wherever
+    # the tool runs: until all three are confirmed nothing is sent and the
+    # assistant asks for what is missing.
+    tier: irreversible
+    requires: [name, service, date]
 
 # Pipelines run tools in order and route on typed results
 # (ok | failed | http_<code>).

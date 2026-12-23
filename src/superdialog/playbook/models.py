@@ -315,6 +315,12 @@ class ToolSpec(BaseModel):
     # unannotated playbooks behave exactly as before.
     tier: Literal["reversible", "compensable", "irreversible"] | None = None
     compensate: str | None = None  # tool id that undoes an ok result on rewind
+    # Slots this tool must not run without, checked wherever it runs (on_enter,
+    # pipeline, webhook handler): the step that runs a tool is rarely the step
+    # that collected its details. Keys are storage keys, exactly what the tool's
+    # own `{{ slots.X }}` templates read. irreversible → each must be confirmed;
+    # compensable → each must meet its per-slot gate. Risky tiers only.
+    requires: list[str] = Field(default_factory=list)
 
     @property
     def effective_tier(self) -> str:
@@ -513,6 +519,32 @@ class Playbook(BaseModel):
                 return p
         raise KeyError(pipeline_id)
 
+    def step_tools(self, cp: Checkpoint) -> list[ToolSpec]:
+        """Tools ``cp`` runs, in order (a terminal step never runs a pipeline)."""
+        ids = list(cp.on_enter)
+        if cp.pipeline and not cp.terminal:
+            ids += [s.tool for s in self.pipeline(cp.pipeline).steps]
+        return [self.tool(tool_id) for tool_id in ids]
+
+    def slot_gate(self, key: str, cp: Checkpoint) -> str:
+        """Effective gate for ``key``: the slot's own ``gate`` if set, else the
+        checkpoint's gate when the author SET one, else soft.
+
+        Only an authored checkpoint gate is inherited. ``Checkpoint.gate``
+        defaults to "hard" so the Talker barriers on the Director; inheriting
+        that implicit default made every unannotated slot hard, Director writes
+        land provisional at hard gates, and nothing promotes them without
+        fast release -- so any ``requires`` on such a slot could never be met
+        and the checkpoint never advanced. Explicitly risky slots stay hard via
+        their own ``gate`` (and date slots default hard, see SlotSpec).
+        """
+        spec = cp.slots.get(key) or self.slot_spec(key)
+        if spec is not None and spec.gate is not None:
+            return spec.gate
+        if "gate" in cp.model_fields_set:
+            return cp.gate
+        return "soft"
+
     def slot_spec(self, key: str) -> SlotSpec | None:
         for j in self.journeys.values():
             for cp in j.checkpoints:
@@ -660,6 +692,57 @@ class Playbook(BaseModel):
                     f"tool {t.id!r}: unknown compensate tool {t.compensate!r}"
                 )
 
+        # Same deadlock argument as advance_when below: a key nothing can ever
+        # write would block the tool for good.
+        settable = {
+            key if cp.entity == "caller" else f"{cp.entity}:{key}"
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+            for key in (
+                *(k for k, s in cp.slots.items() if not s.authoritative),
+                *(k for r in cp.advance_when for k in r.set),
+            )
+        }
+        writers = {
+            key: {t.id for t in self.tools if key in t.slot_updates}
+            for t in self.tools
+            for key in t.slot_updates
+        }
+        ran_on_enter = {
+            tool_id
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+            for tool_id in cp.on_enter
+        }
+        for t in self.tools:
+            if t.requires and t.tier not in ("compensable", "irreversible"):
+                raise ValueError(
+                    f"tool {t.id!r}: requires is only checked for tier "
+                    "'compensable' or 'irreversible'"
+                )
+            for req in t.requires:
+                if req not in settable and req not in writers:
+                    raise ValueError(
+                        f"tool {t.id!r}: requires key {req!r} is not a slot the "
+                        "caller can fill, nor set by a rule or tool"
+                    )
+                for p in self.pipelines:
+                    step_ids = {s.tool for s in p.steps}
+                    others = (q for q in self.pipelines if q is not p)
+                    elsewhere = ran_on_enter | {s.tool for q in others for s in q.steps}
+                    if (
+                        t.id in step_ids
+                        and req not in settable
+                        and writers[req] <= step_ids - elsewhere
+                    ):
+                        # Slot writes land when the pipeline ENDS, and the gate
+                        # runs before it starts: it would never open.
+                        raise ValueError(
+                            f"tool {t.id!r}: requires key {req!r} is only set "
+                            f"inside the same pipeline {p.id!r}; pass it with "
+                            "env_updates instead"
+                        )
+
         def need_cp(ref: str, ctx: str) -> None:
             if ref not in ids:
                 raise ValueError(f"{ctx}: unknown checkpoint {ref!r}")
@@ -712,6 +795,26 @@ class Playbook(BaseModel):
             need_cp(self.policies.silence.then, "policies.silence.then")
         if self.initial:
             need_cp(self.initial, "initial")
+        return self
+
+    @model_validator(mode="after")
+    def _warn_unguarded_tools(self) -> "Playbook":
+        """A risky tier whose guard has no details to check protects nothing."""
+        steps = {p.id: {s.tool for s in p.steps} for p in self.pipelines}
+        unguarded = {t for h in self.handlers for t in steps[h.pipeline]}
+        for j in self.journeys.values():
+            for cp in j.checkpoints:
+                if not any(s.required for s in cp.slots.values()):
+                    unguarded |= {*cp.on_enter, *steps.get(cp.pipeline or "", ())}
+        for t in self.tools:
+            risky = t.tier in ("compensable", "irreversible")
+            if risky and not t.requires and t.id in unguarded:
+                _log.warning(
+                    "[playbook] tool %r is %s but runs where no required slot is "
+                    "checked; list the details it needs in `requires`",
+                    t.id,
+                    t.tier,
+                )
         return self
 
     # -- io -------------------------------------------------------------------

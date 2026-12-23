@@ -87,7 +87,7 @@ TURN(user_text):
 | G19 | `max_hops` = 8 per quiesce; exhaustion → `DegradedEvent` | never-wedge |
 | G20 | turn budget → wrap-up steer → grace → **forced advance** (a call can never camp forever) | never-wedge |
 | G21 | resume integrity: nested detours unwind level-by-level; a **corroborated** advance beats the forced return; held detours skip resume. Secondary fallback (stranded-entry reaper): stack entries expire after 6 advances — resuming older ones would teleport the caller | never-loop |
-| G36 | tool interception ladder: reversible = free · compensable = expr guard · irreversible = confirmed slots + fail-**closed** classifier; deny steers deduped | blast radius |
+| G36 | tool interception ladder: reversible = free · compensable = expr guard · irreversible = confirmed slots + fail-**closed** classifier; a tool's own `requires` holds the whole step until settled; deny steers deduped | blast radius |
 
 ### Talker / speech
 
