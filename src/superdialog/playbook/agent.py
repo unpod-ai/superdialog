@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, cast
@@ -34,6 +36,38 @@ from .talker import SpeechChunk, SpokenLine, StreamsLLM, Talker
 from .toolexec import HttpFn, PythonToolFn
 
 logger = logging.getLogger(__name__)
+
+#: Sentence ends (Latin and Devanagari) for finishing a sentence a Director
+#: advance landed in the middle of.
+_SENTENCE_END = re.compile(r"[.?!\u0964\u0965\u2026]")
+#: Most characters spoken past an advance to finish the sentence already
+#: begun: a sentence that runs on stops there and the new step speaks.
+_FINISH_SENTENCE_MAX_CHARS = 160
+#: A caller turn that arrives this soon after the previous one, before the
+#: agent has spoken any reply to it, continues the same answer.
+_FRAGMENT_WINDOW_S = 3.0
+
+
+@dataclass
+class _TurnMark:
+    """What the next turn needs to know about the previous one."""
+
+    user_version: int  # log version of the caller's utterance
+    started: float  # time.monotonic() when the turn began
+    director: asyncio.Future | None = None
+    spoke: bool = False  # any non-filler reply text was handed to the host
+
+
+def _mid_sentence(chunks: list[SpeechChunk]) -> bool:
+    """True when the spoken (non-filler) text stops inside a sentence."""
+    text = "".join(c.text for c in chunks if c.text and not c.filler).rstrip()
+    return bool(text) and not _SENTENCE_END.search(text[-1])
+
+
+def _through_sentence_end(text: str) -> tuple[str, bool]:
+    """``text`` up to and including its first sentence end, and whether one was found."""
+    m = _SENTENCE_END.search(text)
+    return (text[: m.end()], True) if m else (text, False)
 
 
 class _LLMTimer:
@@ -218,6 +252,7 @@ class PlaybookAgent:
         self._started_at: datetime | None = None
         self._greeting_checkpoint: str | None = None
         self._playbook = playbook
+        self._last_turn: _TurnMark | None = None
 
     # ---- Agent Protocol -----------------------------------------------------
 
@@ -419,6 +454,7 @@ class PlaybookAgent:
         task group / cancel scope; the background task sidesteps that.
         """
         pass_through = await self._ensure_started()
+        await self._rewind_unanswered_fragment()
         # Post-terminal short-circuit: once the session has ended, a further
         # user turn must NOT resurrect the call. Both production Westgate
         # transcripts show the flow speaking after it ended — the closing
@@ -481,12 +517,17 @@ class PlaybookAgent:
         self.runtime.log.append(
             UtteranceEvent(role="user", text=text, language=language)
         )
+        mark = _TurnMark(
+            user_version=self.runtime.log.version, started=time.monotonic()
+        )
+        self._last_turn = mark
         entry_cp = self.runtime.state.checkpoint_id
 
         # Start the Director concurrently so it is (usually) quiescent by the
         # time the Talker barriers at a hard gate. Nothing cancels this task;
         # it is shielded and always awaited in the finally below.
         director = asyncio.ensure_future(run_director())
+        mark.director = director
 
         # First-turn double-greeting guard: if we are still at the checkpoint
         # where greet() spoke, wait briefly for the Director to advance before
@@ -510,13 +551,38 @@ class PlaybookAgent:
         talker_chunks: list[SpeechChunk] = []
         completed_normally = False
         speech = self._talker.speak(speak_state, director_done=director_done)
+        #: The Director advanced mid-reply and the stale rest was dropped: the
+        #: new step speaks after the cleanup below (see ``_speak_advanced``).
+        stale_cut = False
+        finishing = 0  # characters spoken past the advance, finishing a sentence
         try:
             async for chunk in speech:
-                talker_chunks.append(chunk)
                 if (
                     quiescent.is_set()
                     and chunk.spoke_from_version < self.runtime.state.version
                 ):
+                    # The caller is mid-sentence: finish the sentence already
+                    # begun (bounded) instead of cutting it mid-word, then stop.
+                    # "सर, weekly rent plan" followed by silence was the live
+                    # symptom of cutting here unconditionally.
+                    if (
+                        chunk.text
+                        and _mid_sentence(talker_chunks)
+                        and (finishing < _FINISH_SENTENCE_MAX_CHARS)
+                    ):
+                        head, ended = _through_sentence_end(chunk.text)
+                        finishing += len(head)
+                        talker_chunks.append(
+                            SpeechChunk(
+                                text=head,
+                                spoke_from_version=chunk.spoke_from_version,
+                            )
+                        )
+                        mark.spoke = mark.spoke or bool(head.strip())
+                        yield StreamChunk(text=head)
+                        if not ended:
+                            continue
+                    stale_cut = True
                     # This chunk was rendered from a version of state that is
                     # now superseded -- speaking it (or anything after it in
                     # this generation) would be an audible stale/repeated
@@ -546,10 +612,13 @@ class PlaybookAgent:
                     # already relies on -- just applied live, per chunk,
                     # instead of only after the fact.
                     break
+                talker_chunks.append(chunk)
                 if chunk.text:
                     # GeneratorExit may be thrown here on barge-in: it unwinds
                     # straight to the finally (no task group to exit), so the
                     # foreign-task abort is clean.
+                    if not chunk.filler:
+                        mark.spoke = True
                     yield StreamChunk(text=chunk.text)
             else:
                 completed_normally = True
@@ -656,6 +725,7 @@ class PlaybookAgent:
         for line in pass_through:
             if line.strip() in already:
                 continue
+            mark.spoke = True
             yield StreamChunk(text=(" " + line) if spoke_any else line)
             spoke_any = True
         if suppress:
@@ -664,7 +734,89 @@ class PlaybookAgent:
             full = talker_text
             if pass_through:
                 full = (talker_text + " " + " ".join(pass_through)).strip()
+        if stale_cut and not pass_through and not self.runtime.state.ended:
+            # The new step has nothing of its own to pass through (no
+            # say_verbatim): without this the caller heard the cut reply and
+            # then silence until he spoke again.
+            fresh: list[str] = []
+            async for chunk in self._speak_advanced(spoke_any, fresh):
+                mark.spoke = mark.spoke or bool(chunk.text)
+                yield chunk
+            if fresh:
+                full = (full + " " + "".join(fresh).strip()).strip()
         yield StreamChunk(done=True, turn=Turn(text=full, metadata=self._metadata()))
+
+    async def _rewind_unanswered_fragment(self) -> None:
+        """Undo the previous turn's routing when the caller was still talking.
+
+        The speech layer can split one answer into several turns a few ms
+        apart ("नहीं।" / "अभी नहीं।" / "मैं सोचूँगा।"). Routed one by one, each
+        fragment moved the flow on its own -- not interested, then busy, then
+        goodbye -- before the agent said a word, and the call ended in
+        silence. When the previous turn is still unanswered (nothing but
+        filler reached the host) and this one follows within
+        ``_FRAGMENT_WINDOW_S``, its state effects are rewound: both fragments
+        stay in the transcript and the Director routes the whole answer once.
+        A rewind the runtime refuses (an irreversible tool ran) leaves the
+        previous routing in place.
+        """
+        prev, self._last_turn = self._last_turn, None
+        if prev is None or prev.spoke:
+            return
+        if time.monotonic() - prev.started > _FRAGMENT_WINDOW_S:
+            return
+        if prev.director is not None and not prev.director.done():
+            try:
+                await prev.director  # shielded; never rewind under a live Director
+            except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
+                pass
+        if self.runtime.log.version <= prev.user_version:
+            return  # the fragment changed nothing yet
+        before = self.runtime.state.checkpoint_id
+        outcome = await self.runtime.rewind(
+            prev.user_version, "caller_continued", by="runtime"
+        )
+        logger.info(
+            "[PlaybookAgent] caller continued before any reply: rewind %s "
+            "(%s -> %s) %s",
+            outcome.status,
+            before,
+            self.runtime.state.checkpoint_id,
+            outcome.detail,
+        )
+
+    async def _speak_advanced(
+        self, spoke_any: bool, out: list[str]
+    ) -> AsyncIterator[StreamChunk]:
+        """Speak and log one reply from the (advanced) current step.
+
+        Used after a Director advance cut the speculative reply. The Director
+        is already quiescent, so no barrier is needed. A barge-in during this
+        speech (GeneratorExit at a yield) still logs what was spoken.
+        """
+        chunks: list[SpeechChunk] = []
+        speech = self._talker.speak(self.runtime.state)
+        try:
+            async for chunk in speech:
+                chunks.append(chunk)
+                if chunk.text:
+                    text = chunk.text
+                    if spoke_any and not any(c.text for c in chunks[:-1]):
+                        text = " " + text.lstrip()
+                    out.append(chunk.text)
+                    yield StreamChunk(text=text)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await speech.aclose()
+                said = "".join(c.text for c in chunks if not c.filler).strip()
+                if said:
+                    self.runtime.log.append(
+                        UtteranceEvent(
+                            role="assistant",
+                            text=said,
+                            spoke_from_version=chunks[-1].spoke_from_version,
+                        )
+                    )
 
     async def greet(self) -> AsyncIterator[StreamChunk]:
         """Speak and log the opening greeting (outbound-call: agent speaks first).

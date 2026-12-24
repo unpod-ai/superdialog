@@ -695,6 +695,35 @@ def _goodbye_classifier_prompt(
     ]
 
 
+#: The same single-purpose check as _GOODBYE_CLASSIFIER_INSTRUCTIONS, for
+#: every OTHER LLM-judged interrupt that ends the call (routes to a terminal
+#: step). Live QA: the shared verdict call fired "can't speak Hindi" on a
+#: plain Hindi question and "not interested" mid-pitch, and each hung up.
+_ENDING_CLASSIFIER_INSTRUCTIONS = (
+    "You are a strict binary classifier. Ending the call is irreversible, so "
+    "it needs clear evidence. Read the short exchange below and answer STRICT "
+    'JSON only: {{"match": true|false}}.\n\n'
+    "Answer true ONLY if the caller's last line clearly and explicitly says "
+    "this, in his own words:\n{when}\n\n"
+    "Answer false for everything else: questions, requests for information "
+    "or details, ordinary answers, hesitation, doubts, objections he still "
+    "wants answered, fillers, garbled or unclear speech, and any sentence that "
+    "merely mentions the topic. The language he speaks in is never itself the "
+    "signal. When unsure, answer false."
+)
+
+
+def _ending_classifier_prompt(
+    when: str, state: ConversationState
+) -> list[dict[str, str]]:
+    system = _ENDING_CLASSIFIER_INSTRUCTIONS.format(when=when)
+    convo = "\n".join(f"{m.role}: {m.text}" for m in state.transcript[-4:])
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": convo},
+    ]
+
+
 class _PipelineNs:
     """expr namespace: pipeline.ok / pipeline.failed over the 'pipeline' result key.
 
@@ -905,6 +934,31 @@ class Director:
         except ValueError:
             return False
         return isinstance(verdict, dict) and verdict.get("goodbye") is True
+
+    def _ends_call(self, spec: Any) -> bool:
+        """True when ``spec`` is an LLM-judged interrupt that ends the call."""
+        if getattr(spec, "judge", None) != "llm":
+            return False
+        try:
+            return bool(self._pb.checkpoint(spec.to).terminal)
+        except KeyError:
+            return False
+
+    async def _confirm_ending(self, spec: Any, state: ConversationState) -> bool:
+        """Dedicated yes/no check before a call-ending interrupt is honored.
+
+        Any failure (call error, unparseable or missing answer) is False: a
+        wrongly kept call costs one more turn, a wrongly ended one is lost.
+        """
+        try:
+            raw = await self._llm.complete(
+                _ending_classifier_prompt(spec.when, state),
+                **({"json_mode": True} if self._structured_output else {}),
+            )
+            verdict = json.loads(_strip_fences(getattr(raw, "text", raw)))
+        except Exception:  # noqa: BLE001 — degrade to "keep the call"
+            return False
+        return isinstance(verdict, dict) and verdict.get("match") is True
 
     def _slot_gate(self, key: str, cp: Checkpoint) -> str:
         return self._pb.slot_gate(key, cp)
@@ -1440,6 +1494,24 @@ class Director:
                 and interrupt_id == gb.id
                 and not _confirmed_goodbye(_last_user_text(state))
             ):
+                interrupt_id = None
+        if interrupt_id and (gb is None or interrupt_id != gb.id):
+            # Every other call-ending interrupt gets its own confirmation
+            # (the goodbye one is confirmed above, with its own guards).
+            claimed = next(
+                (i for i in self._pb.interrupts if i.id == interrupt_id), None
+            )
+            if (
+                claimed is not None
+                and self._ends_call(claimed)
+                and not await self._confirm_ending(claimed, state)
+            ):
+                logger.info(
+                    "[DIRECTOR] call-ending interrupt %s not confirmed; "
+                    "call continues cp=%s",
+                    interrupt_id,
+                    cp_ref,
+                )
                 interrupt_id = None
         if interrupt_id:
             spec = next((i for i in self._pb.interrupts if i.id == interrupt_id), None)
