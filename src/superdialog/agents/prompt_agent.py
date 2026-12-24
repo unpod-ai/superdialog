@@ -44,6 +44,7 @@ from ..llm.provider import LLMProvider
 from ..llm.resolver import resolve_llm
 from ..memory.protocol import (
     MemoryQuery,
+    MemoryResult,
     TurnMemory,
     build_query,
     passages_block,
@@ -460,13 +461,16 @@ class PromptAgent:
 
         Use after :meth:`correct_last_reply` so the model acts on the note it
         left. Yields like :meth:`stream`; counts as a turn. Reuses the last
-        lookup's passages.
+        lookup's passages, placed before the last user message: the cue's "system
+        note above" must be the host's.
         """
         self._turn_no += 1
+        last_user = max(self._last_user_index(), 0)
         messages = [
             *self._system_messages(),
-            *self._messages,
+            *self._messages[:last_user],
             *_system(self._last_passages),
+            *self._messages[last_user:],
             {"role": "user", "content": self.RECOVERY_CUE},
         ]
         async with aclosing(self._cued_reply(messages)) as chunks:
@@ -481,10 +485,7 @@ class PromptAgent:
         (it is part of ``spoken`` when it was heard), updates the transcript's
         last assistant message, and adds ``note`` as a system message.
         """
-        last_user = max(
-            (i for i, m in enumerate(self._messages) if m.get("role") == "user"),
-            default=-1,
-        )
+        last_user = self._last_user_index()
         replies = [
             m for m in self._messages[last_user + 1 :] if m.get("role") == "assistant"
         ]
@@ -514,17 +515,26 @@ class PromptAgent:
         #: How many of this turn's rounds are in ``_turn_trace``.
         self._turn_traced_rounds = 0
 
+    def _last_user_index(self) -> int:
+        """Where the most recent user message is in history, or -1."""
+        return max(
+            (i for i, m in enumerate(self._messages) if m.get("role") == "user"),
+            default=-1,
+        )
+
     def _system_messages(self) -> list[dict[str, Any]]:
         extras = self._system_extras() if self._system_extras is not None else []
         return [{"role": "system", "content": self._prompt}, *extras]
 
     async def _look_up(self, query: MemoryQuery) -> str:
         """The memory's block for ``query``, or "" when there is nothing to send."""
-        # Cleared first: an interrupted lookup must not leave an older turn's.
-        self._last_passages = ""
-        if self._memory is not None:
-            result = await recall_safely(self._memory, query, self._memory_timeout)
-            self._last_passages = passages_block(result)
+        if self._memory is None:
+            return ""
+        # Kept if the wait is interrupted: recover() must not use an older turn's
+        # passages, nor let the model guess at a question nobody looked up.
+        self._last_passages = passages_block(MemoryResult(complete=False))
+        result = await recall_safely(self._memory, query, self._memory_timeout)
+        self._last_passages = passages_block(result)
         return self._last_passages
 
     async def _chunks(

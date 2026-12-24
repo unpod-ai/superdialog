@@ -313,18 +313,38 @@ async def test_recover_reuses_the_last_passages_without_a_lookup() -> None:
     provider = FakeProvider([["It is Rs 4,999."], ["It is Rs 499."]])
     agent = agent_with(provider, memory=memory)
     await agent.turn("price?")
+    agent.correct_last_reply("It is", "The caller heard only: It is.")
 
     await collect(agent.recover())
 
     assert len(memory.queries) == 1
+    # "The system note above" in the cue is the host's note, not the passages.
     assert provider.messages() == [
         system(SYSTEM),
-        user("price?"),
-        said("It is Rs 4,999."),
         FOUND_BLOCK,
+        user("price?"),
+        said("It is"),
+        system("The caller heard only: It is."),
         user(PromptAgent.RECOVERY_CUE),
     ]
     assert len(memory.remembered) == 1
+
+
+async def test_recover_after_a_greeting_keeps_the_note_next_to_the_cue() -> None:
+    provider = FakeProvider([["Hello and welcome!"], ["How can I help?"]])
+    agent = agent_with(provider, memory=FakeMemory())
+    await collect(agent.greet())
+    agent.correct_last_reply("Hello", "The caller heard only: Hello.")
+
+    await collect(agent.recover())
+
+    assert provider.messages() == [
+        system(SYSTEM),
+        FOUND_BLOCK,
+        said("Hello"),
+        system("The caller heard only: Hello."),
+        user(PromptAgent.RECOVERY_CUE),
+    ]
 
 
 async def test_recover_never_uses_an_older_turns_passages() -> None:
@@ -341,3 +361,5 @@ async def test_recover_never_uses_an_older_turns_passages() -> None:
     await _cancel_while(agent, memory.hanging, "and Sunday?")
     await collect(agent.recover())
     assert FOUND_BLOCK not in provider.messages()
+    # The question still has no answer, so the model must not guess one.
+    assert UNFINISHED_BLOCK in provider.messages()
