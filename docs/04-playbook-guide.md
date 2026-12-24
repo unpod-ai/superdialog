@@ -928,18 +928,22 @@ tool, so it holds wherever the tool runs:
   *next* step's scripted line and outcome are yours to get right, so reach a
   success step through `pipeline.ok` or `results.X.ok`, never an `llm` rule.
   Leaving through a `resume: true` question is not logged until it returns.
-- A step entered on a goodbye or by the silence policy never asks: the tool
+- A step entered on a goodbye (the interrupt's `id` says "bye", or its `when`
+  does and the step is terminal) or by the silence policy never asks: the tool
   stays unsent and logged, and the step takes its `expr` rules, then
   `on_failure`, or ends the call with no `outcome`.
-- If the call leaves the step while its pipeline runs, a tool with `requires`
-  that has not been sent yet is not sent. What already ran is not undone.
+- If the call leaves the step, or one of its details changes, while its
+  pipeline runs, a tool with `requires` that has not been sent yet is not
+  sent. What already ran is not undone. After a change the pipeline starts
+  over once the new value is settled.
 - Only an *unsent* tool holds the script back. One that was sent and failed
   does not, so route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open.
 - If the caller cannot supply the key (only a tool or rule sets it, or it is
-  picked from a look-up that another step runs), nobody is asked: the tool stays unsent and the step's `expr`
-  rules run, so give it a failure route such as `not results.hold.ok`.
+  picked from a look-up that another step runs), nobody is asked: the tool
+  stays unsent and the step's `expr` rules run, so give it a failure route
+  such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
   the event is not replayed.
 - A pipeline is checked as a whole before its first step, ignoring each

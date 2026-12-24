@@ -66,6 +66,7 @@ _TURN_BUDGET_GRACE = 2  # extra turns past budget before on_failure routing
 #: (one-shot marker, same pattern as the Director's _WRAP_MARKER).
 COMPENSATE_MARKER = "Confirm before undoing"
 
+_RISKY = ("compensable", "irreversible")
 #: Deny reason when the step changed during the classifier call.
 _MOVED_ON = "the call has moved on"
 
@@ -121,8 +122,9 @@ class PlaybookRuntime:
         self._intercept_llm = intercept_llm
         self._state_cache: ConversationState | None = None
         self._state_cache_version = -1
-        # Tools being checked or sent, by the entry of the step they run for.
-        self._in_flight: list[tuple[int, tuple[str, ...]]] = []
+        # Tools being checked or sent, by the entry of the step they run for
+        # (None: a webhook handler's).
+        self._in_flight: list[tuple[int | None, tuple[str, ...]]] = []
         self._landed: anyio.Event | None = None  # set when one of them is done
         self._listening: list[list[str]] = []  # caller turns waiting for that
 
@@ -189,8 +191,13 @@ class PlaybookRuntime:
         hold = find_hold(self._pb, self.state)
         held = hold is not None and hold.askable
         judged = self.state
-        decision = await self._director.evaluate(judged)
         pass_through: list[str] = []
+        with self._listen() as heard:
+            decision = await self._director.evaluate(judged)
+        if self.state.ended and not judged.ended:
+            # A webhook finished the call meanwhile. Say what it said: a verdict
+            # on the step before could contradict it ("nothing was booked").
+            return heard
         if decision.degraded:
             # Loud by design: a silently-degraded Director re-speaks the current
             # checkpoint every turn (greeting loop) with zero console evidence.
@@ -249,14 +256,19 @@ class PlaybookRuntime:
         answered = False
         if hold is not None and held and not is_interrupt:
             needed = hold.missing + hold.unconfirmed
-            if any(state.slots.get(k) != judged.slots.get(k) for k in needed):
-                # Something newer settled or changed them during the verdict.
-                return await self._quiesce(hold_resume=True, caller=True)
+            # Something newer settled or changed these during the verdict.
+            stale = {k for k in needed if state.slots.get(k) != judged.slots.get(k)}
+            events = [
+                e
+                for e in events
+                if not isinstance(e, SlotWriteEvent)
+                or _ekey(e.entity, e.key) not in stale
+            ]
             answered = any(
                 isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in needed
                 for e in events
             )
-            if answered and agrees(_last_user_text(state)):
+            if (answered or stale) and agrees(_last_user_text(state)):
                 # A plain "yes" is to the tool, which runs next: the step's rules
                 # judge its result, not this turn's guess, and an older correction
                 # is no longer in flight. Any other move (a refusal) stands.
@@ -492,7 +504,7 @@ class PlaybookRuntime:
         The tool's own ``requires`` is checked in both tiers, on top of the
         running step's required slots.
         """
-        if spec.tier not in ("compensable", "irreversible"):
+        if spec.tier not in _RISKY:
             return None
         state = self.state
         if state.checkpoint_id is None:
@@ -552,15 +564,32 @@ class PlaybookRuntime:
         state = self.state
         return state.ended or state.checkpoint_entered_version != entered
 
-    def _busy(self) -> bool:
+    def _sending(self) -> bool:
         """The current step has a tool in flight."""
         entered = self.state.checkpoint_entered_version
         return any(e == entered for e, _ in self._in_flight)
 
+    def _busy(self) -> bool:
+        """As ``_sending``, or a risky tool the step is about to run is still
+        being sent by a webhook or the step before."""
+        if not self._in_flight or self.state.checkpoint_id is None:
+            return False
+        cp = self._pb.checkpoint(self.state.checkpoint_id)
+        risky = {t.id for t in self._pb.step_tools(cp) if t.tier in _RISKY}
+        return self._sending() or any(risky & set(ids) for _, ids in self._in_flight)
+
+    def _outdated(self, tool: ToolSpec, sent_from: ConversationState) -> bool:
+        """A running pipeline read its details from ``sent_from``; they are no
+        longer what ``tool`` may be sent with."""
+        slots = self.state.slots
+        return bool(unmet_requires(self._pb, tool, self.state)) or any(
+            slots[k].value != sent_from.slots[k].value for k in tool.requires
+        )
+
     @contextmanager
-    def _flight(self, *tool_ids: str) -> Iterator[None]:
-        """Mark the current step's tools as in flight, from their check on."""
-        flight = (self.state.checkpoint_entered_version, tool_ids)
+    def _flight(self, entered: int | None, *tool_ids: str) -> Iterator[None]:
+        """Mark tools as in flight, from their check on."""
+        flight = (entered, tool_ids)
         self._in_flight.append(flight)
         try:
             yield
@@ -570,24 +599,35 @@ class PlaybookRuntime:
                 self._landed.set()
                 self._landed = None
 
-    async def _wait_until_landed(self, heard: list[str]) -> None:
-        """Wait out the current step's request, collecting in ``heard`` what a
-        webhook's run says meanwhile: only the caller's own turn can speak it."""
+    @contextmanager
+    def _listen(self) -> Iterator[list[str]]:
+        """Collect what a webhook's run says: only a caller's turn can speak it."""
+        heard: list[str] = []
         self._listening.append(heard)
         try:
+            yield heard
+        finally:
+            self._listening = [h for h in self._listening if h is not heard]
+
+    async def _until_landed(self) -> list[str]:
+        """Wait out the current step's request; what was said meanwhile."""
+        with self._listen() as heard:
             while self._busy():
                 self._landed = self._landed or anyio.Event()
                 await self._landed.wait()
-        finally:
-            self._listening = [h for h in self._listening if h is not heard]
+        return heard
 
     def _tell_waiting(self, speech: list[str]) -> None:
         for heard in self._listening:
             heard.extend(speech)
 
-    async def _run_on_enter(self, spec: ToolSpec) -> bool:
+    async def _run_on_enter(self, spec: ToolSpec, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
-        with self._flight(spec.id):
+        if spec.requires and self._left(entered):
+            return False  # reported when the call left; the others still run
+        # An unguarded tool is not re-sent by a hop, so nobody has to wait for it.
+        guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
+        with self._flight(entered, spec.id) if guarded else nullcontext():
             deny = await self._intercept(spec)
             if deny is not None:
                 self._deny_steer(spec, deny)  # dedupes; no spam across hops
@@ -684,7 +724,7 @@ class PlaybookRuntime:
         pass_through: list[str] = []
         for _ in range(self._max_hops):
             if caller:
-                await self._wait_until_landed(pass_through)
+                pass_through.extend(await self._until_landed())
             if not await self._hop(pass_through, hold_resume=hold_resume):
                 break
         else:  # never went quiescent: audit the runaway hop loop
@@ -814,7 +854,7 @@ class PlaybookRuntime:
         moved, entered = False, state.checkpoint_entered_version
         for tool_id in cp.on_enter:
             spec = self._pb.tool(tool_id)
-            if spec.tier not in ("compensable", "irreversible") and not held_at_entry:
+            if spec.tier not in _RISKY and not held_at_entry:
                 continue
             state = self.state
             if (
@@ -823,18 +863,16 @@ class PlaybookRuntime:
                 or unmet_requires(self._pb, spec, state)  # its hold says why
             ):
                 continue
-            moved = await self._run_on_enter(spec) or moved
-            if self._left(entered):
-                return True  # the call moved on meanwhile
-        return moved
+            moved = await self._run_on_enter(spec, entered) or moved
+        return moved or self._left(entered)
 
     async def _run_checkpoint_pipeline(
         self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
     ) -> bool:
         """Run the checkpoint's pipeline; True when it routed (hop consumed)."""
-        entered = self.state.checkpoint_entered_version
+        entered, ref = self.state.checkpoint_entered_version, self.state.checkpoint_id
         tools = [self._pb.tool(s.tool) for s in self._pb.pipeline(pipeline_id).steps]
-        with self._flight(*(t.id for t in tools)):
+        with self._flight(entered, *(t.id for t in tools)):
             # Pre-materialization gate: check every step's tool BEFORE the first
             # side effect, so a denial never leaves a half-run pipeline behind.
             for spec in tools:
@@ -848,19 +886,33 @@ class PlaybookRuntime:
             for spec in tools:
                 self._clear_deny(spec)
 
-            def caller_gone(tool: ToolSpec) -> bool:
-                if not tool.requires or not self._left(entered):
-                    return False
-                self._log_unsent(tool.id, _MOVED_ON)
-                return True
+            before, stopped = self.state, False
 
-            result = await self._pipelines.run(pipeline_id, self.state, caller_gone)
+            def stop_before(tool: ToolSpec) -> bool:
+                nonlocal stopped
+                if tool.requires and self._left(entered):
+                    self._log_unsent(tool.id, _MOVED_ON)
+                    stopped = True
+                elif tool.requires:
+                    stopped = self._outdated(tool, before)
+                return stopped
+
+            result = await self._pipelines.run(pipeline_id, before, stop_before)
             self._apply(result.events)
-            if self._left(entered):
-                return True  # not the result of the step the call is on now
-            self.log.append(
-                ToolResultEvent(tool=pipeline_id, store_as="pipeline", ok=result.ok)
+            left = self._left(entered)
+            asked_aside = (
+                not self.state.ended
+                and self.state.resume_stack[-1:] == [ref]
+                and result.advance_to is not None
             )
+            if stopped or (left and not asked_aside):
+                # Not the result of the step the call is on now, or the caller
+                # changed a detail: start over with what holds now.
+                return True
+            if not left:  # else a side question came up: go where it leads
+                self.log.append(
+                    ToolResultEvent(tool=pipeline_id, store_as="pipeline", ok=result.ok)
+                )
         for key, value in result.error_slot.items():
             self.log.append(
                 SlotWriteEvent(key=key, value=value, status="confirmed", by="director")
@@ -905,18 +957,29 @@ class PlaybookRuntime:
         risky = [
             step.tool
             for step in steps
-            if self._pb.tool(step.tool).tier in ("compensable", "irreversible")
+            if self._pb.tool(step.tool).tier in _RISKY
         ]
         for step in steps:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
-            if tool.id in risky and any(tool.id in ids for _, ids in self._in_flight):
+            if tool.id in risky and any(
+                tool.id in ids and (entered is not None or tool.requires)
+                for entered, ids in self._in_flight
+            ):
                 why = "it is already being sent"
             if why:
                 self._log_unsent(f"handler {handler.id}: {tool.id}", why)
                 return ExternalResult()
-        with self._flight(*risky) if risky else nullcontext():
-            result = await self._pipelines.run(handler.pipeline, self.state)
+        before = self.state
+
+        def stop_before(tool: ToolSpec) -> bool:
+            if not tool.requires or not self._outdated(tool, before):
+                return False
+            self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
+            return True
+
+        with self._flight(None, *risky):
+            result = await self._pipelines.run(handler.pipeline, before, stop_before)
             self._apply(result.events)
         for k, v in result.error_slot.items():
             self.log.append(
@@ -1034,9 +1097,13 @@ class PlaybookRuntime:
             spec = self._pb.tool(tool_id)
             if skips(spec, self.state) or unmet_requires(self._pb, spec, self.state):
                 continue
-            await self._run_on_enter(spec)
-            if self._left(entered):
-                return  # the call moved on meanwhile
+            await self._run_on_enter(spec, entered)
+        guarded = any(t.requires for t in self._pb.step_tools(cp))
+        if cp.terminal and not guarded:
+            self._finish(cp, pass_through)  # even if a webhook moved the call
+            return
+        if self._left(entered):
+            return  # the call moved on meanwhile
         if cp.terminal and not self._must_wait():
             self._finish(cp, pass_through)
             return
@@ -1120,11 +1187,11 @@ class PlaybookRuntime:
         adv = next((e for e in reversed(events) if isinstance(e, AdvanceEvent)), None)
         if adv is not None and adv.to_checkpoint == before:
             cp = self._pb.checkpoint(adv.to_checkpoint)
-            if cp.terminal and (unsent or self._busy()):
+            if cp.terminal and (unsent or self._sending()):
                 # A goodbye to the step that is waiting, or already sending
                 # (then that run ends the call).
                 self._apply([e for e in events if e is not adv])
-                if not self._busy():
+                if not self._sending():
                     self._finish(cp, pass_through)
                 return
         self._apply(events)

@@ -592,8 +592,7 @@ class PlaybookAgent:
                             role="assistant",
                             text=talker_text,
                             spoke_from_version=talker_chunks[-1].spoke_from_version,
-                            # Cut off before its question: "yes" answers nothing.
-                            complete=completed_normally or talker_text.endswith("?"),
+                            complete=completed_normally,
                         )
                     )
                 await self.runtime.check_repairs()

@@ -29,7 +29,11 @@ _YES = (
     r"(?:book )?kar (?:do|dijiye|dijie)|"
     r"हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
 )
-_FILLER = r"it is|and|thanks|thank you|sir|ma['’]?am|madam"  # no yes on its own
+#: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
+_FILLER = (
+    r"it is(?! (?:right|correct))|and(?=[\s,]+\w)|"
+    r"thanks|thank you|sir|ma['’]?am|madam"
+)
 _GAP = r"(?:[\s,.!:।-]+|$)"
 _AGREES_RE = re.compile(
     rf"(?:(?:{_FILLER}){_GAP})*(?:{_YES}){_GAP}(?:(?:{_YES}|{_FILLER}){_GAP})*",
@@ -103,11 +107,19 @@ def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> li
 
 def caller_left(pb: Playbook, state: ConversationState) -> bool:
     """The current step was entered on a goodbye or a silent line: asking for
-    details now would keep a finished call open."""
-    rule = state.entered_rule
-    return rule == "policy:silence" or any(
-        i.is_goodbye and not i.resume and rule == f"interrupt:{i.id}"
+    details now would keep a finished call open.
+
+    An interrupt to a step that goes on must say so in its id: ``when`` texts
+    also mention goodbyes to exclude them.
+    """
+    if state.entered_rule == "policy:silence":
+        return True
+    return any(
+        i.is_goodbye
+        and not i.resume
+        and ("bye" in i.id.lower() or pb.checkpoint(i.to).terminal)
         for i in pb.interrupts
+        if state.entered_rule == f"interrupt:{i.id}"
     )
 
 
