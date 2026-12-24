@@ -264,7 +264,8 @@ class PromptAgent:
             implementation and a schema are offered to the model.
         system_extras: Called per request; its system messages follow the
             prompt. Keeps the prompt byte-stable (cacheable) while per-request
-            facts such as today's date stay current.
+            facts such as today's date stay current. With a ``memory``,
+            :attr:`turn_no` already counts the turn when :meth:`stream` calls it.
         hooks: Optional observation hooks.
         closing_round_tools: Offer the tools (with ``tool_choice="none"``) on
             the closing round. Pass ``False`` for a backend that ignores
