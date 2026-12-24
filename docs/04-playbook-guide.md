@@ -303,7 +303,9 @@ live loaders that must not kill a call over a stale authored file.
 When you need any of these, move to the full format. The escape hatch is
 one-way: compile your simple file (`Playbook.load(...)` then
 `yaml.safe_dump(pb.model_dump(exclude_defaults=True))`) and continue
-authoring the result; there is no decompiler back.
+authoring the result; there is no decompiler back. The dump carries
+`gate: soft` on every collected slot: delete it from each slot an
+irreversible tool `requires`, or that detail is not read back.
 
 ## 3. The full format
 
@@ -911,10 +913,23 @@ tool, so it holds wherever the tool runs:
 - `irreversible`: every key confirmed. `compensable`: every key filled, and
   confirmed if any step gates it `hard`. Keys are what the tool's templates
   read: `dob`, or `partner:dob` for another entity.
-- `requires` does not add a read-back to a detail that is already confirmed.
-  On an earlier step only dates and slots (or steps) with `gate: hard` are
-  read back; anything else is confirmed as soon as it is heard. Set
-  `gate: hard` on every slot a mishearing must not get past.
+- The caller has to agree to each detail of an `irreversible` tool. Hearing it
+  is enough to move through the earlier steps; the step that runs the tool
+  reads back whatever is still open. If an `llm` rule waits for a date or a
+  `gate: hard` slot before that, the other details in its `requires` are read
+  back with it. `gate: soft` on the slot itself opts out: use it for ids and
+  other values that make no sense read aloud.
+- A playbook with its own read-back step makes the caller agree twice. Drop
+  that step, or set `gate: soft` on its slots.
+- For a `compensable` tool only dates and slots (or steps) with `gate: hard`
+  are read back; anything else is settled as soon as it is heard.
+- An `expr` rule that `requires` a date or a `gate: hard` slot waits for the
+  confirmation but does not ask for it. Leave the slot out of that rule's
+  `requires` (the step that runs the tool asks), or use an `llm` rule.
+- A webhook cannot ask. If only webhooks run an `irreversible` tool, each slot
+  it `requires` must say `gate: hard` (listed in the `requires` of an `llm`
+  rule, which reads it back) or `gate: soft`; the playbook does not load
+  otherwise.
 - While a detail is unsettled the step is held: none of its tools run, its
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,

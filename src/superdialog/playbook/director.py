@@ -786,7 +786,12 @@ class Director:
             return True
         if key in self._fast_release_allow:
             return False
-        return _is_known_hard_gate(key)
+        return _is_known_hard_gate(key) or any(
+            key == k.rpartition(":")[2]
+            for t in self._pb.tools
+            if t.tier == "irreversible"
+            for k in t.requires
+        )
 
     def _anchor_mode(self, spec: SlotSpec) -> str:
         """Effective anchor mode for one slot: its own override, else the
@@ -853,9 +858,11 @@ class Director:
         """Status for a verdict-extracted slot, resolved per slot.
 
         Soft slots are confirmed directly. Hard slots are provisional (they must
-        be separately confirmed) unless the fast verdict releases them.
+        be separately confirmed) unless the fast verdict releases them. So are
+        details of an irreversible tool: they hold up no rule, the step that
+        runs the tool asks for the "yes".
         """
-        if self._slot_gate(key, cp) != "hard":
+        if self._slot_gate(key, cp) != "hard" and not self._pb.read_back(key, cp):
             return "confirmed"
         return "confirmed" if self.quick_verdict(key, cp, confidence) else "provisional"
 
@@ -1137,8 +1144,9 @@ class Director:
         Deterministic and narrow: only the keys the steer named, only slots
         still provisional with an unchanged value, never authoritative slots,
         and only when the caller's turn is nothing but an affirmation. A detail
-        some tool ``requires`` also needs the Talker to have spoken since the
-        steer: "yes" to a canned "Are you still there?" is not a confirmation.
+        some tool ``requires`` takes the same "yes" as a held step, to a line
+        that could ask for it: spoken by the Talker since the steer and the last
+        change, with nothing else missing, and no script that leaves it out.
         """
         note = state.steering_note or ""
         if state.steering_kind != "steer" or not note.startswith(_STEER_PREFIX):
@@ -1146,10 +1154,11 @@ class Director:
         match = _CONFIRM_STEER_RE.search(note)
         if match is None:
             return []
-        if not _BARE_AFFIRMATION_RE.fullmatch(_last_user_text(state).strip()):
-            return []
+        said = _last_user_text(state)
+        bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
+        agreed = agrees(said) and "still need: " not in note
+        script = cp.say_verbatim or ""
         events: list[Event] = []
-        asked = state.spoke_from_version >= state.steering_version
         guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
             spec = cp.slots.get(key) or self._pb.slot_spec(key)
@@ -1158,7 +1167,13 @@ class Director:
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
                 continue
-            if not asked and _ekey(cp.entity, key) in guarded:
+            asked = (
+                agreed
+                and state.spoke_from_version
+                >= max(state.steering_version, existing.version)
+                and (f"slots.{key}" in script or not (cp.strict or script))
+            )
+            if not (asked if _ekey(cp.entity, key) in guarded else bare):
                 continue
             events.append(
                 SlotWriteEvent(
@@ -1303,8 +1318,15 @@ class Director:
             # again. Only with evidence in the caller's own turn (anchored),
             # so an unsupported re-extraction can never unseat a confirmed
             # value; authoritative slots never reach here.
+            # Except a detail an irreversible tool ``requires``: keeping the old
+            # value would send it, asking once more costs a question.
+            supported = anchored
+            if existing is not None and self._pb.read_back(key, cp):
+                supported = _norm(existing.value) != _norm(coerced) and (
+                    anchored or not agrees(_last_user_text(state))
+                )
             correction = (
-                anchored
+                supported
                 and status == "provisional"
                 and existing is not None
                 and existing.status == "confirmed"
@@ -1644,15 +1666,21 @@ class Director:
     ) -> str:
         """Name the unmet requires keys, using the same per-slot gate basis as
         ``_requires_met``. A hard slot is unmet when absent OR not confirmed; a
-        soft slot only when absent.
+        soft slot only when absent. A read-back also takes in the other details
+        the caller will have to agree to, so they are asked once.
         """
-        missing = [k for k in requires if k not in state.slots]
+        slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in requires}
+        missing = [k for k, slot in slots.items() if slot is None]
         unconfirmed = [
             k
-            for k in requires
-            if k in state.slots
-            and state.slots[k].status != "confirmed"
-            and self._slot_gate(k, cp) == "hard"
+            for k, slot in slots.items()
+            if slot is not None
+            and slot.status != "confirmed"
+            and (
+                self._slot_gate(k, cp) == "hard"
+                or not missing
+                and self._pb.read_back(k, cp)
+            )
         ]
         needs = needs_text(missing, unconfirmed)
         return f"{_STEER_PREFIX} — {needs}. Ask for these naturally."

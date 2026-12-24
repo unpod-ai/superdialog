@@ -550,12 +550,29 @@ class Playbook(BaseModel):
             return cp.gate
         return "soft"
 
-    def slot_spec(self, key: str) -> SlotSpec | None:
-        for j in self.journeys.values():
-            for cp in j.checkpoints:
-                if key in cp.slots:
-                    return cp.slots[key]
-        return None
+    def slot_spec(self, key: str, entity: str | None = None) -> SlotSpec | None:
+        """The first declaration of ``key``; ``entity``'s own if it has one."""
+        found = [
+            cp
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+            if key in cp.slots
+        ]
+        own = (cp for cp in found if cp.entity == entity)
+        cp = next(own, found[0] if found else None)
+        return cp.slots[key] if cp else None
+
+    def read_back(self, key: str, cp: Checkpoint) -> bool:
+        """An irreversible tool ``requires`` this slot of ``cp``, so hearing it
+        is not enough: the caller has to agree to it before the tool runs.
+        ``gate: soft`` on the slot itself opts out."""
+        stored = key if cp.entity == "caller" else f"{cp.entity}:{key}"
+        if not any(
+            t.tier == "irreversible" and stored in t.requires for t in self.tools
+        ):
+            return False
+        spec = cp.slots.get(key) or self.slot_spec(key, cp.entity)
+        return spec is not None and spec.gate != "soft"
 
     def llm_uri(self) -> str | None:
         """The talker model URI this playbook declares, or ``None`` if unset."""
@@ -800,6 +817,33 @@ class Playbook(BaseModel):
             need_cp(self.policies.silence.then, "policies.silence.then")
         if self.initial:
             need_cp(self.initial, "initial")
+        return self
+
+    @model_validator(mode="after")
+    def _check_webhook_details(self) -> "Playbook":
+        """A webhook cannot ask the caller, so a tool only webhooks run needs
+        its details agreed to earlier: the author has to say how."""
+        in_steps = {
+            t.id
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+            for t in self.step_tools(cp)
+        }
+        for h in self.handlers:
+            for tool in (self.tool(s.tool) for s in self.pipeline(h.pipeline).steps):
+                if tool.tier != "irreversible" or tool.id in in_steps:
+                    continue
+                for stored in tool.requires:
+                    entity, _, key = stored.rpartition(":")
+                    spec = self.slot_spec(key, entity or "caller")
+                    if spec and spec.gate is None and not spec.authoritative:
+                        raise ValueError(
+                            f"handler {h.id}: nothing reads {stored!r} back before "
+                            f"irreversible tool {tool.id!r} runs. Set `gate: hard` "
+                            "on the slot (and list it in the `requires` of the rule "
+                            "that leaves its step), or `gate: soft` to accept it as "
+                            "heard"
+                        )
         return self
 
     @model_validator(mode="after")

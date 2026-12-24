@@ -25,14 +25,14 @@ _YES = (
     r"yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|do it|book it|"
     r"correct|right|exactly|perfect|absolutely|definitely|(?:i )?confirm(?:ed)?|"
     r"(?:that|it)(?:['’]s| is) (?:right|correct)|"
-    r"ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
+    r"ha+nji|ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
     r"(?:book )?kar (?:do|dijiye|dijie)|"
-    r"हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
+    r"हाँजी|हांजी|हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
 )
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
     r"it is(?! (?:right|correct))|and(?=[\s,]+\w)|"
-    r"thanks|thank you|sir|ma['’]?am|madam"
+    r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam"
 )
 _GAP = r"(?:[\s,.!:।-]+|$)"
 _AGREES_RE = re.compile(
@@ -166,7 +166,7 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
     for tool in pb.step_tools(cp):
         for key in tool.requires:
             bare = key.rpartition(":")[2]
-            spec = cp.slots.get(bare) or pb.slot_spec(bare)
+            spec = cp.slots.get(bare) or pb.slot_spec(bare, cp.entity)
             if spec is None or _ekey(cp.entity, bare) != key:
                 continue
             if spec.gate is None and _must_confirm(pb, tool, key):

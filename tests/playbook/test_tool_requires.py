@@ -17,6 +17,7 @@ from superdialog.playbook.events import (
     AdvanceEvent,
     DegradedEvent,
     ExternalEvent,
+    RevertEvent,
     SlotWriteEvent,
     SpeechCorrectionEvent,
     SteeringNoteEvent,
@@ -1929,3 +1930,358 @@ async def test_cut_short_charge_is_not_repeated_by_another_pipeline(other: str) 
     # the ``on_failure`` step shares with this one.
     again = [] if other == "charge_and_book" else ["charge"]
     assert http.sent == ["charge", *again]
+
+
+# -- details of an irreversible tool are read back by default ---------------
+
+
+def _said(advance: str | None = None, **slots) -> dict:
+    return {"slots": slots, "advance": advance, "note": None}
+
+
+def _status(rt: PlaybookRuntime, key: str) -> str:
+    return rt.state.slots[key].status
+
+
+async def test_misheard_name_is_read_back_before_an_irreversible_tool() -> None:
+    verdicts = [
+        _said("b.confirm", name="Asher", date="2027-01-05"),
+        _said("b.confirm", name="Asha"),
+        _said("b.confirm"),
+    ]
+    rt, http = _rt(YAML, verdicts)
+    await rt.start()
+    await rt.on_user_text("Asha, 5 January, book it")
+    assert _status(rt, "name") == "provisional"
+    assert "confirmation of: name, date" in (rt.state.steering_note or "")
+    _speak(rt, "Asher, on 5 January. Is that right?")
+    await rt.on_user_text("no, it's Asha")
+    assert http.calls == []
+    _speak(rt, "Asha, on 5 January. Is that right?")
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1 and rt.state.slots["name"].value == "Asha"
+
+
+@pytest.mark.parametrize("yes", ["हाँ जी", "yes that's right", "haan ji, sahi hai"])
+async def test_read_back_on_the_collecting_step_takes_a_natural_yes(yes: str) -> None:
+    said = _said("b.confirm", name="Asha", date="2027-01-05")
+    rt, http = _rt(YAML, [said, _said("b.confirm")])
+    await rt.start()
+    await rt.on_user_text("Asha, 5 January, book it")
+    _speak(rt, "Asha, on 5 January. Is that right?")
+    await rt.on_user_text(yes)
+    assert len(http.calls) == 1
+
+
+async def test_slot_level_soft_gate_opts_out_of_the_read_back() -> None:
+    yaml = _swap(YAML, "required: true}", "required: true, gate: soft}")
+    rt, _ = _rt(yaml, [_said(name="Asha", date="2027-01-05")])
+    await rt.start()
+    await rt.on_user_text("Asha, 5 January")
+    assert (_status(rt, "name"), _status(rt, "date")) == ("confirmed", "provisional")
+
+
+@pytest.mark.parametrize(
+    "yaml", [COMPENSABLE_YAML, _swap(YAML, "    requires: [name, date]\n", "")]
+)
+async def test_other_tools_do_not_add_a_read_back(yaml: str) -> None:
+    rt, _ = _rt(yaml, [_said(name="Asha")])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert _status(rt, "name") == "confirmed"
+
+
+async def test_soft_step_does_not_opt_its_slots_out() -> None:
+    yaml = _swap(YAML, 'goal: "Get name and date"\n', 'goal: "x"\n        gate: soft\n')
+    rt, _ = _rt(yaml, [_said(name="Asha")])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert _status(rt, "name") == "provisional"
+
+
+def test_only_the_entity_the_tool_names_is_read_back() -> None:
+    partner = (
+        "      - id: partner\n"
+        "        entity: partner\n"
+        "        slots: {name: {type: str}}\n"
+    )
+    yaml = _swap(YAML, "      - id: close\n", partner + "      - id: close\n")
+    pb = Playbook.from_yaml(
+        _swap(yaml, "journeys:\n", "multi_entity: true\njourneys:\n")
+    )
+    assert pb.read_back("name", pb.checkpoint("b.collect"))
+    assert not pb.read_back("name", pb.checkpoint("b.partner"))
+
+
+async def test_soft_slot_of_someone_else_does_not_opt_the_caller_out() -> None:
+    partner = (
+        "      - id: partner\n"
+        "        entity: partner\n"
+        "        slots: {name: {type: str, gate: soft}}\n"
+    )
+    yaml = _swap(YAML, "      - id: collect\n", partner + "      - id: collect\n")
+    yaml = _swap(yaml, "journeys:\n", "multi_entity: true\njourneys:\n")
+    rt, http = _rt(yaml, [_said(name="Asher")])
+    await rt.start()
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "skipped ahead")
+    await rt.on_user_text("I am Asha")
+    assert _status(rt, "name") == "provisional" and http.calls == []
+
+
+async def test_partner_date_can_be_confirmed_on_its_own_step() -> None:
+    yaml = _swap(YAML, 'goal: "Get name and date"\n', "entity: partner\n")
+    yaml = _swap(
+        yaml, "    requires: [name, date]\n", '    requires: ["partner:date"]\n'
+    )
+    yaml = _swap(yaml, "judge: llm, to: b.confirm, requires: [name, date]", "RULE")
+    yaml = _swap(yaml, "RULE", "judge: llm, to: b.confirm, requires: [date]")
+    yaml = _swap(yaml, "journeys:\n", "multi_entity: true\njourneys:\n")
+    rt, http = _rt(yaml, [_said("b.confirm", date="2027-01-05"), _said("b.confirm")])
+    await rt.start()
+    await rt.on_user_text("5 January")
+    assert "still need confirmation of: date" in (rt.state.steering_note or "")
+    _speak(rt, "The 5th of January, right?")
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+LLM_RULE = '{when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}'
+NAME_RULE = '{when: "slots.name", judge: expr, to: b.confirm, requires: [name]}'
+NAME_YAML = _swap(
+    _swap(YAML, "          date: {type: date, required: true}\n", ""),
+    "    requires: [name, date]\n",
+    "    requires: [name]\n",
+)
+
+
+async def test_waiting_for_a_yes_does_not_change_which_rule_fires() -> None:
+    """The first matching rule moves on; the step that books asks."""
+    later = '{when: "slots.name", judge: expr, to: b.close}'
+    yaml = _swap(NAME_YAML, LLM_RULE, f"{NAME_RULE}\n          - {later}")
+    rt, http = _rt(yaml, [_said(name="Asher"), _said()])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert rt.state.checkpoint_id == "b.confirm" and http.calls == []
+    _speak(rt, "Asher, is that right?")
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+async def test_auto_router_still_follows_the_matching_rule() -> None:
+    router = (
+        "      - id: route\n"
+        "        auto: true\n"
+        "        advance_when:\n"
+        "          - {when: \"slots.name == 'x'\", judge: expr, to: b.close,"
+        " requires: [name]}\n"
+        "          - {when: \"slots.name == 'Asha'\", judge: expr, to: b.confirm,"
+        " requires: [name]}\n"
+    )
+    yaml = _swap(NAME_YAML, LLM_RULE, NAME_RULE.replace("b.confirm", "b.route"))
+    yaml = _swap(yaml, "      - id: confirm\n", router + "      - id: confirm\n")
+    rt, http = _rt(yaml, [_said(name="Asha")])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert rt.state.checkpoint_id == "b.confirm" and http.calls == []
+
+
+async def test_other_risky_tool_on_the_collecting_step_is_not_refused() -> None:
+    """The name is still to be read back for the booking, not for this one."""
+    code = "  - {id: code, method: POST, url: 'https://api.test/code', tier: irreversible}\n"
+    verify = (
+        "      - id: verify\n"
+        "        slots: {name: {type: str, required: true}}\n"
+        "        on_enter: [code]\n"
+    )
+    yaml = _swap(NAME_YAML, "tools:\n", "tools:\n" + code)
+    yaml = _swap(yaml, "      - id: confirm\n", verify + "      - id: confirm\n")
+    yaml = _swap(yaml, LLM_RULE, NAME_RULE.replace("b.confirm", "b.verify"))
+    rt, _ = _rt(yaml, [_said(name="Asha")])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert _runs(rt) == ["code"]
+
+
+async def _read_back(yaml: str = YAML, verdicts=(), line="Asher, on 5 January?", **kw):
+    """The Talker has read both details back on the collecting step."""
+    first = _said("b.confirm", name="Asher", date="2027-01-05")
+    rt, http = _rt(yaml, [first, *verdicts], **kw)
+    await rt.start()
+    await rt.on_user_text("Asha, 5 January, book it")
+    _speak(rt, line)
+    return rt, http
+
+
+async def test_yes_to_the_old_value_does_not_confirm_the_corrected_one() -> None:
+    go = _said("b.confirm")
+    rt, http = await _read_back(verdicts=[_said(name="Asha"), go, go])
+    before = rt.state.version - 1
+    await rt.on_user_text("no, Asha")
+    _speak(rt, "Sorry, one moment. Asher, was it?", version=before)
+    await rt.on_user_text("yes")
+    assert http.calls == [] and _status(rt, "name") == "provisional"
+    _speak(rt, "Asha, on 5 January. Is that right?")
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize("said", ["Hold it!", "hold that", "okay?", "yes?"])
+async def test_not_a_yes_on_the_collecting_step(said: str) -> None:
+    rt, http = await _read_back(verdicts=[_said("b.confirm")])
+    await rt.on_user_text(said)
+    assert http.calls == [] and _status(rt, "name") == "provisional"
+
+
+@pytest.mark.parametrize("extra", ["strict: true", 'say_verbatim: "Who and when?"'])
+async def test_yes_to_a_script_that_leaves_the_details_out(extra: str) -> None:
+    goal = 'goal: "Get name and date"\n'
+    yaml = _swap(YAML, goal, f"{goal}        {extra}\n")
+    rt, http = await _read_back(yaml, [_said("b.confirm")])
+    await rt.on_user_text("yes")
+    assert http.calls == [] and _status(rt, "name") == "provisional"
+
+
+async def test_yes_to_a_script_that_reads_the_details_back() -> None:
+    goal = 'goal: "Get name and date"\n'
+    script = 'say_verbatim: "{{ slots.name }} on {{ slots.date }}?"'
+    yaml = _swap(YAML, goal, f"{goal}        {script}\n")
+    rt, http = await _read_back(yaml, [_said("b.confirm")])
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+async def test_yes_while_something_is_missing_confirms_nothing_else() -> None:
+    rule = _swap(LLM_RULE, "[name, date]", "[name, date, city]")
+    yaml = _swap(YAML, LLM_RULE, rule)
+    slot = "          date: {type: date, required: true}\n"
+    yaml = _swap(yaml, slot, slot + "          city: {type: str}\n")
+    rt, _ = await _read_back(yaml, [_said()], line="Which city, Pune?")
+    assert "still need: city" in (rt.state.steering_note or "")
+    await rt.on_user_text("yes")
+    assert _status(rt, "name") == _status(rt, "date") == "provisional"
+
+
+@pytest.mark.parametrize("anchored", [True, False])
+async def test_correction_after_the_yes_replaces_the_confirmed_detail(
+    anchored: bool,
+) -> None:
+    """The model often cannot quote it: "it ends in h a, not h e r"."""
+    extras = (
+        "      - {id: extras, goal: x, advance_when: [{when: ok, to: b.confirm}]}\n"
+    )
+    yaml = _swap(YAML, "      - id: confirm\n", extras + "      - id: confirm\n")
+    yaml = _swap(yaml, LLM_RULE, LLM_RULE.replace("b.confirm", "b.extras"))
+    first = _said("b.extras", name="Asher", date="2027-01-05")
+    rt, http = _rt(
+        yaml, [first, _said("b.extras"), _said(name="Asha"), _said("b.confirm")]
+    )
+    await rt.start()
+    await rt.on_user_text("Asha, 5 January")
+    _speak(rt, "Asher, on 5 January?")
+    await rt.on_user_text("yes")
+    assert _status(rt, "name") == "confirmed"
+    await rt.on_user_text("no, Asha" if anchored else "it ends in h a, not h e r")
+    assert rt.state.slots["name"].value == "Asha"
+    await rt.on_user_text("ok, go on")
+    assert rt.state.checkpoint_id == "b.confirm" and http.calls == []
+
+
+async def test_repeating_a_confirmed_detail_does_not_reopen_it() -> None:
+    rt, _ = _rt(YAML, [_said(name="ASHA")])
+    await rt.start()
+    _write(rt, "name", "Asha")
+    await rt.on_user_text("as I said, Asha")
+    assert _status(rt, "name") == "confirmed"
+
+
+async def test_yes_overtaken_on_the_collecting_step_books_nothing() -> None:
+    rt, http = await _read_back(verdicts=[_said("b.confirm")])
+    inner = rt._director.evaluate
+
+    async def evaluate(state, *a, **kw):
+        out = await inner(state, *a, **kw)
+        if not kw.get("expr_only") and rt.state.slots["name"].value == "Asher":
+            _write(rt, "name", "Asha", "provisional")
+        return out
+
+    rt._director.evaluate = evaluate
+    await rt.on_user_text("yes")
+    assert http.calls == [] and rt.state.slots["name"].value == "Asha"
+
+
+async def test_rewound_line_is_not_what_a_yes_answers() -> None:
+    rt, http = await _blocked_on_date()
+    _speak(rt, "Asha, on 5 January?")
+    first = rt.state.version + 1
+    await rt.on_user_text("no, the 6th")
+    _speak(rt, "The 6th, then?")
+    last = rt.state.version
+    rt.log.append(
+        RevertEvent(superseded_from=first, superseded_to=last, reason="wrong turn")
+    )
+    assert rt.state.spoke_from_version == 0 and http.calls == []
+
+
+async def test_yes_to_the_recovery_line_confirms_nothing() -> None:
+    class Down:
+        async def stream(self, messages, **kw):
+            raise RuntimeError("down")
+            yield ""
+
+    agent = PlaybookAgent(
+        Playbook.from_yaml(YAML),
+        talker_llm=Down(),
+        director_llm=SequencedLLM([_said("b.confirm", name="Asher")]),
+        http=FakeHttp([]),
+    )
+    chunks = [c async for c in agent.stream_turn("I am Asha")]
+    assert RECOVERY_LINE in "".join(c.text for c in chunks)
+    assert agent.runtime.state.spoke_from_version == 0
+
+
+async def test_without_requires_a_date_still_needs_the_narrow_yes() -> None:
+    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    rt, _ = await _read_back(yaml, [_said("b.confirm")])
+    await rt.on_user_text("haan ji")
+    assert _status(rt, "date") == "provisional"
+
+
+@pytest.mark.parametrize(
+    "said, yes",
+    [
+        ("haanji", True),
+        ("हाँजी", True),
+        ("um, yes", True),
+        ("acha theek hai", True),
+        ("acha", False),
+        ("um", False),
+        ("um, no", False),
+        ("yes, 98766", False),
+    ],
+)
+def test_spoken_variants_of_yes(said: str, yes: bool) -> None:
+    assert agrees(said) is yes
+
+
+HANDLER_ONLY = _swap(YAML, "        pipeline: book\n", "")
+
+
+def test_webhook_only_tool_must_say_how_its_details_are_settled() -> None:
+    with pytest.raises(ValueError, match="nothing reads 'name' back"):
+        Playbook.from_yaml(HANDLER_ONLY)
+
+
+@pytest.mark.parametrize("gate", ["hard", "soft"])
+def test_webhook_only_tool_accepts_an_explicit_gate(gate: str) -> None:
+    slot = "name: {type: str, required: true"
+    Playbook.from_yaml(_swap(HANDLER_ONLY, slot, f"{slot}, gate: {gate}"))
+
+
+async def test_confident_verdict_does_not_skip_the_read_back() -> None:
+    said = {**_said(name="Asha"), "confidence": {"name": 0.99}}
+    rt, _ = _rt(YAML, [said])
+    rt._director._fast_release = True
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    assert _status(rt, "name") == "provisional"

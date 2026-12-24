@@ -592,7 +592,8 @@ class PlaybookAgent:
                             role="assistant",
                             text=talker_text,
                             spoke_from_version=talker_chunks[-1].spoke_from_version,
-                            complete=completed_normally,
+                            complete=completed_normally
+                            and not talker_chunks[-1].canned,
                         )
                     )
                 await self.runtime.check_repairs()

@@ -499,6 +499,8 @@ class SpeechChunk(BaseModel):
     # to the caller but excluded from the logged utterance so the transcript
     # the Director reasons over stays clean (audit finding E9).
     filler: bool = False
+    # Stands in for a line that could not be made: a "yes" to it answers nothing.
+    canned: bool = False
 
 
 class Talker:
@@ -656,6 +658,7 @@ class Talker:
                     text=_excise_line(self._recovery_line, folded)
                     or _excise_line(RECOVERY_LINE, folded),
                     final=True,
+                    canned=True,
                     spoke_from_version=state.version,
                 )
             return
@@ -753,6 +756,7 @@ class Talker:
                         text=_excise_line(self._recovery_line, folded)
                         or _excise_line(RECOVERY_LINE, folded),
                         final=True,
+                        canned=True,
                         spoke_from_version=view.spoke_from_version,
                     )
                     return

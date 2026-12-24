@@ -57,7 +57,7 @@ TURN(user_text):
 | G5 | type/enum/date/time coercion; invalid → skipped, never stored; str values whitespace-collapsed + clamped (prompt-forgery defense) | structure |
 | G6 | `resolve_from` slots must be a **live candidate id** — raw caller text never stored as an id | structure |
 | G7 | churn dampener: identical confirmed re-extraction → no event | evidence |
-| G8 | hard-gate slots stay **provisional** from a verdict (it can never confirm its own `requires`); fast-release deny-list (phone/otp/pan/…) always escalates | evidence |
+| G8 | hard-gate slots stay **provisional** from a verdict (it can never confirm its own `requires`); fast-release deny-list (phone/otp/pan/…, details an irreversible tool `requires`) always escalates | evidence |
 | G9 | language-named slots filled from the **bridge-detected** language, not LLM inference | structure |
 | G37 | substring anchor: the verdict points at evidence (`spans`, declared in the schema) and the engine verifies it in the caller's normalized turn; date/time re-derive the value from the span (str never re-derives — decline convention); `resolve_from` and bridge-language fills exempt; miss → `anchor_miss:<key>` audit event, **excluded from supervisor degraded triggers**. Modes off/shadow/enforce — DEFAULT **shadow** (write lands, miss logged). Enforce preconditions: punctuation-strip + word-boundary matching (TODO on `_norm` in director.py) | evidence |
 

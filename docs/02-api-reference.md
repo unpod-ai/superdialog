@@ -904,7 +904,7 @@ silent (no pass-through speech is fabricated for an absent listener).
 | `authoritative` | `False` | Only tools, pipelines, and expr `set:` may write it; Talker writes and Director verdict extraction are ignored |
 | `invalidates` | `[]` | Slots/results cleared when this value *changes* (non-transitive - list the closure) |
 | `description` | `""` | Shown to the Director's extractor |
-| `gate` | `"soft" \| "hard" \| None` | Per-slot confirmation gate (risk class). `None` inherits the checkpoint's `gate`; `"hard"` marks an intrinsically risky slot that must be Director-confirmed; `"soft"` lets it advance on a provisional fill even inside a hard checkpoint. `date` slots default to hard |
+| `gate` | `"soft" \| "hard" \| None` | Per-slot confirmation gate (risk class). `None` inherits the checkpoint's `gate`; `"hard"` marks an intrinsically risky slot that must be Director-confirmed; `"soft"` lets it advance on a provisional fill even inside a hard checkpoint. `date` slots default to hard; `soft` also opts a slot out of the read-back an irreversible tool's `requires` adds |
 
 #### `AdvanceRule`
 
@@ -948,7 +948,7 @@ Judge semantics:
 | `ttl_seconds` / `on_expire` | `None` | Reserved - TTL scheduling is deferred |
 | `args` | `dict[str, SlotSpec] = {}` | Typed call args, coerced before execution |
 | `tier` | `"reversible" \| "compensable" \| "irreversible" \| None` | Reversibility tier governing rewind and interception. `None` (default) infers conservatively at rewind time and never activates the interception guard |
-| `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed for `irreversible`, slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
+| `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed by the caller for `irreversible` (unless the slot says `gate: soft`), slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
 | `compensate` | `str \| None` | Tool id that undoes an ok result on rewind (required for a compensable tool to be rewindable) |
 
 `ToolSpec.effective_tier` (property) is the tier rewind safety actually

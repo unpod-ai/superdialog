@@ -278,6 +278,18 @@ class PlaybookRuntime:
                 self._apply([e for e in events if not isinstance(e, moves)])
                 self._log_note("")
                 events = []
+        # A "yes" re-writes the value it was said to: drop it when something
+        # newer settled the detail meanwhile (the tool's own check then waits).
+        guarded = {k for t in self._pb.tools for k in t.requires}
+        events = [
+            e
+            for e in events
+            if not isinstance(e, SlotWriteEvent)
+            or (k := _ekey(e.entity, e.key)) not in guarded
+            or (was := judged.slots.get(k)) is None
+            or was.value != e.value
+            or state.slots.get(k) == was
+        ]
         if advance is not None and not is_interrupt:
             current = self.state.checkpoint_id
             if current is not None:  # we are leaving: surface its verbatim line
@@ -520,7 +532,14 @@ class PlaybookRuntime:
         required = [k for k, s in cp.slots.items() if s.required]
         if spec.tier == "irreversible":
             unconfirmed = [
-                k for k in required if not state.confirmed([k], entity=cp.entity)
+                k
+                for k in required
+                if not state.confirmed([k], entity=cp.entity)
+                # another tool's detail, still to be read back for that tool
+                and not (
+                    self._pb.read_back(k, cp)
+                    and self._director._requires_met([k], cp, state)
+                )
             ]
             if unconfirmed:
                 return f"unconfirmed: {', '.join(unconfirmed)}"

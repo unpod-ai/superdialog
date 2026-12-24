@@ -198,6 +198,8 @@ class ConversationState(BaseModel):
                     )
                     if e.role == "user" and e.language:
                         s.language = e.language
+                    elif e.role == "assistant":
+                        s.spoke_from_version = 0  # what it asked was undone
                 continue
             if isinstance(e, UtteranceEvent):
                 s.transcript.append(
