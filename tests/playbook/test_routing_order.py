@@ -179,7 +179,7 @@ async def test_rule_made_true_does_not_overtake_a_tool_without_requires(
     target: str,
 ) -> None:
     """It was refused until the consent is in, and runs before the rules do."""
-    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _swap(YAML, "irreversible\n    requires: [name, date]\n", "compensable\n")
     yaml = _swap(yaml, "gate: hard", "gate: soft")
     yaml = _swap(
         yaml,
@@ -386,12 +386,13 @@ async def test_refused_tool_does_not_trap_the_caller_at_a_detour() -> None:
     yaml = _swap(
         ROUTES,
         'goal: "Answer the price question"\n',
-        'goal: "Answer the price question"\n        pipeline: quote\n',
+        'goal: "Answer the price question"\n        pipeline: quote\n'
+        "        slots: {size: {type: str, required: true}}\n",
     )
     yaml += textwrap.dedent("""
         tools:
           - {id: send_quote, method: POST, url: "https://api.test/quote",
-             tier: irreversible, requires: [phone]}
+             tier: compensable}
         pipelines:
           - {id: quote, steps: [{tool: send_quote}]}
     """)
@@ -429,15 +430,18 @@ async def test_result_of_an_earlier_step_does_not_pass_for_this_one(
 ) -> None:
     """The look-up worked, the booking never ran: the call must not end booked. A
     step without a pipeline has none to run: it still routes on the last one."""
-    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _swap(YAML, "irreversible\n    requires: [name, date]\n", "compensable\n")
     yaml = _swap(yaml, "      - id: confirm\n", _LOOKUP_STEP)
     yaml = _swap(yaml, "tools:\n", _LOOKUP_TOOL)
     yaml = _swap(
         yaml, "pipelines:\n", "pipelines:\n  - {id: free, steps: [{tool: find_free}]}\n"
     )
-    if not own_pipeline:
-        yaml = _swap(yaml, "        pipeline: book\n", "")
-    rt, http = _rt(yaml, intercept_llm=_AllowLLM(False))
+    # The booking waits for a detail of its own step.
+    waits = (
+        "        pipeline: book\n        slots: {size: {type: str, required: true}}\n"
+    )
+    yaml = _swap(yaml, "        pipeline: book\n", waits if own_pipeline else "")
+    rt, http = _rt(yaml)
     await rt.start()
     await rt.redirect("b.lookup", "ready")
     assert [c["url"] for c in http.calls] == ["https://api.test/free"]
