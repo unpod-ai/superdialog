@@ -937,9 +937,10 @@ tool, so it holds wherever the tool runs:
   sent. What already ran is not undone. After a change the pipeline starts
   over once the new value is settled, unless one of its tools already had an
   effect (a charge): then the step takes `on_failure`, now and whenever the
-  call comes back to it. A write or python tool counts as having one unless it
-  says `tier: reversible`, or `run_once: true`: then the pipeline does start
-  over, without that tool.
+  call comes back to it, and a webhook's run of that pipeline is refused. A
+  write or python tool counts as having one unless it says `tier: reversible`.
+- The same goes for a `run_once` tool that failed before a tool with `requires`
+  in the pipeline: it cannot be sent again, so the later one is not sent either.
 - Only an *unsent* tool holds the script back. One that was sent and failed
   does not, so route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question

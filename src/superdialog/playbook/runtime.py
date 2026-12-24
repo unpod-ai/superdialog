@@ -68,6 +68,7 @@ _TURN_BUDGET_GRACE = 2  # extra turns past budget before on_failure routing
 COMPENSATE_MARKER = "Confirm before undoing"
 
 _RISKY = ("compensable", "irreversible")
+_CUT = "%s: cut short, not repeatable"
 #: Deny reason when the step changed during the classifier call.
 _MOVED_ON = "the call has moved on"
 
@@ -890,13 +891,7 @@ class PlaybookRuntime:
         """Run the checkpoint's pipeline; True when it routed (hop consumed)."""
         entered, ref = self.state.checkpoint_entered_version, self.state.checkpoint_id
         tools = [self._pb.tool(s.tool) for s in self._pb.pipeline(pipeline_id).steps]
-        cut_short = DegradedEvent(
-            component="runtime", detail=f"{pipeline_id}: cut short, not repeatable"
-        )
-        if any(
-            isinstance(e, DegradedEvent) and e.detail == cut_short.detail
-            for e in self.log.events
-        ):
+        if self._must_not_rerun(pipeline_id, tools):
             return await self._abandon(cp, pipeline_id, pass_through)
         if await self._run_once_landed(*tools):
             return True  # look again at where the call is now
@@ -933,9 +928,7 @@ class PlaybookRuntime:
                 and self.state.resume_stack[-1:] == [ref]
                 and result.advance_to is not None
             )
-            cut = stopped and self._took_effect(result.events)
-            if cut:
-                self.log.append(cut_short)
+            cut = stopped and self._cut_short(pipeline_id, result.events)
             half_done = cut and not left
             if not half_done and (stopped or (left and not asked_aside)):
                 # Not the result of the step the call is on now, or the caller
@@ -961,10 +954,32 @@ class PlaybookRuntime:
             return True
         return False
 
-    def _took_effect(self, events: list[Event]) -> bool:
-        """A request was made that running the pipeline again would repeat."""
+    def _cut_short(self, pipeline_id: str, events: list[Event]) -> bool:
+        """A run was stopped partway. True, and noted in the log, when it already
+        did something, such as a charge, that a new run would repeat or, with
+        ``run_once``, would count towards other details."""
         called = [self._pb.tool(e.tool) for e in events if isinstance(e, ToolCallEvent)]
-        return any(t.effective_tier != "reversible" and not t.run_once for t in called)
+        if all(t.effective_tier == "reversible" for t in called):
+            return False
+        self.log.append(DegradedEvent(component="runtime", detail=_CUT % pipeline_id))
+        return True
+
+    def _must_not_rerun(self, pipeline_id: str, tools: list[ToolSpec]) -> bool:
+        """An earlier run was cut short, or a ``run_once`` tool that a guarded one
+        comes after failed: skipping it now would pass for a success."""
+        ok: dict[str, bool] = {}
+        for e in self.log.events:
+            if isinstance(e, DegradedEvent) and e.detail == _CUT % pipeline_id:
+                return True
+            if isinstance(e, ToolResultEvent):
+                ok[e.tool] = e.ok
+        return any(
+            tool.run_once
+            and ok.get(tool.id) is False
+            and any(later.requires for later in tools[i:])
+            and not skips(tool.model_copy(update={"run_once": False}), self.state)
+            for i, tool in enumerate(tools)
+        )
 
     async def _abandon(
         self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
@@ -1016,6 +1031,12 @@ class PlaybookRuntime:
         tools = [self._pb.tool(step.tool) for step in steps]
         await self._run_once_landed(*tools)
         marked = [t.id for t in tools if t.tier in _RISKY or t.run_once]
+        if self._must_not_rerun(handler.pipeline, tools):
+            for tool in tools:
+                if tool.requires:
+                    why = "an earlier run stopped midway"
+                    self._log_unsent(f"handler {handler.id}: {tool.id}", why)
+            return ExternalResult()
         for step in steps:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
@@ -1027,17 +1048,21 @@ class PlaybookRuntime:
             if why:
                 self._log_unsent(f"handler {handler.id}: {tool.id}", why)
                 return ExternalResult()
-        before = self.state
+        before, stopped = self.state, False
 
         def stop_before(tool: ToolSpec) -> bool:
+            nonlocal stopped
             if not tool.requires or not self._outdated(tool, before):
                 return False
             self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
+            stopped = True
             return True
 
         with self._flight(None, *marked):
             result = await self._pipelines.run(handler.pipeline, before, stop_before)
             self._apply(result.events)
+            if stopped:
+                self._cut_short(handler.pipeline, result.events)
         for k, v in result.error_slot.items():
             self.log.append(
                 SlotWriteEvent(key=k, value=v, status="confirmed", by="director")

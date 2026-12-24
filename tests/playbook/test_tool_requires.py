@@ -1696,9 +1696,6 @@ async def test_step_left_after_a_charge_does_not_charge_again(once: bool) -> Non
     assert http.sent == ["charge"]
     for _ in range(2):
         await rt.redirect("b.confirm", "back")
-    if once:  # the author said how to go on
-        assert http.sent[:2] == ["charge", "book"] and "charge" not in http.sent[2:]
-        return
     assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
 
 
@@ -1779,3 +1776,91 @@ async def test_nobody_is_asked_to_confirm_a_change_that_came_too_late() -> None:
     await rt.redirect("b.confirm", "go")
     assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
     assert "NOT done" in (rt.state.steering_note or "")
+
+
+_CHARGE_ONCE_YAML = _swap(
+    _CHARGE_YAML, "test/charge'}", "test/charge', run_once: true}"
+)
+
+
+async def test_changed_booking_is_not_sent_on_the_payment_for_the_old_one() -> None:
+    async def change() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(_CHARGE_ONCE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
+
+
+@pytest.mark.parametrize("first", ["webhook", "step"])
+async def test_webhook_does_not_repeat_a_run_cut_short_after_a_charge(
+    first: str,
+) -> None:
+    async def change() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(_CHARGE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    if first == "webhook":
+        await rt.on_external(paid)
+    else:
+        await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"]
+    await rt.on_external(paid.model_copy())
+    assert http.sent == ["charge"] and _logged_unsent(rt)
+
+
+class _DeclinedHttp(_SlowHttp):
+    """The charge is declined."""
+
+    async def __call__(self, *, url: str, **kwargs):
+        status, body = await super().__call__(url=url, **kwargs)
+        return (402 if url.endswith("charge") else status), body
+
+
+async def test_nothing_is_booked_when_the_only_charge_was_declined() -> None:
+    http = _DeclinedHttp(delay=0.03)
+    rt, _ = _rt(_CHARGE_ONCE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, paid)
+        tg.start_soon(rt.on_external, paid.model_copy())
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
+
+
+async def test_declined_charge_that_no_longer_applies_does_not_block() -> None:
+    yaml = _swap(
+        _CHARGE_ONCE_YAML, "run_once: true}", "run_once: true, when: 'slots.card'}"
+    )
+    yaml = _swap(
+        yaml,
+        "          date: {type",
+        "          card: {type: bool}\n          date: {type",
+    )
+    http = _DeclinedHttp()
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    rt.log.append(
+        SlotWriteEvent(key="card", value=True, status="confirmed", by="director")
+    )
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"]
+    rt.log.append(
+        SlotWriteEvent(key="card", value=False, status="confirmed", by="director")
+    )
+    await rt.redirect("b.confirm", "pays in cash")
+    assert http.sent == ["charge", "book"]
