@@ -32,7 +32,7 @@ _YES = (
 )
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
-    r"it is(?! (?:right|correct))|and(?=[\s,]+\w)|"
+    r"it is(?! (?:right|correct))|and(?=[\s,]+(?!u+m|u+h)\w)|"
     r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam"
 )
 _GAP = r"(?:[\s,.!:।-]+|$)"
@@ -127,6 +127,18 @@ def caller_left(pb: Playbook, state: ConversationState) -> bool:
 def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Tools with ``requires`` that the current step has yet to run."""
     return [t for t in _to_run(pb, state) if t.requires]
+
+
+def script_untrue(pb: Playbook, state: ConversationState) -> bool:
+    """The step's scripted line announces something that has not happened."""
+    if state.checkpoint_id is None:
+        return False
+    run = state.tool_results.get("pipeline")
+    failed = (
+        run is not None and run.version > state.checkpoint_entered_version
+    ) and not run.ok
+    tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
+    return bool(unsent_tools(pb, state)) or (failed and any(t.requires for t in tools))
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:

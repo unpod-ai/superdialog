@@ -310,6 +310,18 @@ def _last_user_text(state: ConversationState) -> str:
     return ""
 
 
+def _whole_answer(state: ConversationState) -> str:
+    """All the caller said since the agent last spoke: one answer may arrive as
+    several turns, and "no" before "okay" is not a yes."""
+    said: list[str] = []
+    for m in reversed(state.transcript):
+        if m.role == "assistant":
+            break
+        if m.role == "user":
+            said.insert(0, m.text or "")
+    return ", ".join(said)
+
+
 def _wrap_would_complete(
     pb: Playbook, cp: Checkpoint, state: ConversationState
 ) -> bool:
@@ -1168,7 +1180,7 @@ class Director:
             cp.strict
             or hold.missing
             or state.spoke_from_version < seen
-            or not agrees(_last_user_text(state))
+            or not agrees(_whole_answer(state))
         ):
             return []
         return [
@@ -1227,7 +1239,7 @@ class Director:
             return []
         said = _last_user_text(state)
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
-        agreed = agrees(said) and "still need: " not in note
+        agreed = agrees(_whole_answer(state)) and "still need: " not in note
         events: list[Event] = []
         guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):

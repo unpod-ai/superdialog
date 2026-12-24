@@ -705,7 +705,8 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
   and not written by that rule's own `set` (a typo'd key at a hard gate
   would deadlock the checkpoint)
 - a tool's `requires` without a `compensable`/`irreversible` tier, naming a
-  key nothing can set, or one only its own pipeline sets
+  key that is no slot and that no rule or tool sets, or one only its own
+  pipeline sets
 
 ### `PlaybookAgent`
 
@@ -759,8 +760,8 @@ defaults.
 - **`stream_turn(text, language=None)`** - returns the async iterator
   directly, no `await` needed: `async for chunk in agent.stream_turn(t)`.
 - **`mark_interrupted(heard_text=None)`** - host barge-in repair: truncates
-  the last logged assistant utterance to what the caller actually heard and
-  tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
+  the last logged assistant utterance to what the caller actually heard of the
+  turn and tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
 - **`apply_memory(summary)`** - seed prior-call context for a returning
   caller (rendered under "Earlier in this conversation" when
   `guidelines.memory_enabled` is set); takes effect next turn.

@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -316,24 +317,32 @@ class PlaybookAgent:
         reads the original event, not the prior correction) — acceptable
         because the SDK fires one interrupt per utterance.
         """
+        lines: list[UtteranceEvent] = []  # this turn's: there may be two
         for event in reversed(self.runtime.log.events):
             if isinstance(event, UtteranceEvent) and event.role == "user":
-                # Nothing logged this turn (all-filler barge-in, or post-
-                # terminal user turn): there is no utterance of THIS turn to
-                # correct — correcting an older one would corrupt history.
-                return
+                break
             if isinstance(event, UtteranceEvent) and event.role == "assistant":
-                base = heard_text if heard_text else event.text
-                # The append bumps log.version, so runtime.state refolds
-                # naturally — no explicit cache invalidation needed.
-                self.runtime.log.append(
-                    SpeechCorrectionEvent(
-                        utterance_version=event.version,
-                        heard_text=f"{base} [interrupted by caller]",
-                        prefix_known=bool(heard_text),
-                    )
-                )
-                return
+                lines.insert(0, event)
+        if not lines:
+            # Nothing logged this turn (all-filler barge-in, or post-terminal
+            # user turn): there is no utterance of THIS turn to correct —
+            # correcting an older one would corrupt history.
+            return
+        words = (heard_text or "").split()
+        for line in lines[:-1]:  # heard before the last line, so not part of it
+            before = line.text.split()
+            if words[: len(before)] == before[: len(words)]:
+                words = words[len(before) :]
+        base = " ".join(words) if heard_text else lines[-1].text
+        # The append bumps log.version, so runtime.state refolds naturally — no
+        # explicit cache invalidation needed.
+        self.runtime.log.append(
+            SpeechCorrectionEvent(
+                utterance_version=lines[-1].version,
+                heard_text=f"{base} [interrupted by caller]",
+                prefix_known=bool(heard_text),
+            )
+        )
 
     def apply_memory(self, summary: str) -> None:
         """Seed prior-call context for a returning caller; takes effect next turn.
@@ -739,9 +748,10 @@ class PlaybookAgent:
             # say_verbatim): without this the caller heard the cut reply and
             # then silence until he spoke again.
             fresh: list[str] = []
-            async for chunk in self._speak_advanced(spoke_any, fresh):
-                mark.spoke = mark.spoke or bool(chunk.text)
-                yield chunk
+            async with aclosing(self._speak_advanced(spoke_any, fresh)) as more:
+                async for chunk in more:
+                    mark.spoke = mark.spoke or bool(chunk.text)
+                    yield chunk
             if fresh:
                 full = (full + " " + "".join(fresh).strip()).strip()
         yield StreamChunk(done=True, turn=Turn(text=full, metadata=self._metadata()))
@@ -757,21 +767,27 @@ class PlaybookAgent:
         filler reached the host) and this one follows within
         ``_FRAGMENT_WINDOW_S``, its state effects are rewound: both fragments
         stay in the transcript and the Director routes the whole answer once.
-        A rewind the runtime refuses (an irreversible tool ran) leaves the
-        previous routing in place.
+        Once anything with an effect was sent, or while a tool with ``requires``
+        waits for the caller or is being sent, the previous routing stays.
         """
         prev, self._last_turn = self._last_turn, None
         if prev is None or prev.spoke:
             return
         if time.monotonic() - prev.started > _FRAGMENT_WINDOW_S:
             return
-        if prev.director is not None and not prev.director.done():
-            try:
-                await prev.director  # shielded; never rewind under a live Director
-            except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
-                pass
+        # Never rewind under a live Director. Do not wait for it either while a
+        # guarded tool is at stake: this line may be to stop the booking, and the
+        # runtime sorts out overlapping turns there.
+        while not self.runtime.guarding():
+            if prev.director is None or prev.director.done():
+                break
+            await asyncio.wait({prev.director}, timeout=0.02)
+        else:
+            return
         if self.runtime.log.version <= prev.user_version:
             return  # the fragment changed nothing yet
+        if self.runtime.sent_since(prev.user_version):
+            return  # a request that went out, even a failed one, stays sent
         before = self.runtime.state.checkpoint_id
         outcome = await self.runtime.rewind(
             prev.user_version, "caller_continued", by="runtime"
@@ -795,6 +811,7 @@ class PlaybookAgent:
         speech (GeneratorExit at a yield) still logs what was spoken.
         """
         chunks: list[SpeechChunk] = []
+        done = False
         speech = self._talker.speak(self.runtime.state)
         try:
             async for chunk in speech:
@@ -805,6 +822,7 @@ class PlaybookAgent:
                         text = " " + text.lstrip()
                     out.append(chunk.text)
                     yield StreamChunk(text=text)
+            done = True
         finally:
             with anyio.CancelScope(shield=True):
                 await speech.aclose()
@@ -815,6 +833,7 @@ class PlaybookAgent:
                             role="assistant",
                             text=said,
                             spoke_from_version=chunks[-1].spoke_from_version,
+                            complete=done and not chunks[-1].canned,
                         )
                     )
 

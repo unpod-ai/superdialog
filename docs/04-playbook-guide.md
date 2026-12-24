@@ -935,7 +935,8 @@ tool, so it holds wherever the tool runs:
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
   it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
-  confirms it, to a line they heard up to its question. The engine does not
+  confirms it, to a line they heard up to its question. All they said since
+  that line counts, so "no" and then "okay" is not a yes. The engine does not
   check that the line named the value. Then the tools run. A terminal step
   ends only after that.
 - The caller can still decline, say goodbye or ask something else: `llm`
@@ -950,6 +951,10 @@ tool, so it holds wherever the tool runs:
   stays unsent and logged, and the step takes its `expr` rules, then
   `on_failure`, or ends the call with no `outcome`. A tool that must still run
   there (saving a lead) needs `gate: soft` on the slots it `requires`.
+- What the caller says while a look-up runs is judged before the tool is sent
+  (it waits up to 3 seconds for that). This needs a host that passes the new
+  line on at once: one that first waits for the interrupted stream's `aclose()`
+  waits for the booking too.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts
@@ -958,7 +963,8 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- An `on_enter` tool that was sent and failed does not hold the script back, so
+- An `on_enter` tool that was sent and failed does not hold the script back (a
+  failed pipeline does), so
   route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open.
@@ -970,6 +976,10 @@ tool, so it holds wherever the tool runs:
   the event is not replayed.
 - A pipeline is checked as a whole before its first step, ignoring each
   tool's `when`, so put only always-needed keys on a conditional tool.
+- A step whose `say_verbatim` does not contain the detail cannot read it back
+  either: an `llm` rule there that `requires` it never fires. Put the value in
+  the script, or leave the key out of that rule (the step that runs the tool
+  asks).
 - Two places cannot ask: a `strict` step, and in a `multi_entity` playbook a
   step whose entity is not the one missing a detail. Put `requires` on the
   advance rule that leads there too. Such a step can read another entity's

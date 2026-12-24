@@ -19,8 +19,8 @@ from .director import (
     AnchorMode,
     CompletesLLM,
     Director,
-    _last_user_text,
     _strip_fences,
+    _whole_answer,
 )
 from .events import (
     AdvanceEvent,
@@ -48,6 +48,7 @@ from .holds import (
     find_hold,
     needs_text,
     not_done_text,
+    script_untrue,
     unmet_requires,
     unsent_tools,
 )
@@ -60,6 +61,7 @@ from .toolexec import HttpFn, PythonToolFn, ToolExecutor, skips
 _log = logging.getLogger(__name__)
 
 _WRAP_UP_NOTE = "wrap this step up; offer the essentials and move on"
+_JUDGE_WAIT_S = 3.0  # longest a guarded tool waits for a verdict in progress
 _TURN_BUDGET_GRACE = 2  # extra turns past budget before on_failure routing
 
 #: Prefix of the compensation-confirmation steer; its presence in the live
@@ -71,6 +73,7 @@ _RISKY = ("compensable", "irreversible")
 _CUT = "%s: cut short, not repeatable"
 #: Deny reason when the step changed during the classifier call.
 _MOVED_ON = "the call has moved on"
+_BEING_SENT = "it is already being sent"
 
 
 class ExternalResult(BaseModel):
@@ -127,6 +130,7 @@ class PlaybookRuntime:
         # Tools being checked or sent, by the entry of the step they run for
         # (None: a webhook handler's).
         self._in_flight: list[tuple[int | None, tuple[str, ...]]] = []
+        self._judging: list[anyio.Event] = []  # caller turns being judged
         self._landed: anyio.Event | None = None  # set when one of them is done
         self._listening: list[list[str]] = []  # caller turns waiting for that
 
@@ -195,7 +199,13 @@ class PlaybookRuntime:
         judged = self.state
         pass_through: list[str] = []
         with self._listen() as heard:
-            decision = await self._director.evaluate(judged)
+            judging = anyio.Event()
+            self._judging.append(judging)
+            try:
+                decision = await self._director.evaluate(judged)
+            finally:
+                self._judging.remove(judging)
+                judging.set()
         if self.state.ended and not judged.ended:
             # A webhook finished the call meanwhile. Say what it said: a verdict
             # on the step before could contradict it ("nothing was booked").
@@ -270,7 +280,7 @@ class PlaybookRuntime:
                 isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in needed
                 for e in events
             )
-            if (answered or stale) and agrees(_last_user_text(state)):
+            if (answered or stale) and agrees(_whole_answer(state)):
                 # A plain "yes" is to the tool, which runs next: the step's rules
                 # judge its result, not this turn's guess, and an older correction
                 # is no longer in flight. Any other move (a refusal) stands.
@@ -552,7 +562,7 @@ class PlaybookRuntime:
                 if not allowed:
                     return "the caller has not clearly asked for this yet"
                 # A webhook or correction may have landed during that call.
-                if self._left(state.checkpoint_entered_version):
+                if spec.requires and self._left(state.checkpoint_entered_version):
                     return _MOVED_ON
                 if unmet := unmet_requires(self._pb, spec, self.state):
                     return self._needs(unmet)
@@ -622,21 +632,37 @@ class PlaybookRuntime:
                 self._landed = None
 
     @contextmanager
-    def _listen(self) -> Iterator[list[str]]:
+    def _listen(self, heard: list[str] | None = None) -> Iterator[list[str]]:
         """Collect what a webhook's run says: only a caller's turn can speak it."""
-        heard: list[str] = []
+        heard = [] if heard is None else heard
         self._listening.append(heard)
         try:
             yield heard
         finally:
             self._listening = [h for h in self._listening if h is not heard]
 
-    async def _until_landed(self) -> list[str]:
-        """Wait out the current step's request; what was said meanwhile."""
-        with self._listen() as heard:
-            while self._busy():
-                await self._next_landing()
-        return heard
+    async def _caller_heard(self, tool: ToolSpec) -> None:
+        """Let what the caller just said be judged before ``tool`` is sent."""
+        if tool.requires:
+            with anyio.move_on_after(_JUDGE_WAIT_S):
+                while self._judging:
+                    await self._judging[0].wait()
+
+    def guarding(self) -> bool:
+        """A tool with ``requires`` waits for the caller's answer, or is part of a
+        run in flight."""
+        hold = find_hold(self._pb, self.state)
+        return (hold is not None and hold.askable) or any(
+            self._pb.tool(t).requires for _, ids in self._in_flight for t in ids
+        )
+
+    def sent_since(self, version: int) -> bool:
+        """A tool with an effect was called after ``version``, whatever came back."""
+        return any(
+            isinstance(e, ToolCallEvent)
+            and self._pb.tool(e.tool).effective_tier != "reversible"
+            for e in self.log.events[version:]
+        )
 
     async def _next_landing(self) -> None:
         self._landed = self._landed or anyio.Event()
@@ -659,14 +685,15 @@ class PlaybookRuntime:
         """Check and run one on_enter tool; False when it did not run."""
         if await self._run_once_landed(spec) and skips(spec, self.state):
             return False
-        if spec.requires and self._left(entered):
-            return False  # reported when the call left; the others still run
         # An unguarded tool is not re-sent by a hop, so no caller has to wait for
         # it; a run_once one is marked without its step, for other senders only.
         guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
         marked = guarded or spec.run_once
         flight = self._flight(entered if guarded else None, spec.id)
         with flight if marked else nullcontext():
+            await self._caller_heard(spec)
+            if spec.requires and self._left(entered):
+                return False  # reported when the call left; the others still run
             deny = await self._intercept(spec, cp)
             if deny is not None and self._left(entered):
                 self._log_unsent(spec.id, deny)  # no steer: not the live step's
@@ -764,15 +791,16 @@ class PlaybookRuntime:
         waits for that; a webhook has nobody to speak to and stands back.
         """
         pass_through: list[str] = []
-        for _ in range(self._max_hops):
-            if caller:
-                pass_through.extend(await self._until_landed())
-            if not await self._hop(pass_through, hold_resume=hold_resume):
-                break
-        else:  # never went quiescent: audit the runaway hop loop
-            self.log.append(
-                DegradedEvent(component="director", detail="quiesce_hop_exhaustion")
-            )
+        with self._listen(pass_through) if caller else nullcontext():
+            for _ in range(self._max_hops):
+                while caller and self._busy():
+                    await self._next_landing()
+                if not await self._hop(pass_through, hold_resume=hold_resume):
+                    break
+            else:  # never went quiescent: audit the runaway hop loop
+                self.log.append(
+                    DegradedEvent(component="director", detail="quiesce_hop_exhaustion")
+                )
         return pass_through
 
     async def _hop(self, pass_through: list[str], hold_resume: bool = False) -> bool:
@@ -934,8 +962,9 @@ class PlaybookRuntime:
 
             before, stopped = self.state, False
 
-            def stop_before(tool: ToolSpec) -> bool:
+            async def stop_before(tool: ToolSpec) -> bool:
                 nonlocal stopped
+                await self._caller_heard(tool)
                 if tool.requires and self._left(entered):
                     self._log_unsent(tool.id, _MOVED_ON)
                     stopped = True
@@ -981,7 +1010,15 @@ class PlaybookRuntime:
         """A run was stopped partway. True, and noted in the log, when it already
         did something, such as a charge, that a new run would repeat or, with
         ``run_once``, would count towards other details."""
-        called = [self._pb.tool(e.tool) for e in events if isinstance(e, ToolCallEvent)]
+        mw = self._pb.middleware
+        last = {e.tool: e.status for e in events if isinstance(e, ToolResultEvent)}
+        called = [
+            self._pb.tool(e.tool)
+            for e in events
+            if isinstance(e, ToolCallEvent)
+            # turned away for its token: it did nothing
+            and not (mw and last.get(e.tool) == mw.on_status)
+        ]
         if all(t.effective_tier == "reversible" for t in called):
             return False
         self.log.append(DegradedEvent(component="runtime", detail=_CUT % pipeline_id))
@@ -1062,18 +1099,20 @@ class PlaybookRuntime:
         for step in steps:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
-            if tool.tier in _RISKY and any(
-                tool.id in ids and (entered is not None or tool.requires)
-                for entered, ids in self._in_flight
-            ):
-                why = "it is already being sent"
+            if tool.requires and any(tool.id in ids for _, ids in self._in_flight):
+                why = _BEING_SENT
             if why:
                 self._log_unsent(f"handler {handler.id}: {tool.id}", why)
                 return ExternalResult()
         before, stopped = self.state, False
+        by_step = {t for at, ids in self._in_flight if at is not None for t in ids}
 
-        def stop_before(tool: ToolSpec) -> bool:
+        async def stop_before(tool: ToolSpec) -> bool:
             nonlocal stopped
+            if tool.tier in _RISKY and tool.id in by_step:
+                self._log_unsent(f"handler {handler.id}: {tool.id}", _BEING_SENT)
+                return True  # what came before it was sent and stands
+            await self._caller_heard(tool)
             if not tool.requires or not self._outdated(tool, before):
                 return False
             self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
@@ -1258,11 +1297,7 @@ class PlaybookRuntime:
         if not cp.say_verbatim:
             return
         state = self.state
-        if unsent_tools(self._pb, state) or (
-            any(t.requires for t in self._pb.step_tools(cp))
-            and self._pipeline_ran_this_entry(state)
-            and not state.tool_results["pipeline"].ok
-        ):
+        if script_untrue(self._pb, state):
             return  # the line announces something that has not happened
         text = render_template(cp.say_verbatim, self._pb, state)
         for e in self.log.events:
