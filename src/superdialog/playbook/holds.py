@@ -305,6 +305,12 @@ def unpermitted(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     ]
 
 
+def tool_waits(pb: Playbook, state: ConversationState) -> bool:
+    """The current step has a tool that was refused or lacks a detail: it is
+    tried again before the step's rules get their turn. Only tiered tools can be."""
+    return any(t.tier not in (None, "reversible") for t in _to_run(pb, state))
+
+
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     """Why the current step waits, or None.
 

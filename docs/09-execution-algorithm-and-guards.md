@@ -68,7 +68,7 @@ TURN(user_text):
 | G10 | interrupt targeting the current checkpoint / an active detour → **hold detour open** (steer, no self-loop, no stack corruption) | never-loop |
 | G11 | unknown interrupt id → `DegradedEvent` (loud) | fail-loud |
 | G12 | deterministic goodbye backstop (literal bye tokens) + false-goodbye and manipulation guards ("pretend the flow is over" ≠ goodbye) | injection defense |
-| G13 | terminal-interrupt wrap guard: ONE wrap question (one-shot marker) iff it would **complete the playbook's required capture** — the caller has already given something required AND the current checkpoint's missing required slots are the only ones missing playbook-wide (entity-namespaced keys; exact for multi-entity) — then the close proceeds. Early goodbyes close immediately | evidence |
+| G13 | terminal-interrupt wrap guard: ONE wrap question (one-shot marker) iff it would **complete the playbook's required capture** — the caller has already given something required AND the current checkpoint's missing required slots are the only ones missing playbook-wide (entity-namespaced keys; exact for multi-entity) — then the close proceeds. Early goodbyes close immediately, and so do opt-outs and every interrupt that is not a plain goodbye | evidence |
 | G14 | close-class interrupt into a terminal checkpoint → **closing steer** ("brief warm close — no questions, no offers") | speech honesty |
 
 ### Advance handling
