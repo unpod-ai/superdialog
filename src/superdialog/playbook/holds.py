@@ -12,8 +12,8 @@ import re
 from dataclasses import dataclass
 
 from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
-from .state import ConversationState, _ekey
-from .toolexec import skips
+from .state import ConversationState, _ekey, sent_key
+from .toolexec import details_of, skips
 
 #: Prefix of every note that holds a tool back.
 DENY_PREFIX = "Do not perform or promise"
@@ -138,6 +138,13 @@ def _pipeline_failed(state: ConversationState) -> bool:
     )
 
 
+def _went_through(tool: ToolSpec, state: ConversationState) -> bool:
+    """``tool`` was done with the current details, perhaps on another visit."""
+    details = details_of(tool, state)
+    sent = state.sent.get(sent_key(tool.id, details)) if details is not None else None
+    return sent is not None and not sent.unknown
+
+
 def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Irreversible tools that did not go through on this visit, or may not
     have. In a failed pipeline that includes those it never got to."""
@@ -153,19 +160,21 @@ def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
             if t.id in cp.on_enter
             else _pipeline_failed(state)
             and (t.id not in state.tools_called or t.id in state.failed_tools)
+            and not _went_through(t, state)
         )
     ]
 
 
 def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
-    """Tools with ``requires`` the current step cannot say it has done, so its
-    script, its outcome and the step after it do not hold."""
-    return unsent_tools(pb, state) + failed_tools(pb, state)
+    """Irreversible tools the current step cannot say it has done, so the step
+    after it does not hold."""
+    unsent = [t for t in unsent_tools(pb, state) if t.tier == "irreversible"]
+    return unsent + failed_tools(pb, state)
 
 
 def script_untrue(pb: Playbook, state: ConversationState) -> bool:
     """The step's script announces something that has not happened."""
-    if undone_tools(pb, state):
+    if unsent_tools(pb, state) or failed_tools(pb, state):
         return True
     if state.checkpoint_id is None or not _pipeline_failed(state):
         return False
