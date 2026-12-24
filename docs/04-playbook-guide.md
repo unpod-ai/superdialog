@@ -935,7 +935,9 @@ tool, so it holds wherever the tool runs:
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts
-  over once the new value is settled.
+  over once the new value is settled, unless one of its tools already had an
+  effect (a charge): then the step takes `on_failure`. A write or python tool
+  counts as having one unless it says `tier: reversible`.
 - Only an *unsent* tool holds the script back. One that was sent and failed
   does not, so route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question

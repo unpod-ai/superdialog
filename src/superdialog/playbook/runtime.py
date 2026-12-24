@@ -35,6 +35,7 @@ from .events import (
     SlotWriteEvent,
     SpeechCorrectionEvent,
     SteeringNoteEvent,
+    ToolCallEvent,
     ToolResultEvent,
     UtteranceEvent,
 )
@@ -487,8 +488,8 @@ class PlaybookRuntime:
 
     # -- interception (intent before materialization) ---------------------------
 
-    async def _intercept(self, spec: ToolSpec) -> str | None:
-        """Deny reason for materializing ``spec`` now, or None to allow.
+    async def _intercept(self, spec: ToolSpec, cp: Checkpoint) -> str | None:
+        """Deny reason for materializing ``cp``'s ``spec`` now, or None to allow.
 
         Guard ladder, cost proportional to risk (only EXPLICITLY tiered tools
         are ever guarded — unannotated playbooks keep today's behavior):
@@ -507,9 +508,6 @@ class PlaybookRuntime:
         if spec.tier not in _RISKY:
             return None
         state = self.state
-        if state.checkpoint_id is None:
-            return None
-        cp = self._pb.checkpoint(state.checkpoint_id)
         if (
             state.steering_kind == "repair"
             and state.steering_note
@@ -613,22 +611,30 @@ class PlaybookRuntime:
         """Wait out the current step's request; what was said meanwhile."""
         with self._listen() as heard:
             while self._busy():
-                self._landed = self._landed or anyio.Event()
-                await self._landed.wait()
+                await self._next_landing()
         return heard
+
+    async def _next_landing(self) -> None:
+        self._landed = self._landed or anyio.Event()
+        await self._landed.wait()
 
     def _tell_waiting(self, speech: list[str]) -> None:
         for heard in self._listening:
             heard.extend(speech)
 
-    async def _run_on_enter(self, spec: ToolSpec, entered: int) -> bool:
+    async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
+        while spec.run_once and any(spec.id in ids for _, ids in self._in_flight):
+            await self._next_landing()  # it counts as sent once that is logged
         if spec.requires and self._left(entered):
             return False  # reported when the call left; the others still run
         # An unguarded tool is not re-sent by a hop, so nobody has to wait for it.
         guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
         with self._flight(entered, spec.id) if guarded else nullcontext():
-            deny = await self._intercept(spec)
+            deny = await self._intercept(spec, cp)
+            if deny is not None and self._left(entered):
+                self._log_unsent(spec.id, deny)  # no steer: not the live step's
+                return False
             if deny is not None:
                 self._deny_steer(spec, deny)  # dedupes; no spam across hops
                 return False
@@ -863,7 +869,7 @@ class PlaybookRuntime:
                 or unmet_requires(self._pb, spec, state)  # its hold says why
             ):
                 continue
-            moved = await self._run_on_enter(spec, entered) or moved
+            moved = await self._run_on_enter(spec, cp, entered) or moved
         return moved or self._left(entered)
 
     async def _run_checkpoint_pipeline(
@@ -876,7 +882,7 @@ class PlaybookRuntime:
             # Pre-materialization gate: check every step's tool BEFORE the first
             # side effect, so a denial never leaves a half-run pipeline behind.
             for spec in tools:
-                deny = await self._intercept(spec)
+                deny = await self._intercept(spec, cp)
                 if deny is not None:
                     self._deny_steer(spec, deny)
                     # No route; the steer re-asks and the next turn retries.
@@ -905,14 +911,17 @@ class PlaybookRuntime:
                 and self.state.resume_stack[-1:] == [ref]
                 and result.advance_to is not None
             )
-            if stopped or (left and not asked_aside):
+            half_done = stopped and not left and self._took_effect(result.events)
+            if not half_done and (stopped or (left and not asked_aside)):
                 # Not the result of the step the call is on now, or the caller
                 # changed a detail: start over with what holds now.
                 return True
-            if not left:  # else a side question came up: go where it leads
+            if not left and not half_done:  # aside: go where the result leads
                 self.log.append(
                     ToolResultEvent(tool=pipeline_id, store_as="pipeline", ok=result.ok)
                 )
+        if half_done:
+            return await self._abandon(cp, pipeline_id, pass_through)
         for key, value in result.error_slot.items():
             self.log.append(
                 SlotWriteEvent(key=key, value=value, status="confirmed", by="director")
@@ -925,6 +934,34 @@ class PlaybookRuntime:
         if not result.ok and cp.on_failure:
             await self._advance(cp.on_failure, "on_failure", pass_through)
             return True
+        return False
+
+    def _took_effect(self, events: list[Event]) -> bool:
+        """A request was made that must not be repeated."""
+        return any(
+            isinstance(e, ToolCallEvent)
+            and self._pb.tool(e.tool).effective_tier != "reversible"
+            for e in events
+        )
+
+    async def _abandon(
+        self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
+    ) -> bool:
+        """A detail changed after the pipeline already did something, such as a
+        charge: starting over would do it twice, so this is a failure."""
+        why = f"{pipeline_id}: a detail changed midway"
+        self.log.append(
+            SlotWriteEvent(
+                key="error_context", value=why, status="confirmed", by="director"
+            )
+        )
+        if cp.on_failure:
+            await self._advance(cp.on_failure, "on_failure", pass_through)
+            return True
+        self._report_unsent(cp.id, self._unsent())
+        self.log.append(
+            ToolResultEvent(tool=pipeline_id, store_as="pipeline", ok=False)
+        )
         return False
 
     # -- policies ---------------------------------------------------------------
@@ -963,7 +1000,8 @@ class PlaybookRuntime:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
             if tool.id in risky and any(
-                tool.id in ids and (entered is not None or tool.requires)
+                tool.id in ids
+                and (entered is not None or tool.requires or tool.run_once)
                 for entered, ids in self._in_flight
             ):
                 why = "it is already being sent"
@@ -1097,7 +1135,7 @@ class PlaybookRuntime:
             spec = self._pb.tool(tool_id)
             if skips(spec, self.state) or unmet_requires(self._pb, spec, self.state):
                 continue
-            await self._run_on_enter(spec, entered)
+            await self._run_on_enter(spec, cp, entered)
         guarded = any(t.requires for t in self._pb.step_tools(cp))
         if cp.terminal and not guarded:
             self._finish(cp, pass_through)  # even if a webhook moved the call
@@ -1154,7 +1192,11 @@ class PlaybookRuntime:
         if not cp.say_verbatim:
             return
         state = self.state
-        if unsent_tools(self._pb, state):
+        if unsent_tools(self._pb, state) or (
+            any(t.requires for t in self._pb.step_tools(cp))
+            and self._pipeline_ran_this_entry(state)
+            and not state.tool_results["pipeline"].ok
+        ):
             return  # the line announces something that has not happened
         text = render_template(cp.say_verbatim, self._pb, state)
         for e in self.log.events:

@@ -1560,3 +1560,108 @@ async def test_goodbye_ends_an_unguarded_call_though_a_webhook_moves_it() -> Non
     await rt.start()
     await rt._advance("b.close", "interrupt:goodbye", [])
     assert rt.state.ended and rt.state.outcome == "booked"
+
+
+async def test_changed_detail_does_not_repeat_a_charge_already_made() -> None:
+    yaml = _swap(
+        YAML,
+        "tools:\n",
+        "tools:\n  - {id: charge, method: POST, url: 'https://api.test/charge'}\n",
+    )
+    yaml = _swap(
+        yaml, "[{tool: create_booking}]", "[{tool: charge}, {tool: create_booking}]"
+    )
+
+    async def change() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    await rt.on_user_text("hello?")
+    assert http.sent == ["charge"] and _logged_unsent(rt)
+    assert "NOT done" in (rt.state.steering_note or "")
+
+
+async def test_booking_dropped_after_a_charge_is_not_announced() -> None:
+    yaml = _swap(
+        YAML,
+        "tools:\n",
+        "tools:\n  - {id: charge, method: POST, url: 'https://api.test/charge'}\n",
+    )
+    yaml = _swap(
+        yaml, "[{tool: create_booking}]", "[{tool: charge}, {tool: create_booking}]"
+    )
+    yaml = _swap(yaml, "gate: hard\n", "gate: hard\n        on_failure: b.sorry\n")
+    yaml = _swap(
+        yaml,
+        "      - id: close\n",
+        "      - {id: sorry, terminal: true, outcome: failed}\n      - id: close\n",
+    )
+
+    async def change() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"] and rt.state.outcome == "failed"
+    assert _logged_unsent(rt)
+    assert not any("Booked for" in m.text for m in rt.state.transcript)
+
+
+async def test_tool_is_checked_against_its_own_step_after_the_call_left() -> None:
+    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _swap(
+        yaml, "tools:\n", "tools:\n  - {id: look, url: 'https://api.test/look'}\n"
+    )
+    yaml = _swap(yaml, "pipeline: book\n", "on_enter: [look, create_booking]\n")
+    yaml = _swap(yaml, '"pipeline.ok"', '"results.booking.ok"')
+    yaml = _swap(
+        yaml,
+        "gate: hard\n",
+        "gate: hard\n        slots: {phone: {type: str, required: true}}\n",
+    )
+    http = _SlowHttp(during=lambda: rt.redirect("b.collect", "wait"))
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["look"] and _logged_unsent(rt)
+    assert "create_booking" not in (rt.state.steering_note or "")
+
+
+async def test_run_once_on_enter_tool_is_not_sent_by_two_steps_at_once() -> None:
+    yaml = _swap(
+        ON_ENTER_YAML, "tier: irreversible", "tier: irreversible\n    run_once: true"
+    )
+    http = _SlowHttp(delay=0.05)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.01)
+        await rt.redirect("b.collect", "wait")
+        await rt.redirect("b.confirm", "back")
+    assert http.sent == ["book"]
+
+
+async def test_webhook_delivered_twice_runs_a_run_once_tool_once() -> None:
+    yaml = _swap(YAML, "    requires: [name, date]\n", "    run_once: true\n")
+    http = _SlowHttp(delay=0.03)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, paid)
+        tg.start_soon(rt.on_external, paid.model_copy())
+    assert http.sent == ["book"]
