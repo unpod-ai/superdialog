@@ -62,7 +62,11 @@ def _spent(tool: ToolSpec, state: ConversationState) -> ToolResultEvent | None:
     return ToolResultEvent(tool=tool.id, ok=False, status=state.failed_tools[tool.id])
 
 
-async def _never(tool: ToolSpec) -> bool:
+#: Asked before every request, with the state it would be sent from.
+StopBefore = Callable[[ToolSpec, ConversationState], Awaitable[bool]]
+
+
+async def _never(tool: ToolSpec, state: ConversationState) -> bool:
     return False
 
 
@@ -75,7 +79,7 @@ class PipelineRunner:
         self,
         tool_id: str,
         state: ConversationState,
-        stop_before: Callable[[ToolSpec], Awaitable[bool]],
+        stop_before: StopBefore,
     ) -> tuple[list[Event], bool]:
         events = await self._ex.execute(self._pb.tool(tool_id), state)
         mw = self._pb.middleware
@@ -93,7 +97,7 @@ class PipelineRunner:
             # that 401s is intentionally replayed (real-log count converges
             # after the caller appends these events).
             state = _refold(self._pb, state, refresh_events)
-            if await stop_before(self._pb.tool(tool_id)):
+            if await stop_before(self._pb.tool(tool_id), state):
                 return [*events, *refresh_events], True
             replay_events = await self._ex.execute(self._pb.tool(tool_id), state)
             return [*events, *refresh_events, *replay_events], False
@@ -103,7 +107,7 @@ class PipelineRunner:
         self,
         pipeline_id: str,
         state: ConversationState,
-        stop_before: Callable[[ToolSpec], Awaitable[bool]] = _never,
+        stop_before: StopBefore = _never,
         done: list[Event] | None = None,
     ) -> PipelineResult:
         """Run a pipeline's steps in order and report the outcome.
@@ -126,7 +130,7 @@ class PipelineRunner:
             outcome: str | None = None
             last: ToolResultEvent | None = None
             while True:
-                if await stop_before(self._pb.tool(step.tool)):
+                if await stop_before(self._pb.tool(step.tool), state):
                     result.ok = False
                     return result
                 events, stopped = await self._execute_with_middleware(

@@ -646,3 +646,51 @@ def test_booking_may_not_change_the_details_it_requires() -> None:
     )
     with pytest.raises(ValueError, match="slot_updates changes"):
         Playbook.from_yaml(yaml)
+
+
+async def test_stop_said_while_cancelling_holds_back_the_new_booking() -> None:
+    """The booking was freed inside this run, which the log does not show yet."""
+
+    class Stopped(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "cancel":
+                rt.log.append(AgreementEvent(given=False))
+            return answer
+
+    steps = "[{tool: cancel}, {tool: create_booking}]"
+    again = f"  - {{id: again, steps: {steps}}}\n"
+    yaml = _swap(_cancellable(), "pipelines:\n", "pipelines:\n" + again)
+    yaml = _swap(yaml, "        pipeline: book\n", "        pipeline: again\n")
+    rt, http = await _booked_by_webhook(yaml, Stopped())
+    await rt.redirect("b.confirm", "book it anew")
+    assert http.sent == ["book", "cancel"]
+
+
+async def test_new_booking_waits_for_a_cancelling_step() -> None:
+    class SlowCancel(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "cancel":
+                await anyio.sleep(0.05)
+            return answer
+
+    undo = "      - {id: undo, on_enter: [cancel]}\n      - id: close\n"
+    yaml = _swap(_cancellable(), "      - id: close\n", undo)
+    rt, http = await _booked_by_webhook(yaml, SlowCancel())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.undo", "cancel it")
+        await anyio.sleep(0.01)
+        _write(rt, "date", "2027-01-06")
+        tg.start_soon(rt.on_external, PAID.model_copy())
+    await rt.on_external(PAID.model_copy())  # the 6th was not the one cancelled
+    assert http.sent == ["book", "cancel", "book"]
+
+
+async def test_booking_that_never_left_does_not_repeat_the_cancellation() -> None:
+    http = Http(200, 200, *[ConnectError()] * 3)
+    yaml = _cancellable(CANCEL_ONCE).replace("required: true}", "gate: soft}")
+    rt, _ = await _booked_by_webhook(yaml, http)
+    for event in (OFF, PAID, OFF):
+        await rt.on_external(event.model_copy())
+    assert http.sent == ["book", "cancel", "book", "book", "book"]

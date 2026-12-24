@@ -677,7 +677,7 @@ class PlaybookRuntime:
         longer what ``tool`` may be sent with."""
         slots = self.state.slots
         unmet = unmet_requires(self._pb, tool, self.state)
-        return bool(unmet and not was_sent(tool, self.state)) or any(
+        return bool(unmet and not was_sent(tool, sent_from)) or any(
             slots[k].value != sent_from.slots[k].value for k in tool.requires
         )
 
@@ -896,7 +896,7 @@ class PlaybookRuntime:
         # An unguarded tool is not re-sent by a hop, so no caller has to wait for
         # it; a run_once one is marked without its step, for other senders only.
         guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
-        marked = guarded or spec.run_once
+        marked = guarded or spec.run_once or spec.id in self._cancel_tools
         flight = self._flight(entered if guarded else None, spec.id)
         with flight if marked else nullcontext():
             if spec.requires and self._left(entered):
@@ -1219,7 +1219,7 @@ class PlaybookRuntime:
 
             before, stopped = self.state, False
 
-            async def stop_before(tool: ToolSpec) -> bool:
+            async def stop_before(tool: ToolSpec, now: ConversationState) -> bool:
                 nonlocal stopped
                 if tool.requires and self._left(entered):
                     self._log_unsent(tool.id, _MOVED_ON)
@@ -1227,8 +1227,8 @@ class PlaybookRuntime:
                 elif tool.requires:
                     self._take_back()
                     stopped = awaits_yes(self._pb, tool, self.state)
-                    stopped = stopped and not was_sent(tool, self.state)
-                    stopped = stopped or self._outdated(tool, before)
+                    stopped = stopped and not was_sent(tool, now)
+                    stopped = stopped or self._outdated(tool, now)
                 return stopped
 
             done: list[Event] = []
@@ -1392,7 +1392,7 @@ class PlaybookRuntime:
             and (t.tier in _RISKY or t.run_once or t.id in self._cancel_tools)
         ]
 
-        async def stop_before(tool: ToolSpec) -> bool:
+        async def stop_before(tool: ToolSpec, now: ConversationState) -> bool:
             nonlocal stopped
             if tool.tier in _RISKY and tool.id in by_step:
                 # The rest may depend on its result; what came before it stands.
@@ -1400,7 +1400,7 @@ class PlaybookRuntime:
                     self._log_unsent(f"handler {handler.id}: {late.id}", _BEING_SENT)
                 return True
             await self._caller_heard(tool)
-            if not tool.requires or not self._outdated(tool, before):
+            if not tool.requires or not self._outdated(tool, now):
                 return False
             self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
             stopped = True

@@ -2018,7 +2018,7 @@ async def test_failed_request_talked_over_is_sent_again_after_a_yes(
     """Not after a 5xx: that request may have gone through."""
     on = "{tool: create_booking, on: {failed: {retry: 1, on_exhaust: b.collect}}}"
     yaml = _swap(YAML, "{tool: create_booking}", on) if retry else YAML
-    http = _Http(delay=0.1, status={"book": [status, 200]})
+    http = _Http(delay=0.3, status={"book": [status, 200]})
     agent, _ = await _agent(yaml, http=http)
     rt = agent.runtime
     async with anyio.create_task_group() as tg:

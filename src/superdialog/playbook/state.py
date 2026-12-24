@@ -119,8 +119,10 @@ def track_sent(
     # Without a clear answer it may have been done. Then a booking is in doubt
     # after its cancellation, and may be cancelled again after a new booking.
     unclear = e.unknown or (not e.ok and (e.status is None or e.status >= 500))
-    undone = {t for t, by in cancelled_by.items() if by == e.tool}
-    for other in undone | {cancelled_by.get(e.tool)} if e.ok or unclear else ():
+    others = undone = {t for t, by in cancelled_by.items() if by == e.tool}
+    if e.ok or e.unknown:
+        others = undone | {cancelled_by.get(e.tool)}
+    for other in others if e.ok or unclear else ():
         # Only the one it was about: other bookings still stand.
         keys = [k for k, r in sent.items() if r.tool == other]
         now = [
