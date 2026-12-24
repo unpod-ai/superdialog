@@ -115,7 +115,7 @@ async def test_no_answer_is_not_sent_again(answer, on_enter: bool) -> None:
     assert http.sent == ["book"]
     assert rt.state.outcome == "unconfirmed"  # not `on_exhaust`, not "booked"
     assert (
-        "'create_booking' was sent but no answer"
+        "'create_booking' (name: Asha, date: 2027-01-05) was sent but could not"
         in (render_view(rt._pb, rt.state).messages[0]["content"])
     )
 

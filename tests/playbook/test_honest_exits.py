@@ -7,10 +7,11 @@ step in order, which was the success one: outcome "booked", nothing sent.
 import pytest
 
 from superdialog.playbook.agent import PlaybookAgent
+from superdialog.playbook.events import DegradedEvent
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.render import render_view
 from tests.playbook.test_replay import SequencedLLM
-from tests.playbook.test_send_once import Http, _booking, _with_failure_step
+from tests.playbook.test_send_once import PAID, Http, _booking, _with_failure_step
 from tests.playbook.test_tool_requires import (
     _IDLE,
     ON_ENTER_YAML,
@@ -109,3 +110,108 @@ async def test_success_is_still_announced() -> None:
     rt, _ = await _booking(ON_ENTER_YAML)
     assert rt.state.outcome == "booked"
     assert "NOT done" not in render_view(rt._pb, rt.state).messages[0]["content"]
+
+
+# -- each tool answers for itself --------------------------------------------
+
+
+def _prompt(rt) -> str:
+    return render_view(rt._pb, rt.state).messages[0]["content"]
+
+
+def _then(steps: str, tool: str) -> str:
+    """The booking pipeline with ``tool`` added; ``steps`` is its new order."""
+    yaml = _swap(YAML, "[{tool: create_booking}]", steps)
+    return _swap(yaml, "tools:\n", f"tools:\n  - {tool}\n")
+
+
+SMS = "{id: sms, method: POST, url: 'https://api.test/sms'}"
+CHARGE = (
+    "{id: charge, method: POST, url: 'https://api.test/charge', "
+    "tier: irreversible, requires: [name]}"
+)
+
+
+async def test_a_failed_message_does_not_deny_the_booking() -> None:
+    yaml = _then("[{tool: create_booking}, {tool: sms}]", SMS)
+    rt, http = await _booking(yaml, Http(200, 500))
+    assert http.sent == ["book", "sms"]
+    assert "NOT done" not in _prompt(rt) and "Booked" not in _said(rt)
+
+
+async def test_a_charge_that_went_through_is_not_denied() -> None:
+    yaml = _then("[{tool: charge}, {tool: create_booking}]", CHARGE)
+    rt, http = await _booking(yaml, Http(200, 409))
+    assert http.sent == ["charge", "book"]
+    assert "'create_booking' was NOT done" in _prompt(rt)
+    assert "'charge'" not in _prompt(rt)
+
+
+async def test_a_webhook_can_still_make_the_booking_that_failed() -> None:
+    rt, http = await _booking(YAML, Http(409))
+    assert "NOT done" in _prompt(rt)
+    await rt.on_external(PAID)
+    assert http.sent == ["book", "book"] and "NOT done" not in _prompt(rt)
+
+
+async def test_an_unknown_booking_is_remembered_after_another_one_failed() -> None:
+    rt, http = await _booking(YAML, Http(504, 409))
+    _write(rt, "date", "2027-01-06")
+    await rt.on_external(PAID)
+    assert http.sent == ["book", "book"]
+    assert "(name: Asha, date: 2027-01-05) was sent but could not" in _prompt(rt)
+
+
+@pytest.mark.parametrize("answer", [409, 504])
+async def test_last_line_of_the_call_still_knows_it_failed(answer: int) -> None:
+    rt, _ = await _booking(TERMINAL_YAML, Http(answer))
+    assert rt.state.ended
+    assert ("NOT done" if answer == 409 else "Result unknown") in _prompt(rt)
+
+
+@pytest.mark.parametrize("answer", [409, 504])
+@pytest.mark.parametrize("on_failure", [True, False])
+async def test_auto_step_does_not_move_on_after_a_failed_booking(
+    answer: int, on_failure: bool
+) -> None:
+    yaml = _swap(
+        YAML, "        gate: hard\n", "        gate: hard\n        auto: true\n"
+    )
+    if on_failure:
+        yaml = _with_failure_step(yaml)
+    rt, _ = await _booking(yaml, Http(answer))
+    assert rt.state.ended and "Goodbye." not in _said(rt)
+    assert rt.state.outcome == ("unconfirmed" if on_failure else None)
+
+
+async def test_terminal_step_without_requires_does_not_claim_an_unknown_booking() -> (
+    None
+):
+    yaml = _swap(TERMINAL_YAML, "    requires: [name, date]\n", "")
+    rt, _ = await _booking(_with_failure_step(yaml), Http(TimeoutError()))
+    assert rt.state.outcome == "unconfirmed" and "Booked" not in _said(rt)
+
+
+@pytest.mark.parametrize("answer", [409, 504])
+async def test_a_failure_route_back_to_the_booking_ends_the_call(answer: int) -> None:
+    yaml = _swap(
+        TERMINAL_YAML, "gate: hard\n", "gate: hard\n        on_failure: b.collect\n"
+    )
+    yaml = _swap(
+        yaml,
+        '{when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}',
+        '{when: "slots.name and slots.date", judge: expr, to: b.confirm}',
+    )
+    rt, http = await _booking(yaml, Http(*[answer] * 9))
+    await rt.on_user_text("so?")
+    assert rt.state.ended and rt.state.outcome is None
+    assert len(http.sent) == (1 if answer == 504 else 2)
+    assert not any(
+        isinstance(e, DegradedEvent) and "exhaustion" in e.detail for e in rt.log.events
+    )
+
+
+async def test_a_failed_compensable_tool_leaves_the_goodbye_alone() -> None:
+    yaml = _swap(TERMINAL_YAML, "tier: irreversible", "tier: compensable")
+    rt, _ = await _booking(yaml, Http(500))
+    assert rt.state.outcome == "booked" and "Booked for Asha." in _said(rt)

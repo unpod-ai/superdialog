@@ -49,6 +49,7 @@ from .holds import (
     find_hold,
     needs_text,
     not_done_text,
+    script_untrue,
     undone_tools,
     unmet_requires,
     unsent_tools,
@@ -824,7 +825,7 @@ class PlaybookRuntime:
         if state.ended or state.checkpoint_id is None or self._busy():
             return False
         cp = self._pb.checkpoint(state.checkpoint_id)
-        guarded = any(t.requires for t in self._pb.step_tools(cp))
+        guarded = self._guarded(cp)
         hold = find_hold(self._pb, state)
         if hold is not None:
             self._log_hold(hold)
@@ -833,11 +834,12 @@ class PlaybookRuntime:
         if await self._retry_denied_on_enter(cp):
             return True  # a previously-denied on_enter tool ran; re-hop
         if cp.terminal and guarded:  # entry ended it unless a tool had to wait
-            if cp.on_failure and failed_tools(self._pb, state):
-                await self._advance(cp.on_failure, "on_failure", pass_through)
+            if self._must_wait():
+                return False
+            if self._must_fail(cp):
+                await self._advance(cp.on_failure or "", "on_failure", pass_through)
                 return True
-            if not self._must_wait():
-                self._finish(cp, pass_through)
+            self._finish(cp, pass_through)
             return False
         if cp.pipeline and hold is None and not self._pipeline_ran_this_entry(state):
             if await self._run_checkpoint_pipeline(cp, cp.pipeline, pass_through):
@@ -895,6 +897,12 @@ class PlaybookRuntime:
                 self._speak_verbatim(cp, pass_through)
             await self._apply_with_entry(decision.events, pass_through)
             return True
+        if cp.auto and undone_tools(self._pb, self.state):
+            if cp.on_failure:
+                await self._advance(cp.on_failure, "on_failure", pass_through)
+                return True
+            self._finish(cp, pass_through)
+            return False
         if cp.auto and cp.advance_when:
             self._speak_verbatim(cp, pass_through)
             await self._advance(cp.advance_when[0].to, "auto", pass_through)
@@ -1274,19 +1282,39 @@ class PlaybookRuntime:
             if skips(spec, self.state) or unmet_requires(self._pb, spec, self.state):
                 continue
             await self._run_on_enter(spec, cp, entered)
-        guarded = any(t.requires for t in self._pb.step_tools(cp))
-        if cp.terminal and not guarded:
+        if cp.terminal and not self._guarded(cp):
             self._finish(cp, pass_through)  # even if a webhook moved the call
             return
         if self._left(entered):
             return  # the call moved on meanwhile
         if cp.terminal and not self._must_wait():
-            if not (cp.on_failure and failed_tools(self._pb, self.state)):
+            if not self._must_fail(cp):
                 self._finish(cp, pass_through)
             return  # else the next hop takes ``on_failure``
         hold = find_hold(self._pb, self.state)
         if hold is not None:
             self._log_hold(hold)
+
+    def _guarded(self, cp: Checkpoint) -> bool:
+        """The step runs a tool that may have to wait, or must not be claimed."""
+        tools = self._pb.step_tools(cp)
+        return any(t.requires or t.tier == "irreversible" for t in tools)
+
+    def _must_fail(self, cp: Checkpoint) -> bool:
+        """The terminal step ``cp`` did not do its job and has ``on_failure``.
+        Taken once per caller turn, or a route back here would never end."""
+        if not cp.on_failure or not undone_tools(self._pb, self.state):
+            return False
+        for e in reversed(self.log.events):
+            if isinstance(e, UtteranceEvent) and e.role == "user":
+                break
+            if (
+                isinstance(e, AdvanceEvent)
+                and e.rule == "on_failure"
+                and e.from_checkpoint == self.state.checkpoint_id
+            ):
+                return False
+        return True
 
     def _finish(self, cp: Checkpoint, pass_through: list[str]) -> None:
         """End the call; without the step's line and outcome if they are untrue."""
@@ -1332,8 +1360,8 @@ class PlaybookRuntime:
         if not cp.say_verbatim:
             return
         state = self.state
-        if undone_tools(self._pb, state):
-            return  # the line announces something that has not happened
+        if script_untrue(self._pb, state):
+            return
         text = render_template(cp.say_verbatim, self._pb, state)
         for e in self.log.events:
             if (

@@ -13,7 +13,7 @@ import anyio
 _log = logging.getLogger(__name__)
 from pydantic import BaseModel
 
-from .holds import find_hold, undone_tools
+from .holds import find_hold, script_untrue
 from .models import Checkpoint, Playbook
 from .render import render_template, render_view
 from .state import ConversationState
@@ -647,7 +647,7 @@ class Talker:
         scripted = (
             cp is not None
             and cp.say_verbatim is not None
-            and not undone_tools(self._pb, state)
+            and not script_untrue(self._pb, state)
         )
         if cp is not None and (scripted or cp.strict):
             if scripted and cp.say_verbatim is not None:

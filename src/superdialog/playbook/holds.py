@@ -129,26 +129,30 @@ def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     return [t for t in _to_run(pb, state) if t.requires]
 
 
-def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
-    """Tools with ``requires`` that ran on this visit and did not succeed, or
-    may not have."""
-    if state.checkpoint_id is None:
-        return []
-    cp = pb.checkpoint(state.checkpoint_id)
+def _pipeline_failed(state: ConversationState) -> bool:
     result = state.tool_results.get("pipeline")
-    pipeline_failed = (
+    return (
         result is not None
         and result.version > state.checkpoint_entered_version
         and not result.ok
     )
+
+
+def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Irreversible tools that did not go through on this visit, or may not
+    have. In a failed pipeline that includes those it never got to."""
+    if state.checkpoint_id is None:
+        return []
+    cp = pb.checkpoint(state.checkpoint_id)
     return [
         t
         for t in pb.step_tools(cp)
-        if t.requires
+        if t.tier == "irreversible"
         and (
             t.id in state.tools_called and t.id in state.failed_tools
             if t.id in cp.on_enter
-            else pipeline_failed
+            else _pipeline_failed(state)
+            and (t.id not in state.tools_called or t.id in state.failed_tools)
         )
     ]
 
@@ -157,6 +161,15 @@ def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Tools with ``requires`` the current step cannot say it has done, so its
     script, its outcome and the step after it do not hold."""
     return unsent_tools(pb, state) + failed_tools(pb, state)
+
+
+def script_untrue(pb: Playbook, state: ConversationState) -> bool:
+    """The step's script announces something that has not happened."""
+    if undone_tools(pb, state):
+        return True
+    if state.checkpoint_id is None or not _pipeline_failed(state):
+        return False
+    return any(t.requires for t in pb.step_tools(pb.checkpoint(state.checkpoint_id)))
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
