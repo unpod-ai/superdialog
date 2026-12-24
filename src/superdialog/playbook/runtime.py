@@ -45,9 +45,11 @@ from .holds import (
     agrees,
     caller_left,
     deny_text,
+    failed_tools,
     find_hold,
     needs_text,
     not_done_text,
+    undone_tools,
     unmet_requires,
     unsent_tools,
 )
@@ -831,6 +833,9 @@ class PlaybookRuntime:
         if await self._retry_denied_on_enter(cp):
             return True  # a previously-denied on_enter tool ran; re-hop
         if cp.terminal and guarded:  # entry ended it unless a tool had to wait
+            if cp.on_failure and failed_tools(self._pb, state):
+                await self._advance(cp.on_failure, "on_failure", pass_through)
+                return True
             if not self._must_wait():
                 self._finish(cp, pass_through)
             return False
@@ -1163,7 +1168,8 @@ class PlaybookRuntime:
         state = self.state
         if state.ended or state.checkpoint_id is None:
             return
-        cp = self._pb.checkpoint(state.checkpoint_id)
+        cp_ref = state.checkpoint_id
+        cp = self._pb.checkpoint(cp_ref)
         if not cp.turn_budget or state.user_turns_in_checkpoint <= cp.turn_budget:
             return
         self.log.append(SteeringNoteEvent(text=_WRAP_UP_NOTE, kind="steer"))
@@ -1174,11 +1180,16 @@ class PlaybookRuntime:
         # against a "do not infer" rule) livelocks here, re-asking the same
         # question forever. Route to on_failure if declared; otherwise force
         # linear progress so a call can NEVER wedge, and mark it loudly.
-        target = cp.on_failure or self._pb.next_checkpoint_id(state.checkpoint_id)
+        # The next step in order is often the success one ("you're booked").
+        undone = undone_tools(self._pb, state)
+        in_order = None if undone else self._pb.next_checkpoint_id(cp_ref)
+        target = cp.on_failure or in_order
         rule = "policy:turn_budget" if cp.on_failure else "policy:turn_budget_forced"
         if target is None and state.entered_via_resume and state.resume_stack:
             target, rule = state.resume_stack[-1], "resume"  # a detour that camps
         if target is None:
+            if undone and not self._sending():
+                self._finish(cp, pass_through)
             return
         if cp.on_failure is None:
             self.log.append(
@@ -1270,8 +1281,9 @@ class PlaybookRuntime:
         if self._left(entered):
             return  # the call moved on meanwhile
         if cp.terminal and not self._must_wait():
-            self._finish(cp, pass_through)
-            return
+            if not (cp.on_failure and failed_tools(self._pb, self.state)):
+                self._finish(cp, pass_through)
+            return  # else the next hop takes ``on_failure``
         hold = find_hold(self._pb, self.state)
         if hold is not None:
             self._log_hold(hold)
@@ -1279,11 +1291,12 @@ class PlaybookRuntime:
     def _finish(self, cp: Checkpoint, pass_through: list[str]) -> None:
         """End the call; without the step's line and outcome if they are untrue."""
         unsent = self._unsent()
+        untrue = bool(unsent or failed_tools(self._pb, self.state))
         self._speak_verbatim(cp, pass_through)
         if unsent:
             self._report_unsent(cp.id, unsent)
         if not self.state.ended:
-            self.log.append(SessionEndEvent(outcome=None if unsent else cp.outcome))
+            self.log.append(SessionEndEvent(outcome=None if untrue else cp.outcome))
 
     def _unsent(self) -> list[tuple[ToolSpec, str]]:
         """The current step's guarded tools that did not run, and why."""
@@ -1319,11 +1332,7 @@ class PlaybookRuntime:
         if not cp.say_verbatim:
             return
         state = self.state
-        if unsent_tools(self._pb, state) or (
-            any(t.requires for t in self._pb.step_tools(cp))
-            and self._pipeline_ran_this_entry(state)
-            and not state.tool_results["pipeline"].ok
-        ):
+        if undone_tools(self._pb, state):
             return  # the line announces something that has not happened
         text = render_template(cp.say_verbatim, self._pb, state)
         for e in self.log.events:

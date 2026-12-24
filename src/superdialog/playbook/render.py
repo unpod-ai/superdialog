@@ -22,7 +22,7 @@ from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._guidelines import DATE_DISCIPLINE, compose_guidelines, datetime_anchor_line
 from ._spoken import hindi_words
 from .expr import ExprError, evaluate
-from .holds import find_hold
+from .holds import failed_tools, find_hold, not_done_text
 from .models import Playbook
 from .state import ConversationState, TranscriptEntry
 
@@ -380,6 +380,9 @@ def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
     hold = find_hold(pb, state)
     if hold is not None and hold.note != state.steering_note and not state.ended:
         parts.append(f"## Correction from supervisor\n{hold.note}")
+    failed = [t for t in failed_tools(pb, state) if t.id not in state.unsure_tools]
+    if failed and not state.ended:
+        parts.append(f"## Correction from supervisor\n{not_done_text(failed)}")
     if state.unsure_tools:
         names = ", ".join(f"'{t}'" for t in sorted(state.unsure_tools))
         parts.append(
