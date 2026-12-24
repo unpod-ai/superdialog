@@ -57,7 +57,7 @@ TURN(user_text):
 | G5 | type/enum/date/time coercion; invalid → skipped, never stored; str values whitespace-collapsed + clamped (prompt-forgery defense) | structure |
 | G6 | `resolve_from` slots must be a **live candidate id** — raw caller text never stored as an id | structure |
 | G7 | churn dampener: identical confirmed re-extraction → no event | evidence |
-| G8 | hard-gate slots stay **provisional** from a verdict (it can never confirm its own `requires`); fast-release deny-list (phone/otp/pan/…) always escalates | evidence |
+| G8 | hard-gate slots stay **provisional** from a verdict (it can never confirm its own `requires`); fast-release deny-list (phone/otp/pan/…, details an irreversible tool `requires`) always escalates | evidence |
 | G9 | language-named slots filled from the **bridge-detected** language, not LLM inference | structure |
 | G37 | substring anchor: the verdict points at evidence (`spans`, declared in the schema) and the engine verifies it in the caller's normalized turn; date/time re-derive the value from the span (str never re-derives — decline convention); `resolve_from` and bridge-language fills exempt; miss → `anchor_miss:<key>` audit event, **excluded from supervisor degraded triggers**. Modes off/shadow/enforce — DEFAULT **shadow** (write lands, miss logged). Enforce preconditions: punctuation-strip + word-boundary matching (TODO on `_norm` in director.py) | evidence |
 
@@ -87,7 +87,7 @@ TURN(user_text):
 | G19 | `max_hops` = 8 per quiesce; exhaustion → `DegradedEvent` | never-wedge |
 | G20 | turn budget → wrap-up steer → grace → **forced advance** (a call can never camp forever) | never-wedge |
 | G21 | resume integrity: nested detours unwind level-by-level; a **corroborated** advance beats the forced return; held detours skip resume. Secondary fallback (stranded-entry reaper): stack entries expire after 6 advances — resuming older ones would teleport the caller | never-loop |
-| G36 | tool interception ladder: reversible = free · compensable = expr guard · irreversible = confirmed slots + fail-**closed** classifier; deny steers deduped | blast radius |
+| G36 | tool interception ladder: reversible = free · compensable = expr guard · irreversible = confirmed slots + fail-**closed** classifier; a tool's own `requires` holds the whole step until settled; deny steers deduped | blast radius |
 
 ### Talker / speech
 

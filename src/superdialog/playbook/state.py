@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     EnvWriteEvent,
     EventLog,
     ExternalEvent,
@@ -26,7 +27,6 @@ from .events import (
     UtteranceEvent,
 )
 from .models import Playbook, SlotSpec
-
 
 #: A resume-stack entry older than this many subsequent advances is stale:
 #: "resuming" to it would teleport the caller minutes backward. Reaped by the
@@ -84,6 +84,16 @@ class TranscriptEntry(BaseModel):
     version: int
 
 
+def _heard_question(line: str, cut: SpeechCorrectionEvent) -> bool:
+    """The caller heard ``line`` up to its last question (else to its end).
+
+    Counted in words, so answering over the last syllable still counts.
+    """
+    question = line[: line.rfind("?") + 1] or line
+    heard = cut.heard_text.removesuffix("[interrupted by caller]")
+    return cut.prefix_known and len(heard.split()) >= len(question.split())
+
+
 class ConversationState(BaseModel):
     """Derived snapshot of a conversation, computed by folding the event log."""
 
@@ -106,12 +116,22 @@ class ConversationState(BaseModel):
     entered_via_resume: bool = False
     transcript: list[TranscriptEntry] = Field(default_factory=list)
     slots: dict[str, SlotValue] = Field(default_factory=dict)
+    # Version at which the caller last took their agreement back; 0: it stands.
+    taken_back: int = 0
+    agreed_tools: set[str] = Field(default_factory=set)  # agreed to again since
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
+    # tools whose last request failed -> its HTTP status, if any
+    failed_tools: dict[str, int | None] = Field(default_factory=dict)
+    tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     scratchpad: list[str] = Field(default_factory=list)
     steering_note: str | None = None
     steering_kind: str = "steer"
+    steering_version: int = 0
+    entered_rule: str = ""  # the advance rule that led to this checkpoint
+    # State version behind the last assistant line; 0 for canned prompts.
+    spoke_from_version: int = 0
     summary: str = ""
     silence_count: int = 0  # silences since checkpoint entry (reset on advance)
     ended: bool = False
@@ -147,20 +167,34 @@ class ConversationState(BaseModel):
         # advances `continue` above before reaching the AdvanceEvent branch,
         # so they never bump it — dead detours don't age live ones.
         adv_seq = 0
+        calls: list[ToolCallEvent] = []
         for e in log.replay():
             s.version = e.version
+            if isinstance(e, ToolCallEvent):
+                calls.append(e)  # a revert does not un-send a request
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the
                 # caller heard, so this runs BEFORE the dead-version check.
                 for i in range(len(s.transcript) - 1, -1, -1):
                     if s.transcript[i].version == e.utterance_version:
+                        if not _heard_question(s.transcript[i].text, e) and all(
+                            m.role != "assistant" for m in s.transcript[i + 1 :]
+                        ):
+                            s.spoke_from_version = 0  # a "yes" is not to that line
                         s.transcript[i] = TranscriptEntry(
                             role=s.transcript[i].role,
                             text=e.heard_text,
                             version=s.transcript[i].version,
                         )
                         break
+                continue
+            if isinstance(e, AgreementEvent) and (not e.given or e.version not in dead):
+                # Rewinding does not undo a refusal, only a yes.
+                if e.given and e.tools:
+                    s.agreed_tools |= set(e.tools)
+                else:
+                    s.taken_back, s.agreed_tools = 0 if e.given else e.version, set()
                 continue
             if e.version in dead and not isinstance(e, SessionStartEvent):
                 # Rewound: the event's STATE effect is superseded. Speech is
@@ -175,6 +209,8 @@ class ConversationState(BaseModel):
                     )
                     if e.role == "user" and e.language:
                         s.language = e.language
+                    elif e.role == "assistant":
+                        s.spoke_from_version = 0  # what it asked was undone
                 continue
             if isinstance(e, UtteranceEvent):
                 s.transcript.append(
@@ -190,6 +226,10 @@ class ConversationState(BaseModel):
                         # N-turn hysteresis only if [turn-trace] shows
                         # oscillation.
                         s.language = e.language
+                elif e.role == "assistant":
+                    s.spoke_from_version = (
+                        (e.spoke_from_version or 0) if e.complete else 0
+                    )
             elif isinstance(e, SlotWriteEvent):
                 spec = specs.get(e.key)
                 if spec and spec.authoritative and e.by == "talker":
@@ -251,6 +291,7 @@ class ConversationState(BaseModel):
                     s.resume_stack_seq = s.resume_stack_seq[1:]
                 s.checkpoint_id = e.to_checkpoint
                 s.checkpoint_entered_version = e.version
+                s.entered_rule = e.rule
                 s.user_turns_in_checkpoint = 0
                 s.silence_count = 0
                 # A steer note is advice for the current step; it must not
@@ -259,9 +300,14 @@ class ConversationState(BaseModel):
                 s.steering_kind = "steer"
             elif isinstance(e, SteeringNoteEvent):
                 s.steering_note, s.steering_kind = e.text, e.kind
+                s.steering_version = e.version
             elif isinstance(e, ToolCallEvent):
                 s.tool_call_counts[e.tool] = s.tool_call_counts.get(e.tool, 0) + 1
             elif isinstance(e, ToolResultEvent):
+                if e.ok:
+                    s.failed_tools.pop(e.tool, None)
+                elif e.store_as != "pipeline":  # that one names a pipeline
+                    s.failed_tools[e.tool] = e.status
                 if e.store_as:
                     s.tool_results[e.store_as] = ToolResult(
                         tool=e.tool,
@@ -287,6 +333,9 @@ class ConversationState(BaseModel):
                     s.now = None
             elif isinstance(e, SessionEndEvent):
                 s.ended, s.outcome = True, e.outcome
+        s.tools_called = {
+            c.tool for c in calls if c.version > s.checkpoint_entered_version
+        }
         return s
 
     # convenience used by expr judge and renderer

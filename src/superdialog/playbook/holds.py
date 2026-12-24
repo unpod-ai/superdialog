@@ -1,0 +1,268 @@
+"""When a step waits because a tool it runs still lacks details.
+
+Pure functions of (playbook, state), shared by the runtime (runs nothing), the
+Director (what a "yes" confirms) and the Talker (what to ask, and that the
+step's success line is not true yet). The live steering note cannot carry this:
+supervisor, repair and budget notes all overwrite it.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
+from .state import ConversationState, _ekey
+from .toolexec import skips
+
+#: Prefix of every note that holds a tool back.
+DENY_PREFIX = "Do not perform or promise"
+
+#: The whole turn agrees and says nothing else. Wider than the Director's
+#: routing regex (on a held step this is the only way to say yes), but it can
+#: send something irreversible: no questions ("right?"), no "it's fine".
+_YES = (
+    r"yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|do it|book it|"
+    r"correct|right|exactly|perfect|absolutely|definitely|(?:i )?confirm(?:ed)?|"
+    r"(?:that|it)(?:['’]s| is) (?:right|correct)|"
+    r"ha+nji|ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
+    r"(?:book )?kar (?:do|dijiye|dijie)|"
+    r"हाँजी|हांजी|हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|"
+    r"(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
+)
+#: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
+_FILLER = (
+    r"it is(?! (?:right|correct))|and(?=[\s,]+(?!u+m|u+h)\w)|"
+    r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam"
+)
+_GAP = r"(?:[\s,.!:।-]+|$)"
+_AGREES_RE = re.compile(
+    rf"(?:(?:{_FILLER}){_GAP})*(?:{_YES}){_GAP}(?:(?:{_YES}|{_FILLER}){_GAP})*",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Hold:
+    """The tools a step cannot run yet, and what they still need."""
+
+    tool: ToolSpec
+    missing: list[str]  # storage keys without a value
+    unconfirmed: list[str]  # storage keys the caller has not agreed to
+    askable: bool  # the caller can settle all of it on this step
+    taken_back: bool = False  # they had agreed: ask again, even if strict
+
+    @property
+    def needs(self) -> str:
+        needs = needs_text(self.missing, self.unconfirmed)
+        return needs or "still need the caller's yes"
+
+    @property
+    def note(self) -> str:
+        """What the Talker is told while the step waits."""
+        if not self.askable:
+            return (
+                f"{DENY_PREFIX} '{self.tool.id}' — it has not been done and "
+                "cannot be done now. Say so if asked; do not ask the caller "
+                "for anything to complete it."
+            )
+        return deny_text(self.tool, self.needs)
+
+
+def agrees(text: str) -> bool:
+    """True when the caller's whole turn is a yes."""
+    return _AGREES_RE.fullmatch(text.strip()) is not None
+
+
+def deny_text(tool: ToolSpec, reason: str) -> str:
+    return (
+        f"{DENY_PREFIX} '{tool.id}' yet — {reason}. "
+        "Confirm the details with the caller first."
+    )
+
+
+def not_done_text(tools: list[ToolSpec]) -> str:
+    names = ", ".join(f"'{t.id}'" for t in tools)
+    return f"{names} was NOT done. Never say or imply that it was."
+
+
+def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
+    """What still blocks a move (the Director's advance steer parses it too)."""
+    parts = []
+    if missing:
+        parts.append(f"still need: {', '.join(missing)}")
+    if unconfirmed:
+        parts.append(f"still need confirmation of: {', '.join(unconfirmed)}")
+    return "; ".join(parts)
+
+
+def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
+    """The caller took their agreement back: no step runs a tool with ``requires``
+    before the next yes. A goodbye step cannot ask, so what was said before it
+    does not count there."""
+    since = state.checkpoint_entered_version if caller_left(pb, state) else 0
+    return state.taken_back > since and tool.id not in state.agreed_tools
+
+
+def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    """``tool.requires`` keys that keep a step from running it."""
+    if awaits_yes(pb, tool, state):
+        return list(tool.requires)
+    return unmet_requires(pb, tool, state)
+
+
+def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    """``tool.requires`` keys whose value is missing or not confirmed."""
+    unmet = []
+    for key in tool.requires:
+        slot = state.slots.get(key)
+        if slot is None or slot.value is None:
+            unmet.append(key)
+        elif slot.status != "confirmed" and _must_confirm(pb, tool, key):
+            unmet.append(key)
+    return unmet
+
+
+def caller_left(pb: Playbook, state: ConversationState) -> bool:
+    """The current step was entered on a goodbye or a silent line: asking for
+    details now would keep a finished call open.
+
+    An interrupt to a step that goes on must say so in its id: ``when`` texts
+    also mention goodbyes to exclude them.
+    """
+    if state.entered_rule == "policy:silence":
+        return True
+    return any(
+        i.is_goodbye
+        and not i.resume
+        and ("bye" in i.id.lower() or pb.checkpoint(i.to).terminal)
+        for i in pb.interrupts
+        if state.entered_rule == f"interrupt:{i.id}"
+    )
+
+
+def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Tools with ``requires`` that the current step has yet to run."""
+    return [t for t in _to_run(pb, state) if t.requires]
+
+
+def script_untrue(pb: Playbook, state: ConversationState) -> bool:
+    """The step's scripted line announces something that has not happened."""
+    if state.checkpoint_id is None:
+        return False
+    run = state.tool_results.get("pipeline")
+    failed = (
+        run is not None and run.version > state.checkpoint_entered_version
+    ) and not run.ok
+    tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
+    return bool(unsent_tools(pb, state)) or (failed and any(t.requires for t in tools))
+
+
+def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
+    """Why the current step waits, or None.
+
+    The step is judged as a whole, before its first side effect: while any tool
+    it has yet to run is short of a detail, none of them runs.
+    """
+    if state.checkpoint_id is None:
+        return None
+    cp = pb.checkpoint(state.checkpoint_id)
+    guarded = unsent_tools(pb, state)
+    taken_back = any(awaits_yes(pb, t, state) for t in guarded)
+    needs: dict[str, ToolSpec] = {}
+    coming: set[str] = set()  # set by an on_enter tool that runs earlier
+    for tool in _to_run(pb, state):
+        for key in unsettled(pb, tool, state):
+            if key not in coming:
+                needs.setdefault(key, tool)
+        if tool.id in cp.on_enter:
+            coming |= tool.slot_updates.keys()
+    if not needs and not taken_back:
+        return None
+    filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
+    return Hold(
+        tool=next(iter(needs.values()), None) or guarded[0],
+        missing=[k for k in needs if k not in filled],
+        unconfirmed=filled,
+        askable=not caller_left(pb, state)
+        and all(
+            # "Shall I still?" can be asked about a looked-up id too.
+            taken_back and k in filled or _askable(pb, cp, k, k in filled)
+            for k in needs
+        ),
+        taken_back=taken_back,
+    )
+
+
+def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
+    """``cp`` plus the slots its tools ``require``, so a step that is held back
+    on a detail can also take it (or a correction) from the caller. Unless the
+    author gated the slot, it is as strict here as the tool needs it to be.
+    """
+    extra: dict[str, SlotSpec] = {}
+    for tool in pb.step_tools(cp):
+        for key in tool.requires:
+            bare = key.rpartition(":")[2]
+            spec = cp.slots.get(bare) or pb.slot_spec(bare, cp.entity)
+            if spec is None or _ekey(cp.entity, bare) != key:
+                continue
+            if spec.gate is None and _must_confirm(pb, tool, key):
+                spec = spec.model_copy(update={"gate": "hard"})
+            if bare not in extra or spec.gate == "hard":
+                extra[bare] = spec
+    if not extra:
+        return cp
+    return cp.model_copy(update={"slots": {**cp.slots, **extra}})
+
+
+def _to_run(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    if state.checkpoint_id is None:
+        return []
+    cp = pb.checkpoint(state.checkpoint_id)
+    result = state.tool_results.get("pipeline")
+    pipeline_ran = (
+        result is not None and result.version > state.checkpoint_entered_version
+    )
+    return [
+        tool
+        for tool in pb.step_tools(cp)
+        if (
+            tool.id not in state.tools_called and not skips(tool, state)
+            if tool.id in cp.on_enter
+            else not pipeline_ran
+        )
+    ]
+
+
+def _must_confirm(pb: Playbook, tool: ToolSpec, key: str) -> bool:
+    """Irreversible: always. Otherwise when a step that collects it gates hard."""
+    if tool.tier == "irreversible":
+        return True
+    bare = key.rpartition(":")[2]
+    return any(
+        pb.slot_gate(bare, cp) == "hard"
+        for journey in pb.journeys.values()
+        for cp in journey.checkpoints
+        if bare in cp.slots and _ekey(cp.entity, bare) == key
+    )
+
+
+def _askable(pb: Playbook, cp: Checkpoint, key: str, filled: bool) -> bool:
+    """A value can be agreed to on any step; a missing one can only be given on
+    a step of the same entity, and one picked from a look-up only where the
+    look-up runs (elsewhere its list may be for the old day).
+
+    ponytail: in a multi_entity playbook a missing detail of someone else is
+    not collected here; guard the advance rule that leads here as well.
+    """
+    bare = key.rpartition(":")[2]
+    spec = cp.slots.get(bare) or pb.slot_spec(bare)
+    if spec is None or spec.authoritative:
+        return False
+    if filled:
+        return True
+    if (source := spec.resolve_from) is not None and not any(
+        source.result == (t.store_response_as or t.id) for t in pb.step_tools(cp)
+    ):
+        return False
+    return _ekey(cp.entity, bare) == key

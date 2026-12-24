@@ -19,6 +19,7 @@ class UtteranceEvent(_Base):
     role: Literal["user", "assistant", "system"]
     text: str
     spoke_from_version: int | None = None  # Talker: state version it rendered
+    complete: bool = True  # False: the stream was aborted mid-line
     language: str | None = None  # bridge-detected language of this turn (user turns)
 
 
@@ -33,6 +34,15 @@ class SlotWriteEvent(_Base):
     # it even as provisional (it is re-confirmed like any hard-slot fill).
     # Without this the fold's never-downgrade rule drops the correction.
     correction: bool = False
+
+
+class AgreementEvent(_Base):
+    """The caller took back their agreement to what tools with ``requires`` do
+    (``given=False``), or gave it again with a plain yes to a question."""
+
+    type: Literal["agreement"] = "agreement"
+    given: bool
+    tools: list[str] = Field(default_factory=list)  # the yes was to these; empty: all
 
 
 class AdvanceEvent(_Base):
@@ -139,6 +149,7 @@ class SpeechCorrectionEvent(_Base):
     type: Literal["speech_correction"] = "speech_correction"
     utterance_version: int
     heard_text: str
+    prefix_known: bool = True  # False: cut off, but the host cannot say where
 
 
 class SessionEndEvent(_Base):
@@ -150,6 +161,7 @@ Event = Annotated[
     Union[
         UtteranceEvent,
         SlotWriteEvent,
+        AgreementEvent,
         AdvanceEvent,
         SteeringNoteEvent,
         ToolCallEvent,

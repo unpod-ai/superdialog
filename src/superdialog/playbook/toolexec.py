@@ -254,6 +254,18 @@ def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def skips(spec: ToolSpec, state: ConversationState) -> bool:
+    """True when run_once/when policies mean ``spec`` would not run now."""
+    if spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+        return True
+    if not spec.when:
+        return False
+    try:
+        return not evaluate(spec.when, state)
+    except ExprError:
+        return True
+
+
 class ToolExecutor:
     """Run a ToolSpec against state and return the events to append."""
 
@@ -277,14 +289,8 @@ class ToolExecutor:
         args: dict[str, Any] | None = None,
     ) -> list[Event]:
         """Execute ``spec``; returns [] when run_once/when policies skip it."""
-        if spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+        if skips(spec, state):
             return []
-        if spec.when:
-            try:
-                if not evaluate(spec.when, state):
-                    return []
-            except ExprError:
-                return []
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)

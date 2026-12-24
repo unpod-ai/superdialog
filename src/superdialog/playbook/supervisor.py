@@ -295,7 +295,11 @@ class Supervisor:
             # restart-demander eval showed the supervisor honoring a caller's
             # restart demand the Director had deflected twice (no_reentry
             # violation). Backward state correction is rewind's job.
-            if decision.to_checkpoint in runtime.state.completed:
+            # Nor to the step the call is on: it would send its booking again.
+            state, to = runtime.state, decision.to_checkpoint
+            if to in state.completed or (
+                to == state.checkpoint_id and runtime.guarded and runtime.step_acts()
+            ):
                 runtime.log.append(
                     DegradedEvent(
                         component="supervisor",

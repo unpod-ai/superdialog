@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 from pydantic import BaseModel, Field
 
 from .events import Event, EventLog, ToolResultEvent
-from .models import Playbook, RetrySpec
+from .models import Playbook, RetrySpec, ToolSpec
 from .state import ConversationState
-from .toolexec import ToolExecutor
+from .toolexec import ToolExecutor, skips
 
 
 class PipelineResult(BaseModel):
@@ -35,7 +37,23 @@ def _refold(state: ConversationState, events: list[Event]) -> ConversationState:
     merged.env.update(overlay.env)
     for tool, n in overlay.tool_call_counts.items():
         merged.tool_call_counts[tool] = merged.tool_call_counts.get(tool, 0) + n
+        merged.failed_tools.pop(tool, None)
+    merged.failed_tools.update(overlay.failed_tools)
     return merged
+
+
+def _spent(tool: ToolSpec, state: ConversationState) -> ToolResultEvent | None:
+    """The failure of a ``run_once`` tool that may not be tried again. Skipping
+    it must not pass for a success: a declined charge would book for free."""
+    if not tool.run_once or tool.id not in state.failed_tools:
+        return None
+    if skips(tool.model_copy(update={"run_once": False}), state):
+        return None  # its ``when`` no longer asks for it
+    return ToolResultEvent(tool=tool.id, ok=False, status=state.failed_tools[tool.id])
+
+
+async def _never(tool: ToolSpec) -> bool:
+    return False
 
 
 class PipelineRunner:
@@ -44,8 +62,11 @@ class PipelineRunner:
         self._ex = executor
 
     async def _execute_with_middleware(
-        self, tool_id: str, state: ConversationState
-    ) -> list[Event]:
+        self,
+        tool_id: str,
+        state: ConversationState,
+        stop_before: Callable[[ToolSpec], Awaitable[bool]],
+    ) -> tuple[list[Event], bool]:
         events = await self._ex.execute(self._pb.tool(tool_id), state)
         mw = self._pb.middleware
         result = next((e for e in events if isinstance(e, ToolResultEvent)), None)
@@ -57,12 +78,21 @@ class PipelineRunner:
             # that 401s is intentionally replayed (real-log count converges
             # after the caller appends these events).
             state = _refold(state, refresh_events)
+            if await stop_before(self._pb.tool(tool_id)):
+                return [*events, *refresh_events], True
             replay_events = await self._ex.execute(self._pb.tool(tool_id), state)
-            return [*events, *refresh_events, *replay_events]
-        return events
+            return [*events, *refresh_events, *replay_events], False
+        return events, False
 
-    async def run(self, pipeline_id: str, state: ConversationState) -> PipelineResult:
+    async def run(
+        self,
+        pipeline_id: str,
+        state: ConversationState,
+        stop_before: Callable[[ToolSpec], Awaitable[bool]] = _never,
+    ) -> PipelineResult:
         """Run a pipeline's steps in order and report the outcome.
+
+        ``stop_before`` is asked before every request; True abandons the run.
 
         The returned ``result.events`` are NOT yet in any log: the caller
         must append them to the real event log (including middleware refresh
@@ -78,12 +108,20 @@ class PipelineRunner:
             outcome: str | None = None
             last: ToolResultEvent | None = None
             while True:
-                events = await self._execute_with_middleware(step.tool, state)
+                if await stop_before(self._pb.tool(step.tool)):
+                    result.ok = False
+                    return result
+                events, stopped = await self._execute_with_middleware(
+                    step.tool, state, stop_before
+                )
                 result.events.extend(events)
+                if stopped:
+                    result.ok = False
+                    return result
                 state = _refold(state, events)
                 last = next(
                     (e for e in reversed(events) if isinstance(e, ToolResultEvent)),
-                    None,
+                    _spent(self._pb.tool(step.tool), state),
                 )
                 if last is None:  # skipped (when/run_once): treat as ok-continue
                     outcome = "continue"

@@ -37,8 +37,9 @@ journeys:
         advance_when:
           - { when: "greeting delivered", judge: llm, to: booking.collect }
 
-      # 1) Collect the details. Soft gate (the default): provisional,
-      #    LLM-extracted slot values are enough to advance.
+      # 1) Collect the details. A date has to be confirmed before the rule
+      #    below fires; the name and service are read back along with it
+      #    because create_booking `requires` them too.
       - id: collect
         goal: "Have the caller's name, service, and preferred date"
         slots:
@@ -83,7 +84,7 @@ journeys:
         never_say: ["prices or discounts — the desk handles billing"]
         advance_when:
           # judge: llm — the Director reads the transcript and decides.
-          # requires: the rule cannot fire until these slots are filled,
+          # requires: the rule cannot fire until these slots are settled,
           # however confident the judge is.
           - when: "caller has given name, service and date and agrees to book"
             judge: llm
@@ -141,6 +142,11 @@ tools:
     # The response lands in results.booking_result for exprs and templates.
     store_response_as: booking_result
     timeout: 10
+    # A real-world write this playbook cannot undo. `requires` holds wherever
+    # the tool runs: until the caller has agreed to all three, read back to
+    # them, nothing is sent. Set `gate: soft` on a slot to skip its read-back.
+    tier: irreversible
+    requires: [name, service, date]
 
 # Pipelines run tools in order and route on typed results
 # (ok | failed | http_<code>).

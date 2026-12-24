@@ -16,12 +16,22 @@ from ._canon import canonical_json
 from ._guidelines import DATE_DISCIPLINE, datetime_anchor_line, normalize_date
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     DegradedEvent,
     Event,
     SlotWriteEvent,
     SteeringNoteEvent,
 )
 from .expr import ExprError, evaluate
+from .holds import (
+    Hold,
+    agrees,
+    caller_left,
+    find_hold,
+    needs_text,
+    unsent_tools,
+    with_tool_slots,
+)
 from .models import Checkpoint, Playbook, SlotSpec
 from .state import ConversationState, SlotValue, _ekey
 
@@ -59,6 +69,8 @@ class DirectorDecision(BaseModel):
     # detour we are already inside): the runtime must hold the detour open
     # this turn instead of forcing the resume return.
     detour_continues: bool = False
+    #: Known details the caller (or just the model) gave again: no event.
+    repeated: list[str] = Field(default_factory=list)
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -300,6 +312,18 @@ def _last_user_text(state: ConversationState) -> str:
         if m.role == "user":
             return m.text or ""
     return ""
+
+
+def _whole_answer(state: ConversationState) -> str:
+    """All the caller said since the agent last spoke: one answer may arrive as
+    several turns, and "no" before "okay" is not a yes."""
+    said: list[str] = []
+    for m in reversed(state.transcript):
+        if m.role == "assistant":
+            break
+        if m.role == "user":
+            said.insert(0, m.text or "")
+    return ", ".join(said)
 
 
 def _wrap_would_complete(
@@ -807,7 +831,12 @@ class Director:
             return True
         if key in self._fast_release_allow:
             return False
-        return _is_known_hard_gate(key)
+        return _is_known_hard_gate(key) or any(
+            key == k.rpartition(":")[2]
+            for t in self._pb.tools
+            if t.tier == "irreversible"
+            for k in t.requires
+        )
 
     def _anchor_mode(self, spec: SlotSpec) -> str:
         """Effective anchor mode for one slot: its own override, else the
@@ -874,9 +903,11 @@ class Director:
         """Status for a verdict-extracted slot, resolved per slot.
 
         Soft slots are confirmed directly. Hard slots are provisional (they must
-        be separately confirmed) unless the fast verdict releases them.
+        be separately confirmed) unless the fast verdict releases them. So are
+        details of an irreversible tool: they hold up no rule, the step that
+        runs the tool asks for the "yes".
         """
-        if self._slot_gate(key, cp) != "hard":
+        if self._slot_gate(key, cp) != "hard" and not self._pb.read_back(key, cp):
             return "confirmed"
         return "confirmed" if self.quick_verdict(key, cp, confidence) else "provisional"
 
@@ -884,8 +915,7 @@ class Director:
         """The interrupt that ends the call on a caller goodbye, if the playbook
         declares one (a bye-ish trigger routing to a terminal checkpoint)."""
         for i in self._pb.interrupts:
-            hay = f"{i.id} {i.when}".lower()
-            if "goodbye" not in hay and "bye" not in hay:
+            if not i.is_goodbye:
                 continue
             try:
                 if self._pb.checkpoint(i.to).terminal:
@@ -947,23 +977,7 @@ class Director:
         return isinstance(verdict, dict) and verdict.get("match") is True
 
     def _slot_gate(self, key: str, cp: Checkpoint) -> str:
-        """Effective gate for ``key``: the slot's own ``gate`` if set, else the
-        checkpoint's gate when the author SET one, else soft.
-
-        Only an authored checkpoint gate is inherited. ``Checkpoint.gate``
-        defaults to "hard" so the Talker barriers on the Director; inheriting
-        that implicit default made every unannotated slot hard, Director writes
-        land provisional at hard gates, and nothing promotes them without
-        fast release -- so any ``requires`` on such a slot could never be met
-        and the checkpoint never advanced. Explicitly risky slots stay hard via
-        their own ``gate`` (and date slots default hard, see SlotSpec).
-        """
-        spec = cp.slots.get(key) or self._pb.slot_spec(key)
-        if spec is not None and spec.gate is not None:
-            return spec.gate
-        if "gate" in cp.model_fields_set:
-            return cp.gate
-        return "soft"
+        return self._pb.slot_gate(key, cp)
 
     def _requires_met(
         self, requires: list[str], cp: Checkpoint, state: ConversationState
@@ -1036,6 +1050,8 @@ class Director:
         if len(matches) != 1:
             return []
         rule = matches[0]
+        if any(t.requires for t in self._pb.step_tools(self._pb.checkpoint(rule.to))):
+            return []  # "okay" may follow a "no": the model reads what it answers
         return [
             AdvanceEvent(
                 from_checkpoint=cp_ref,
@@ -1125,12 +1141,21 @@ class Director:
         if state.checkpoint_id is None or state.ended:
             return DirectorDecision()
         cp_ref = state.checkpoint_id
-        cp = self._pb.checkpoint(cp_ref)
-        promoted = [] if expr_only else self._readback_promotions(cp, state)
+        cp = with_tool_slots(self._pb, self._pb.checkpoint(cp_ref))
+        hold = find_hold(self._pb, state)
+        # The caller is being asked for a tool's details: the LLM-free shortcuts
+        # must not leave the step before the answer is read.
+        held = hold is not None and hold.askable
+        if expr_only:
+            promoted = []
+        elif hold is not None and held:
+            promoted = self._agreed_details(hold, cp, state)
+        else:
+            promoted = self._readback_promotions(cp, state)
         if not promoted:
-            return await self._evaluate(cp, cp_ref, state, expr_only)
+            return await self._evaluate(cp, cp_ref, state, expr_only, held)
         decision = await self._evaluate(
-            cp, cp_ref, _with_slot_writes(state, promoted), expr_only
+            cp, cp_ref, _with_slot_writes(state, promoted), expr_only, held
         )
         if decision.degraded:
             return decision
@@ -1140,6 +1165,66 @@ class Director:
             # confirmation" steer so the Talker does not ask again.
             events.append(SteeringNoteEvent(text="", kind="steer"))
         return decision.model_copy(update={"events": events})
+
+    def _agreed_details(
+        self, hold: Hold, cp: Checkpoint, state: ConversationState
+    ) -> list[Event]:
+        """The caller's "yes" confirms the details a held step read back.
+
+        Only when the last thing they heard was the Talker speaking on this
+        step with every detail, and any correction, in view, and nothing is
+        missing (then the open question is the missing one). A strict step
+        reads back only what was taken back.
+        """
+        asked = unsent_tools(self._pb, state)
+        details = {k for t in asked for k in t.requires}
+        seen = max(
+            state.checkpoint_entered_version,
+            *(state.slots[k].version for k in details if k in state.slots),
+            state.steering_version if state.steering_kind == "repair" else 0,
+            state.taken_back,
+        )
+        if (
+            (cp.strict and not hold.taken_back)
+            or hold.missing
+            or state.spoke_from_version < seen
+            or not agrees(_whole_answer(state))
+        ):
+            return []
+        confirmed: list[Event] = [
+            SlotWriteEvent(
+                key=key.rpartition(":")[2],
+                value=state.slots[key].value,
+                status="confirmed",
+                by="director",
+                entity=state.slots[key].entity,
+            )
+            for key in hold.unconfirmed
+            if state.slots[key].status != "confirmed"
+        ]
+        if not hold.taken_back:
+            return confirmed
+        # To what this step asked about, not to a tool of another step.
+        other = any(t.requires and t not in asked for t in self._pb.tools)
+        yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
+        return [*confirmed, yes]
+
+    def _line_can_ask(
+        self, key: str, cp: Checkpoint, state: ConversationState
+    ) -> bool:
+        """Whether the step's line can have read ``key`` back: the Talker's own
+        words, or a script that comes out different without the value."""
+        if not cp.say_verbatim:
+            return not cp.strict
+        from .render import render_template
+
+        stored = _ekey(cp.entity, key)
+        slots = {k: v for k, v in state.slots.items() if k != stored}
+        without = state.model_copy(update={"slots": slots})
+        lines = [
+            render_template(cp.say_verbatim, self._pb, s) for s in (state, without)
+        ]
+        return lines[0] != lines[1]
 
     def _readback_promotions(
         self, cp: Checkpoint, state: ConversationState
@@ -1156,7 +1241,10 @@ class Director:
 
         Deterministic and narrow: only the keys the steer named, only slots
         still provisional with an unchanged value, never authoritative slots,
-        and only when the caller's turn is nothing but an affirmation.
+        and only when the caller's turn is nothing but an affirmation. A detail
+        some tool ``requires`` takes the same "yes" as a held step, to a line
+        that could ask for it: spoken by the Talker since the steer and the last
+        change, with nothing else missing, and no script that leaves it out.
         """
         note = state.steering_note or ""
         if state.steering_kind != "steer" or not note.startswith(_STEER_PREFIX):
@@ -1164,15 +1252,26 @@ class Director:
         match = _CONFIRM_STEER_RE.search(note)
         if match is None:
             return []
-        if not _BARE_AFFIRMATION_RE.fullmatch(_last_user_text(state).strip()):
-            return []
+        said = _last_user_text(state)
+        bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
+        agreed = agrees(_whole_answer(state)) and "still need: " not in note
         events: list[Event] = []
+        read_back: set[str] = set()
+        guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
             spec = cp.slots.get(key) or self._pb.slot_spec(key)
             if spec is None or spec.authoritative:
                 continue
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
+                continue
+            asked = (
+                agreed
+                and state.spoke_from_version
+                >= max(state.steering_version, existing.version)
+                and self._line_can_ask(key, cp, state)
+            )
+            if not (asked if _ekey(cp.entity, key) in guarded else bare):
                 continue
             events.append(
                 SlotWriteEvent(
@@ -1183,6 +1282,13 @@ class Director:
                     entity=cp.entity,
                 )
             )
+            read_back.add(_ekey(cp.entity, key))
+        if (
+            0 < state.taken_back <= state.spoke_from_version
+            and (given := guarded & state.slots.keys())
+            and given <= read_back
+        ):
+            events.append(AgreementEvent(given=True))  # to all of it at once
         return events
 
     async def _evaluate(
@@ -1191,14 +1297,25 @@ class Director:
         cp_ref: str,
         state: ConversationState,
         expr_only: bool,
+        held: bool = False,
     ) -> DirectorDecision:
-        expr_events = self._expr_advance(cp, state, cp_ref)
+        # Refused, but tried again: results on record are of an earlier visit.
+        refused = (
+            find_hold(self._pb, state) is None
+            and unsent_tools(self._pb, state)
+            and not caller_left(self._pb, state)
+        )
+        expr_events = (
+            [] if held or refused else self._expr_advance(cp, state, cp_ref)
+        )
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
             return DirectorDecision()
 
-        affirmation_events = self._bare_affirmation_advance(cp, state, cp_ref)
+        affirmation_events = (
+            [] if held else self._bare_affirmation_advance(cp, state, cp_ref)
+        )
         if affirmation_events:
             return DirectorDecision(events=affirmation_events)
 
@@ -1217,6 +1334,7 @@ class Director:
         if not isinstance(spans, dict):
             spans = {}
         events: list[Event] = []
+        repeated: list[str] = []
         for key, value in (verdict.get("slots") or {}).items():
             slot_spec = cp.slots.get(key)
             if slot_spec is None and not self._pb.multi_entity:
@@ -1266,10 +1384,19 @@ class Director:
             ) not in _resolve_candidate_ids(slot_spec, state):
                 continue  # not a live candidate id -- reject, never store raw caller text
             existing = state.slots.get(_ekey(cp.entity, key))
+            status = self._write_status(key, cp, confidence)
+            read_back = self._pb.read_back(key, cp)
             if (
                 existing is not None
-                and existing.status == "confirmed"
                 and existing.value == coerced
+                and (
+                    existing.status == "confirmed"
+                    # Heard but not agreed to yet: repeating it is no answer,
+                    # nothing new to read back, and an event would cut the
+                    # Talker's line short.
+                    or (held or read_back)
+                    and existing.status == status
+                )
             ):
                 # Identical confirmed value re-extracted: no event, no version
                 # churn (westgate2 wrote `staying` 4x with the same value).
@@ -1285,6 +1412,7 @@ class Director:
                 # audit-only shadow mode. With no-ops filtered first, anchor_miss
                 # means what it says -- a NEW value with no support in the
                 # caller's turn -- and enforce becomes safe to switch on.
+                repeated.append(_ekey(cp.entity, key))
                 continue
             # G37 anchor check: the Director points at evidence ("spans"),
             # the engine verifies it against the caller's actual turn.
@@ -1298,7 +1426,6 @@ class Director:
                 )
                 if self._anchor_mode(slot_spec) == "enforce":
                     continue
-            status = self._write_status(key, cp, confidence)
             # Caller changed their mind about a confirmed slot ("yes" ... then
             # "actually make it the 12th"). A provisional write would be
             # dropped by never-downgrade and the old value kept silently;
@@ -1306,11 +1433,18 @@ class Director:
             # again. Only with evidence in the caller's own turn (anchored),
             # so an unsupported re-extraction can never unseat a confirmed
             # value; authoritative slots never reach here.
+            # Except a detail an irreversible tool ``requires``: any different
+            # value replaces it ("shall I make it 8 pm?" "yes"), even if a "yes"
+            # still being judged confirms the old one first. Keeping the old
+            # value would send it; asking once more costs a question.
             correction = (
-                anchored
-                and status == "provisional"
+                status == "provisional"
                 and existing is not None
-                and existing.status == "confirmed"
+                and (
+                    _norm(existing.value) != _norm(coerced)
+                    if read_back
+                    else anchored and existing.status == "confirmed"
+                )
             )
             events.append(
                 SlotWriteEvent(
@@ -1437,9 +1571,10 @@ class Director:
                         detail=f"unknown_interrupt_id:{interrupt_id}",
                     )
                 )
+            waiting = self._pb.checkpoint(cp_ref).terminal  # or it would have ended
             if spec is not None and (
                 spec.to == cp_ref or spec.to in state.resume_stack
-            ):
+            ) and not (waiting and gb is not None and spec.id == gb.id):
                 # Already at (or inside the detour of) this interrupt's target.
                 # Re-firing would push the current step onto its own resume
                 # stack and later "resume" back to itself, stranding the real
@@ -1454,7 +1589,9 @@ class Director:
                         kind="steer",
                     )
                 )
-                return DirectorDecision(events=events, detour_continues=True)
+                return DirectorDecision(
+                    events=events, repeated=repeated, detour_continues=True
+                )
             if spec is not None:
                 # Terminal-interrupt slot guard: a goodbye should not silently
                 # drop required capture — but ONLY when one wrap question
@@ -1474,6 +1611,7 @@ class Director:
                 wrap_pending = (state.steering_note or "").startswith(_WRAP_MARKER)
                 if (
                     missing
+                    and not held  # already asked for; the caller still leaves
                     and not wrap_pending
                     and self._pb.checkpoint(spec.to).terminal
                     and _wrap_would_complete(self._pb, cp, peek)
@@ -1487,7 +1625,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                    return DirectorDecision(events=events)
+                    return DirectorDecision(events=events, repeated=repeated)
                 events.append(
                     AdvanceEvent(
                         from_checkpoint=cp_ref,
@@ -1516,7 +1654,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                return DirectorDecision(events=events)
+                return DirectorDecision(events=events, repeated=repeated)
 
         target = verdict.get("advance")
         if target:
@@ -1556,7 +1694,7 @@ class Director:
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
-                        return DirectorDecision(events=events)
+                        return DirectorDecision(events=events, repeated=repeated)
                     # Computed before rule.set writes — a rule's own set:
                     # stamp must not vouch for its advance; clause (c)
                     # evidence is caller-derived verdict extraction only.
@@ -1656,29 +1794,31 @@ class Director:
             events.append(
                 SteeringNoteEvent(text=" ".join(str(note).split())[:200], kind="steer")
             )
-        return DirectorDecision(events=events)
+        return DirectorDecision(events=events, repeated=repeated)
 
     def _steer_text(
         self, requires: list[str], cp: Checkpoint, state: ConversationState
     ) -> str:
         """Name the unmet requires keys, using the same per-slot gate basis as
         ``_requires_met``. A hard slot is unmet when absent OR not confirmed; a
-        soft slot only when absent.
+        soft slot only when absent. A read-back also takes in the other details
+        the caller will have to agree to, so they are asked once.
         """
-        missing = [k for k in requires if k not in state.slots]
+        slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in requires}
+        missing = [k for k, slot in slots.items() if slot is None]
         unconfirmed = [
             k
-            for k in requires
-            if k in state.slots
-            and state.slots[k].status != "confirmed"
-            and self._slot_gate(k, cp) == "hard"
+            for k, slot in slots.items()
+            if slot is not None
+            and slot.status != "confirmed"
+            and (
+                self._slot_gate(k, cp) == "hard"
+                or not missing
+                and self._pb.read_back(k, cp)
+            )
         ]
-        parts = []
-        if missing:
-            parts.append(f"still need: {', '.join(missing)}")
-        if unconfirmed:
-            parts.append(f"still need confirmation of: {', '.join(unconfirmed)}")
-        return f"{_STEER_PREFIX} — {'; '.join(parts)}. Ask for these naturally."
+        needs = needs_text(missing, unconfirmed)
+        return f"{_STEER_PREFIX} — {needs}. Ask for these naturally."
 
 
 def _same_decision(llm: dict[str, Any], routed: dict[str, Any] | None) -> bool:

@@ -704,6 +704,9 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
 - an `advance_when[].requires` key not declared in any checkpoint's `slots`
   and not written by that rule's own `set` (a typo'd key at a hard gate
   would deadlock the checkpoint)
+- a tool's `requires` without a `compensable`/`irreversible` tier, naming a
+  key that is no slot and that no rule or tool sets, or one only its own
+  pipeline sets
 
 ### `PlaybookAgent`
 
@@ -757,15 +760,16 @@ defaults.
 - **`stream_turn(text, language=None)`** - returns the async iterator
   directly, no `await` needed: `async for chunk in agent.stream_turn(t)`.
 - **`mark_interrupted(heard_text=None)`** - host barge-in repair: truncates
-  the last logged assistant utterance to what the caller actually heard and
-  tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
+  the last logged assistant utterance to what the caller actually heard of the
+  turn and tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
 - **`apply_memory(summary)`** - seed prior-call context for a returning
   caller (rendered under "Earlier in this conversation" when
   `guidelines.memory_enabled` is set); takes effect next turn.
 - **Barge-in safety** - aborting the stream (host `aclose()` or
   cancellation) interrupts *speech*, not the state machine: the Director
   runs to completion in a shielded scope, partial Talker speech is logged
-  exactly once, and `check_repairs` still runs.
+  exactly once, and `check_repairs` still runs. In a playbook with a tool that
+  `requires` details, `aclose()` returns without waiting for the Director.
 - **Hard-gate barrier** - at a `gate: hard` checkpoint the Talker waits up
   to `barrier_timeout` for the quiescent state; on timeout it speaks a
   filler line, waits up to `hold_timeout`, then degrades to a hold line
@@ -805,7 +809,7 @@ PlaybookRuntime(
 | `log` | The `EventLog`; `rt.log.append(...)` is a supported public pattern |
 | `state` | Cached `ConversationState` fold, refreshed when the log grows; treat as read-only |
 | `async start() -> list[str]` | Seed the date anchor + `env`, enter the initial checkpoint, quiesce; returns pass-through speech |
-| `async on_user_text(text, *, record=True, language=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance |
+| `async on_user_text(text, *, record=True, language=None, line=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance; `line` is what `hear()` returned, with `record=False` |
 | `async on_external(event) -> ExternalResult` | Record an `ExternalEvent`; silence policy or webhook/timer handler |
 | `async check_repairs()` | Emit a repair steering note when the Talker re-asked an answered slot |
 | `async rewind(to_version, reason, *, by="runtime", confirmed=False, repair_note=None) -> RewindOutcome` | Rewind conversation *state* to `to_version` (below) |
@@ -832,13 +836,17 @@ risk (`runtime.py::PlaybookRuntime._intercept`): reversible/unannotated -
 no check; compensable - a pure expr guard (required slots meet the same
 per-slot gate the Director uses, no repair in flight); irreversible - every
 required slot must be *confirmed*, plus, when an `intercept_llm` is
-configured, one fast classifier call that **fails closed**. Unannotated
+configured, one fast classifier call that **fails closed**. In both tiers
+the tool's own `requires` is checked too, whichever step runs it, and holds
+the step while the caller is asked (`playbook/holds.py`). Unannotated
 playbooks never activate the guard.
 
 **Quiescence guarantee:** when `start()` or `on_user_text()` returns, the
 runtime is quiescent - every pipeline, expr rule, auto-advance, and policy
 hop has resolved (bounded by `max_hops`; exhaustion is recorded as a
-`DegradedEvent`, never an exception). `PlaybookAgent`'s hard-gate barrier
+`DegradedEvent`, never an exception). In a playbook with `requires`, a call
+whose line was followed by a newer one returns early; the newer call resolves
+the hops. `PlaybookAgent`'s hard-gate barrier
 relies on this as API. The returned `list[str]` is pass-through speech
 (`say_verbatim` lines traversed during quiescence) - already logged as
 assistant utterances; the host must play them. A Director LLM failure
@@ -900,7 +908,7 @@ silent (no pass-through speech is fabricated for an absent listener).
 | `authoritative` | `False` | Only tools, pipelines, and expr `set:` may write it; Talker writes and Director verdict extraction are ignored |
 | `invalidates` | `[]` | Slots/results cleared when this value *changes* (non-transitive - list the closure) |
 | `description` | `""` | Shown to the Director's extractor |
-| `gate` | `"soft" \| "hard" \| None` | Per-slot confirmation gate (risk class). `None` inherits the checkpoint's `gate`; `"hard"` marks an intrinsically risky slot that must be Director-confirmed; `"soft"` lets it advance on a provisional fill even inside a hard checkpoint. `date` slots default to hard |
+| `gate` | `"soft" \| "hard" \| None` | Per-slot confirmation gate (risk class). `None` inherits the checkpoint's `gate`; `"hard"` marks an intrinsically risky slot that must be Director-confirmed; `"soft"` lets it advance on a provisional fill even inside a hard checkpoint. `date` slots default to hard; `soft` also opts a slot out of the read-back an irreversible tool's `requires` adds |
 
 #### `AdvanceRule`
 
@@ -944,6 +952,7 @@ Judge semantics:
 | `ttl_seconds` / `on_expire` | `None` | Reserved - TTL scheduling is deferred |
 | `args` | `dict[str, SlotSpec] = {}` | Typed call args, coerced before execution |
 | `tier` | `"reversible" \| "compensable" \| "irreversible" \| None` | Reversibility tier governing rewind and interception. `None` (default) infers conservatively at rewind time and never activates the interception guard |
+| `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed by the caller for `irreversible` (unless the slot says `gate: soft`), slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
 | `compensate` | `str \| None` | Tool id that undoes an ok result on rewind (required for a compensable tool to be rewindable) |
 
 `ToolSpec.effective_tier` (property) is the tier rewind safety actually
@@ -1152,11 +1161,12 @@ state = ConversationState.fold(agent.event_log, playbook)
   stamped copy (appending an already-stamped event raises `ValueError`);
   `version` property; `replay()` iterates; `to_jsonl()` / `from_jsonl()`.
   Events are frozen pydantic models discriminated on `type`:
-  `utterance`, `slot_write`, `advance`, `steering_note`, `tool_call`,
+  `utterance`, `slot_write`, `agreement`, `advance`, `steering_note`, `tool_call`,
   `tool_result`, `env_write`, `session_start` (the per-call date/time
   anchor), `scratchpad`, `summary`, `external`, `degraded`, `session_end`,
   `revert` (rewind: supersede a version range of earlier state effects -
-  see [PlaybookRuntime](#playbookruntime)). Import from
+  see [PlaybookRuntime](#playbookruntime)), `speech_correction` (what was
+  heard of a cut-off line). Import from
   `superdialog.playbook.events`.
 - `ConversationState.fold(log, playbook=None)` - derived snapshot:
   `checkpoint_id`, `slots` (value + provisional/confirmed status +

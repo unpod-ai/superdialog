@@ -13,6 +13,7 @@ import anyio
 _log = logging.getLogger(__name__)
 from pydantic import BaseModel
 
+from .holds import find_hold, script_untrue
 from .models import Checkpoint, Playbook
 from .render import render_template, render_view
 from .state import ConversationState
@@ -498,6 +499,8 @@ class SpeechChunk(BaseModel):
     # to the caller but excluded from the logged utterance so the transcript
     # the Director reasons over stays clean (audit finding E9).
     filler: bool = False
+    # Stands in for a line that could not be made: a "yes" to it answers nothing.
+    canned: bool = False
 
 
 class Talker:
@@ -586,7 +589,11 @@ class Talker:
         """
         cp = self._pb.checkpoint(state.checkpoint_id) if state.checkpoint_id else None
 
-        if cp is not None and director_done is not None and self._is_gated(cp):
+        # A held step reads details back from what this turn leaves open.
+        waits = cp is not None and (
+            self._is_gated(cp) or find_hold(self._pb, state) is not None
+        )
+        if cp is not None and director_done is not None and waits:
             folded = [p.casefold() for p in (cp.never_say or []) if p]
             fresh: ConversationState | None = None
             with anyio.move_on_after(self._barrier_timeout):
@@ -636,19 +643,29 @@ class Talker:
                 else None
             )
 
-        if cp is not None and (cp.say_verbatim is not None or cp.strict):
-            if cp.say_verbatim is not None:
+        # "You're booked" is not true yet while the step's tool is unsent.
+        scripted = (
+            cp is not None
+            and cp.say_verbatim is not None
+            and not script_untrue(self._pb, state)
+        )
+        # Agreed to before, then taken back: only this step can ask again.
+        hold = find_hold(self._pb, state)
+        asks_again = hold is not None and hold.askable and hold.taken_back
+        if cp is not None and (scripted or (cp.strict and not asks_again)):
+            if scripted and cp.say_verbatim is not None:
                 text = render_template(cp.say_verbatim, self._pb, state)
                 yield SpeechChunk(
                     text=text.strip(), final=True, spoke_from_version=state.version
                 )
             else:
-                # strict but no verbatim authored: never improvise on a strict step.
+                # strict but no verbatim to speak: never improvise on a strict step.
                 folded = [p.casefold() for p in (cp.never_say or []) if p]
                 yield SpeechChunk(
                     text=_excise_line(self._recovery_line, folded)
                     or _excise_line(RECOVERY_LINE, folded),
                     final=True,
+                    canned=True,
                     spoke_from_version=state.version,
                 )
             return
@@ -746,6 +763,7 @@ class Talker:
                         text=_excise_line(self._recovery_line, folded)
                         or _excise_line(RECOVERY_LINE, folded),
                         final=True,
+                        canned=True,
                         spoke_from_version=view.spoke_from_version,
                     )
                     return

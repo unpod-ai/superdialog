@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,8 @@ class _TurnMark:
     started: float  # time.monotonic() when the turn began
     director: asyncio.Future | None = None
     spoke: bool = False  # any non-filler reply text was handed to the host
+    filler: str = ""  # handed to the host, but in no logged line
+    over: bool = False  # the turn's cleanup is done
 
 
 def _mid_sentence(chunks: list[SpeechChunk]) -> bool:
@@ -316,23 +319,40 @@ class PlaybookAgent:
         reads the original event, not the prior correction) — acceptable
         because the SDK fires one interrupt per utterance.
         """
+        lines: list[UtteranceEvent] = []  # this turn's: there may be two
         for event in reversed(self.runtime.log.events):
             if isinstance(event, UtteranceEvent) and event.role == "user":
-                # Nothing logged this turn (all-filler barge-in, or post-
-                # terminal user turn): there is no utterance of THIS turn to
-                # correct — correcting an older one would corrupt history.
-                return
+                break
             if isinstance(event, UtteranceEvent) and event.role == "assistant":
-                base = heard_text if heard_text else event.text
-                # The append bumps log.version, so runtime.state refolds
-                # naturally — no explicit cache invalidation needed.
-                self.runtime.log.append(
-                    SpeechCorrectionEvent(
-                        utterance_version=event.version,
-                        heard_text=f"{base} [interrupted by caller]",
-                    )
-                )
-                return
+                lines.insert(0, event)
+        if not lines:
+            # Nothing logged this turn (all-filler barge-in, or post-terminal
+            # user turn): there is no utterance of THIS turn to correct —
+            # correcting an older one would corrupt history.
+            return
+        heard = " ".join((heard_text or "").split())
+        filler = " ".join(self._last_turn.filler.split()) if self._last_turn else ""
+        if heard.startswith(filler):
+            heard = heard[len(filler) :]
+        elif filler.startswith(heard):
+            heard = ""  # nothing of a logged line
+        words = heard.split()
+        if lines[-1].text.split()[: len(words)] == words:
+            lines = lines[-1:]  # the host reports the last line alone
+        for line in lines[:-1]:  # heard before the last line, so not part of it
+            before = line.text.split()
+            if words[: len(before)] == before[: len(words)]:
+                words = words[len(before) :]
+        base = " ".join(words) if heard_text else lines[-1].text
+        # The append bumps log.version, so runtime.state refolds naturally — no
+        # explicit cache invalidation needed.
+        self.runtime.log.append(
+            SpeechCorrectionEvent(
+                utterance_version=lines[-1].version,
+                heard_text=f"{base} [interrupted by caller]",
+                prefix_known=bool(heard_text),
+            )
+        )
 
     def apply_memory(self, summary: str) -> None:
         """Seed prior-call context for a returning caller; takes effect next turn.
@@ -487,7 +507,9 @@ class PlaybookAgent:
                     # The utterance is already in the log (appended before the
                     # snapshot below); record=False avoids a double-append.
                     pass_through.extend(
-                        await self.runtime.on_user_text(text, record=False)
+                        await self.runtime.on_user_text(
+                            text, record=False, line=mark.user_version
+                        )
                     )
                 except Exception as exc:  # noqa: BLE001 — loud, never silent
                     # A dead Director must not strand the Talker on its
@@ -501,6 +523,9 @@ class PlaybookAgent:
                     )
                 finally:
                     quiescent.set()
+                if mark.over:  # the turn was cut off before this landed
+                    await self.runtime.check_repairs()
+                    await self._save_ended()
 
         async def director_done() -> ConversationState:
             # Event-guarded: idempotent and cancellation-safe, as the
@@ -516,15 +541,14 @@ class PlaybookAgent:
         self.runtime.log.append(
             UtteranceEvent(role="user", text=text, language=language)
         )
-        mark = _TurnMark(
-            user_version=self.runtime.log.version, started=time.monotonic()
-        )
+        mark = _TurnMark(user_version=self.runtime.hear(), started=time.monotonic())
         self._last_turn = mark
         entry_cp = self.runtime.state.checkpoint_id
 
         # Start the Director concurrently so it is (usually) quiescent by the
-        # time the Talker barriers at a hard gate. Nothing cancels this task;
-        # it is shielded and always awaited in the finally below.
+        # time the Talker barriers at a hard gate. Nothing cancels this task:
+        # it is shielded. The finally below awaits it, except after a cut-off
+        # reply in a playbook whose tools have ``requires``.
         director = asyncio.ensure_future(run_director())
         mark.director = director
 
@@ -616,7 +640,9 @@ class PlaybookAgent:
                     # GeneratorExit may be thrown here on barge-in: it unwinds
                     # straight to the finally (no task group to exit), so the
                     # foreign-task abort is clean.
-                    if not chunk.filler:
+                    if chunk.filler:
+                        mark.filler += chunk.text
+                    else:
                         mark.spoke = True
                     yield StreamChunk(text=chunk.text)
             else:
@@ -630,11 +656,18 @@ class PlaybookAgent:
                 self._director_timer.end_turn()
                 self._talker_timer.end_turn()
                 await speech.aclose()  # close the Talker's LLM stream now
-                # Let the Director's decision land. It is shielded, so the only
-                # cancellation that can reach it is loop teardown — tolerate
-                # that; real Director errors still surface.
+                # Let the Director's decision land. ``wait`` keeps a cancel of this
+                # turn out of it: with a guarded tool at stake, what the caller
+                # said must still be judged. Without one the verdict is dropped.
+                # A reply that was cut off does not wait: the host may hold back
+                # the caller's next line until this returns, and "stop" has to
+                # arrive before the tool is sent.
                 try:
-                    await director
+                    if self.runtime.guarded:
+                        if completed_normally:
+                            await asyncio.wait({director})
+                    else:
+                        await director
                 except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
                     pass
                 talker_text = "".join(
@@ -648,7 +681,10 @@ class PlaybookAgent:
                 # authoritative reply. (Live-streamed Talker chunks were
                 # already yielded; that is an accepted streaming limitation.)
                 advanced = self.runtime.state.checkpoint_id != entry_cp
-                suppress = advanced and bool(pass_through)
+                # Same when it spoke the very line the runtime already logged.
+                suppress = bool(pass_through) and (
+                    advanced or talker_text in [p.strip() for p in pass_through]
+                )
                 if talker_text and not suppress:
                     # The runtime never sees Talker speech; log it here —
                     # exactly once, partial or complete.
@@ -657,16 +693,22 @@ class PlaybookAgent:
                             role="assistant",
                             text=talker_text,
                             spoke_from_version=talker_chunks[-1].spoke_from_version,
+                            complete=completed_normally
+                            and not talker_chunks[-1].canned,
                         )
                     )
-                await self.runtime.check_repairs()
+                if director.done() or not self.runtime.guarded:
+                    await self.runtime.check_repairs()  # not amid a running step
                 # Loop 2: trajectory review. Trigger detection is pure (free);
                 # an LLM verdict is spent only when derailed. Skipped on
                 # barge-in abort so cleanup stays fast — the triggers persist
                 # and the next completed turn picks them up.
                 if self._supervisor is not None and completed_normally:
                     try:
+                        seen = self.runtime.log.version
                         decision = await self._supervisor.review(self.runtime)
+                        if self.runtime.guarded and self.runtime.spoke_since(seen):
+                            decision = None  # made without the caller's last line
                         if decision is not None:
                             # Loud like [DIRECTOR] verdict: a supervisor
                             # intervention is visible in eval/run logs (it
@@ -694,13 +736,8 @@ class PlaybookAgent:
                 # supervisor — the next completed turn sees the same drop.
                 if completed_normally:
                     await self._compact_dropped_turns()
-                if (
-                    self._traversal_dir
-                    and self.runtime.state.ended
-                    and not self._traversal_saved
-                ):
-                    self._traversal_saved = True
-                    await self._auto_save_traversal()
+                mark.over = True
+                await self._save_ended()
         # Reached only on normal completion — a GeneratorExit raised at the
         # yield above propagates out of the finally, so the host's aclose()
         # stays clean and the pass-through below is skipped on abort.
@@ -733,12 +770,23 @@ class PlaybookAgent:
             # say_verbatim): without this the caller heard the cut reply and
             # then silence until he spoke again.
             fresh: list[str] = []
-            async for chunk in self._speak_advanced(spoke_any, fresh):
-                mark.spoke = mark.spoke or bool(chunk.text)
-                yield chunk
+            async with aclosing(self._speak_advanced(spoke_any, fresh)) as more:
+                async for chunk in more:
+                    mark.spoke = mark.spoke or bool(chunk.text)
+                    yield chunk
             if fresh:
                 full = (full + " " + "".join(fresh).strip()).strip()
         yield StreamChunk(done=True, turn=Turn(text=full, metadata=self._metadata()))
+
+    async def _save_ended(self) -> None:
+        """Save the traversal, once, when the session has ended."""
+        if (
+            self._traversal_dir
+            and self.runtime.state.ended
+            and not self._traversal_saved
+        ):
+            self._traversal_saved = True
+            await self._auto_save_traversal()
 
     async def _rewind_unanswered_fragment(self) -> None:
         """Undo the previous turn's routing when the caller was still talking.
@@ -753,13 +801,30 @@ class PlaybookAgent:
         stay in the transcript and the Director routes the whole answer once.
         A rewind the runtime refuses (an irreversible tool ran) leaves the
         previous routing in place.
+
+        In a playbook with ``requires`` nothing is awaited here: this line may be
+        to stop a booking, so it has to reach the log at once. A verdict still
+        pending moves nothing any more (the one on this line covers both), and
+        one that landed is rewound. It stands when it sent something, may be
+        sending it, gave a guarded tool a detail or left the step that runs one,
+        and while such a tool is in flight.
         """
         prev, self._last_turn = self._last_turn, None
         if prev is None or prev.spoke:
             return
         if time.monotonic() - prev.started > _FRAGMENT_WINDOW_S:
             return
-        if prev.director is not None and not prev.director.done():
+        live = prev.director is not None and not prev.director.done()
+        if self.runtime.guarded:
+            if self.runtime.guarding():
+                return
+            if self.runtime.must_stand(prev.user_version):
+                return
+            if live and self.runtime.step_acts():
+                return
+            if live and self.runtime.judging(prev.user_version):
+                return
+        elif live and prev.director is not None:
             try:
                 await prev.director  # shielded; never rewind under a live Director
             except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
@@ -789,6 +854,7 @@ class PlaybookAgent:
         speech (GeneratorExit at a yield) still logs what was spoken.
         """
         chunks: list[SpeechChunk] = []
+        done = False
         speech = self._talker.speak(self.runtime.state)
         try:
             async for chunk in speech:
@@ -799,6 +865,7 @@ class PlaybookAgent:
                         text = " " + text.lstrip()
                     out.append(chunk.text)
                     yield StreamChunk(text=text)
+            done = True
         finally:
             with anyio.CancelScope(shield=True):
                 await speech.aclose()
@@ -809,6 +876,7 @@ class PlaybookAgent:
                             role="assistant",
                             text=said,
                             spoke_from_version=chunks[-1].spoke_from_version,
+                            complete=done and not chunks[-1].canned,
                         )
                     )
 
@@ -835,6 +903,7 @@ class PlaybookAgent:
                     spoke_from_version=(
                         talker_chunks[-1].spoke_from_version if talker_chunks else 0
                     ),
+                    complete=not talker_chunks[-1].canned,
                 )
             )
         yield StreamChunk(done=True, turn=Turn(text=text, metadata=self._metadata()))
