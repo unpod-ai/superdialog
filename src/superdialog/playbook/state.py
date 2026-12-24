@@ -12,6 +12,7 @@ from ._canon import canonical_json
 from .events import (
     AdvanceEvent,
     EnvWriteEvent,
+    Event,
     EventLog,
     ExternalEvent,
     RevertEvent,
@@ -59,8 +60,7 @@ def sent_key(tool: str, details: dict[str, Any]) -> str:
     """Identifies a request by what was agreed to. Text is compared loosely: a
     detail heard again as "asha" is not a second booking."""
     same = {
-        k: v.strip().casefold() if isinstance(v, str) else v
-        for k, v in details.items()
+        k: v.strip().casefold() if isinstance(v, str) else v for k, v in details.items()
     }
     return canonical_json([tool, same])
 
@@ -84,7 +84,57 @@ class ToolResult(BaseModel):
     data: Any = None
     error: str | None = None
     unknown: bool = False
+    details: dict[str, Any] | None = None  # of an entry in ``sent``
     version: int
+
+
+def cancel_links(playbook: Playbook | None) -> dict[str, set[str]]:
+    """Tool -> the tools that may be sent again once it succeeded: a booking
+    after its cancellation, and the cancellation after a new booking."""
+    links: dict[str, set[str]] = {}
+    for tool in playbook.tools if playbook else ():
+        if tool.compensate:
+            links.setdefault(tool.compensate, set()).add(tool.id)
+            links.setdefault(tool.id, set()).add(tool.compensate)
+    return links
+
+
+def track_sent(
+    sent: dict[str, ToolResult],
+    calls: dict[str, dict[str, Any]],
+    e: Event,
+    links: dict[str, set[str]],
+    slots: dict[str, SlotValue],
+) -> None:
+    """Keep ``sent``, the requests that must not go out again, up to date with
+    ``e``. ``calls`` holds the details of those without a result yet."""
+    if isinstance(e, ToolCallEvent) and e.details is not None:
+        calls[e.tool] = e.details
+    if not isinstance(e, ToolResultEvent) or e.reused:
+        return
+    details = calls.pop(e.tool, None)
+    if details is not None and (e.ok or e.unknown):
+        result = _tool_result(e).model_copy(update={"details": details})
+        key = sent_key(e.tool, details)
+        sent.pop(key, None)  # so that the latest comes last
+        sent[key] = result
+    for other in links.get(e.tool, ()) if e.ok else ():
+        # Only the one it was about: other bookings still stand.
+        keys = [k for k, r in sent.items() if r.tool == other]
+        now = [
+            k
+            for k in keys
+            if k
+            == sent_key(
+                other,
+                {
+                    d: slots[d].value if d in slots else None
+                    for d in sent[k].details or {}
+                },
+            )
+        ]
+        for k in now or keys[-1:]:
+            del sent[k]
 
 
 def _tool_result(e: ToolResultEvent) -> ToolResult:
@@ -178,11 +228,8 @@ class ConversationState(BaseModel):
         # Playbook.slot_spec semantics).
         specs: dict[str, SlotSpec] = {}
         interrupt_resume: dict[str, bool] = {}
-        undoes: dict[str, list[str]] = {}  # tool -> the tools it cancels
+        links = cancel_links(playbook)
         if playbook:
-            for tool in playbook.tools:
-                if tool.compensate:
-                    undoes.setdefault(tool.compensate, []).append(tool.id)
             for journey in playbook.journeys.values():
                 for cp in journey.checkpoints:
                     for key, slot_spec in cp.slots.items():
@@ -196,24 +243,15 @@ class ConversationState(BaseModel):
         # so they never bump it — dead detours don't age live ones.
         adv_seq = 0
         calls: list[ToolCallEvent | ToolResultEvent] = []
-        sending: dict[str, str] = {}  # tool -> key of its request in progress
+        sending: dict[str, dict[str, Any]] = {}
         for e in log.replay():
             s.version = e.version
             if isinstance(e, ToolCallEvent):
-                calls.append(e)  # a revert does not un-send a request
-                if e.details is not None:
-                    sending[e.tool] = sent_key(e.tool, e.details)
+                calls.append(e)
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
-            elif isinstance(e, ToolResultEvent):
-                key = sending.pop(e.tool, None)
-                if key is not None and (e.ok or e.unknown):
-                    s.sent[key] = _tool_result(e)
-                if e.ok:
-                    for undone in undoes.get(e.tool, ()):
-                        s.sent = {
-                            k: r for k, r in s.sent.items() if r.tool != undone
-                        }
+            # Before the revert check: a revert does not un-send a request.
+            track_sent(s.sent, sending, e, links, s.slots)
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the

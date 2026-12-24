@@ -23,7 +23,8 @@ import logging
 import random
 import re
 from collections import defaultdict
-from typing import Any, Awaitable, Callable, Protocol
+from contextlib import contextmanager
+from typing import Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import anyio
@@ -93,12 +94,27 @@ _NOT_SENT = {
     "gaierror",
     "InvalidURL",
     "UnsupportedProtocol",
+    "LocalProtocolError",
+    "UnicodeEncodeError",
 }
+#: Connections lost under way, in httpx, aiohttp, requests and urllib3.
+_LOST = {
+    "TransportError",
+    "ClientConnectionError",
+    "ClientPayloadError",
+    "ConnectionError",
+    "ChunkedEncodingError",
+    "ProtocolError",
+}
+
+
+def _names(exc: BaseException) -> set[str]:
+    return {c.__name__ for c in type(exc).__mro__}
 
 
 def _may_have_sent(exc: BaseException) -> bool:
     """False only when the request certainly never left."""
-    return _NOT_SENT.isdisjoint(c.__name__ for c in type(exc).__mro__)
+    return _NOT_SENT.isdisjoint(_names(exc))
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -312,9 +328,36 @@ class ToolExecutor:
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
         self._allow_private_hosts = allow_private_hosts
-        # Irreversible requests being sent. One stays here when its run is
-        # cancelled: nothing about it reached the log.
-        self._sending: set[str] = set()
+        self._sending: set[str] = set()  # irreversible requests under way
+        # Those cut off by a cancelled run, for the caller to log.
+        self.cut_off: list[Event] = []
+
+    @contextmanager
+    def _send(
+        self, spec: ToolSpec, key: str, events: list[Event]
+    ) -> Iterator[None]:
+        """Mark an irreversible request, whose call is in ``events``, as under
+        way. Cancelled, it may have gone through."""
+        if not key:
+            yield
+            return
+        self._sending.add(key)
+        try:
+            yield
+        except Exception:
+            raise  # the caller sees to it
+        except BaseException:
+            unknown = ToolResultEvent(
+                tool=spec.id,
+                store_as=spec.store_response_as,
+                ok=False,
+                error="cut off while being sent",
+                unknown=True,
+            )
+            self.cut_off += [*events, unknown]
+            raise
+        finally:
+            self._sending.discard(key)
 
     def _earlier(self, spec: ToolSpec, state: ConversationState) -> list[Event]:
         """The outcome of an irreversible ``spec`` that must not be sent now:
@@ -328,7 +371,7 @@ class ToolExecutor:
             ok, unknown, status = was.ok, was.unknown, was.status
             data, error = was.data, was.error
         elif key in self._sending:
-            unknown, error = True, "an earlier request was cut off"
+            unknown, error = True, "already being sent"
         elif spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
             status = state.failed_tools.get(spec.id)
             error = "run_once: already sent"
@@ -424,9 +467,9 @@ class ToolExecutor:
             events.append(
                 ToolCallEvent(tool=spec.id, args=args or {}, details=details)
             )
-            self._sending |= {key} if key else set()
             try:
-                data = await fn(args or {}, state)
+                with self._send(spec, key, events):
+                    data = await fn(args or {}, state)
                 events.append(
                     ToolResultEvent(
                         tool=spec.id,
@@ -445,11 +488,10 @@ class ToolExecutor:
                         error=f"{type(exc).__name__}: {exc}",
                         # Any other exception is the tool saying it failed.
                         unknown=spec.tier == "irreversible"
-                        and (_is_timeout(exc) or isinstance(exc, ConnectionError))
+                        and (_is_timeout(exc) or not _LOST.isdisjoint(_names(exc)))
                         and _may_have_sent(exc),
                     )
                 )
-            self._sending.discard(key)
             return events
 
         try:
@@ -545,37 +587,36 @@ class ToolExecutor:
         # sends the byte-identical request and reuses the same key.
         # An irreversible tool is retried only if the request never left.
         irreversible = spec.tier == "irreversible"
-        self._sending |= {key} if key else set()
         status, data = 0, None
         last_exc: Exception | None = None
-        for attempt in range(_TRANSPORT_RETRIES + 1):
-            try:
-                status, data = await self._http(
-                    method=spec.method,
-                    url=url,
-                    headers=headers,
-                    body=body,
-                    timeout=timeout,
-                )
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                terminal = (
-                    _is_timeout(exc)
-                    or isinstance(exc, ValueError)
-                    or (irreversible and _may_have_sent(exc))
-                )
-                if terminal or attempt == _TRANSPORT_RETRIES:
+        with self._send(spec, key, events):
+            for attempt in range(_TRANSPORT_RETRIES + 1):
+                try:
+                    status, data = await self._http(
+                        method=spec.method,
+                        url=url,
+                        headers=headers,
+                        body=body,
+                        timeout=timeout,
+                    )
+                    last_exc = None
                     break
-                _log.warning(
-                    "[tool] retry %s attempt %d: %s",
-                    spec.id,
-                    attempt + 1,
-                    type(exc).__name__,
-                )
-                await anyio.sleep(_backoff(attempt))
-        self._sending.discard(key)
+                except Exception as exc:
+                    last_exc = exc
+                    terminal = (
+                        _is_timeout(exc)
+                        or isinstance(exc, ValueError)
+                        or (irreversible and _may_have_sent(exc))
+                    )
+                    if terminal or attempt == _TRANSPORT_RETRIES:
+                        break
+                    _log.warning(
+                        "[tool] retry %s attempt %d: %s",
+                        spec.id,
+                        attempt + 1,
+                        type(exc).__name__,
+                    )
+                    await anyio.sleep(_backoff(attempt))
         if last_exc is not None:
             # Exception text can embed the full request URL incl. query secrets;
             # log only the type at WARNING, full detail at DEBUG.

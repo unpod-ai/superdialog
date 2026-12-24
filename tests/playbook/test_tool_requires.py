@@ -2090,7 +2090,7 @@ async def test_auto_router_still_follows_the_matching_rule() -> None:
 
 async def test_other_risky_tool_on_the_collecting_step_is_not_refused() -> None:
     """The name is still to be read back for the booking, not for this one."""
-    code = "  - {id: code, method: POST, url: 'https://api.test/code', tier: irreversible}\n"
+    code = "  - {id: code, url: 'https://api.test/code', tier: irreversible}\n"
     verify = (
         "      - id: verify\n"
         "        slots: {name: {type: str, required: true}}\n"

@@ -7,7 +7,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -54,7 +54,7 @@ from .holds import (
 from .models import Checkpoint, Playbook, ToolSpec
 from .pipeline import PipelineRunner
 from .render import render_template
-from .state import ConversationState, _ekey, _superseded_versions
+from .state import ConversationState, _ekey, _superseded_versions, sent_key
 from .toolexec import HttpFn, PythonToolFn, ToolExecutor, details_of, skips
 
 _log = logging.getLogger(__name__)
@@ -440,7 +440,8 @@ class PlaybookRuntime:
         compensated: list[str] = []
         for spec, _result in reversed(pending):
             comp = self._pb.tool(spec.compensate or "")
-            events = await self._executor.execute(comp, self.state)
+            with self._salvage([]):
+                events = await self._executor.execute(comp, self.state)
             self._apply(events)
             results = [ev for ev in events if isinstance(ev, ToolResultEvent)]
             # No result event ⇒ the compensation was skipped by its own
@@ -681,9 +682,43 @@ class PlaybookRuntime:
                 self._deny_steer(spec, deny)  # dedupes; no spam across hops
                 return False
             self._clear_deny(spec)
-            events = await self._executor.execute(spec, self.state)
+            with self._salvage([]):
+                events = await self._executor.execute(spec, self.state)
+            self._changed_meanwhile(events)
             self._apply(events)
         return bool(events)
+
+    @contextmanager
+    def _salvage(self, done: list[Event]) -> Iterator[None]:
+        """Log what a cancelled run already sent, or it would be sent again.
+        ``done``: its events so far. Without an irreversible tool nothing is
+        kept from being repeated, so nothing is logged."""
+        try:
+            yield
+        except BaseException:
+            events = [*done, *self._executor.cut_off]
+            self._executor.cut_off.clear()
+            if any(isinstance(e, ToolCallEvent) and e.details for e in events):
+                self._apply(events)
+            raise
+
+    def _changed_meanwhile(self, events: list[Event]) -> bool:
+        """The caller changed a detail while it was being sent: the request went
+        out with the old one, so its success is not theirs to hear."""
+        sent: dict[str, dict[str, Any]] = {}
+        changed = False
+        for i, e in enumerate(events):
+            if isinstance(e, ToolCallEvent) and e.details is not None:
+                sent[e.tool] = e.details
+            elif isinstance(e, ToolResultEvent) and e.ok and e.tool in sent:
+                now = details_of(self._pb.tool(e.tool), self.state) or {}
+                if sent_key(e.tool, now) == sent_key(e.tool, sent[e.tool]):
+                    continue
+                error = "sent before the caller changed a detail"
+                update = {"ok": False, "unknown": True, "error": error}
+                events[i] = e.model_copy(update=update)
+                changed = True
+        return changed
 
     async def _classify_intercept(
         self, spec: ToolSpec, cp: Checkpoint, state: ConversationState
@@ -955,7 +990,13 @@ class PlaybookRuntime:
                     stopped = self._outdated(tool, before)
                 return stopped
 
-            result = await self._pipelines.run(pipeline_id, before, stop_before)
+            done: list[Event] = []
+            with self._salvage(done):
+                result = await self._pipelines.run(
+                    pipeline_id, before, stop_before, done
+                )
+            if self._changed_meanwhile(result.events):
+                result.ok, result.unknown, result.advance_to = False, True, None
             self._apply(result.events)
             left = self._left(entered)
             asked_aside = (
@@ -1095,7 +1136,13 @@ class PlaybookRuntime:
             return True
 
         with self._flight(None, *marked):
-            result = await self._pipelines.run(handler.pipeline, before, stop_before)
+            done: list[Event] = []
+            with self._salvage(done):
+                result = await self._pipelines.run(
+                    handler.pipeline, before, stop_before, done
+                )
+            if self._changed_meanwhile(result.events):
+                result.ok, result.unknown, result.advance_to = False, True, None
             self._apply(result.events)
             if stopped:
                 self._cut_short(handler.pipeline, result.events)

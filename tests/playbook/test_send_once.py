@@ -5,6 +5,7 @@ the same booking again, and a request nobody answered was reported as failed.
 """
 
 import anyio
+import httpx
 import pytest
 
 from superdialog.playbook import toolexec
@@ -12,7 +13,6 @@ from superdialog.playbook.events import (
     EventLog,
     ExternalEvent,
     RevertEvent,
-    ToolResultEvent,
 )
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.render import render_view
@@ -26,6 +26,17 @@ from tests.playbook.test_tool_requires import (
 )
 
 PAID = ExternalEvent(kind="webhook", name="paid", payload={})
+
+
+def _restored(log: EventLog) -> EventLog:
+    """``log`` as a host would load it again."""
+    out = EventLog()
+    for e in log.events:
+        data = {**e.model_dump(mode="json"), "version": 0}
+        out.append(type(e).model_validate(data))
+    return out
+
+
 SORRY = """          - id: sorry
             say_verbatim: "I could not confirm that."
             terminal: true
@@ -132,7 +143,13 @@ async def test_lost_connection_is_still_retried_for_other_tools() -> None:
 
 @pytest.mark.parametrize(
     "error, unknown",
-    [(TimeoutError(), True), (ConnectionResetError(), True), (ValueError("no"), False)],
+    [
+        (TimeoutError(), True),
+        (ConnectionResetError(), True),
+        (httpx.ReadError("lost"), True),
+        (httpx.ConnectError("refused"), False),
+        (ValueError("no"), False),
+    ],
 )
 async def test_python_tool_without_an_answer(error, unknown: bool) -> None:
     yaml = _swap(_with_failure_step(YAML), "method: POST\n", "type: python\n")
@@ -145,7 +162,7 @@ async def test_python_tool_without_an_answer(error, unknown: bool) -> None:
 
 
 async def test_a_run_cut_off_while_sending_is_not_repeated() -> None:
-    """The host gave up on us mid-request: nothing about it reached the log."""
+    """The host gave up on us mid-request: it may have gone through."""
 
     class Hangs(Http):
         async def __call__(self, **kw):
@@ -159,7 +176,9 @@ async def test_a_run_cut_off_while_sending_is_not_repeated() -> None:
     _write(rt, "date", "2027-01-05")
     with anyio.move_on_after(0.05):
         await rt.redirect("b.confirm", "go")
-    assert not any(isinstance(e, ToolResultEvent) for e in rt.log.events)
+    assert rt.state.unsure_tools == {"create_booking"}
+    assert (await rt.rewind(1, "undo", confirmed=True)).status == "refused"
+    rt.load_log(_restored(rt.log))
     await rt.redirect("b.confirm", "again")
     assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
 
@@ -234,38 +253,137 @@ async def test_a_rewind_does_not_forget_what_was_sent() -> None:
     rt.log.append(
         RevertEvent(superseded_from=before + 1, superseded_to=end, reason="x")
     )
-    log = EventLog()  # and so does a session restored from its log
-    for e in rt.log.events:
-        data = {**e.model_dump(mode="json"), "version": 0}
-        log.append(type(e).model_validate(data))
+    log = _restored(rt.log)  # and so does a session restored from its log
     assert ConversationState.fold(log).sent.keys() == rt.state.sent.keys()
     await rt.on_external(PAID.model_copy())
     assert http.sent == ["book"]
 
 
-async def test_after_a_cancellation_the_same_details_can_be_booked_again() -> None:
+def _cancellable(cancel_tier: str = "") -> str:
+    """The booking, with a webhook that cancels it."""
     yaml = _swap(
         YAML, "tier: irreversible", "tier: irreversible\n    compensate: cancel"
     )
     yaml = _swap(
         yaml,
         "pipelines:\n",
-        "  - {id: cancel, method: POST, url: 'https://api.test/cancel'}\n"
+        f"  - {{id: cancel, method: POST, url: 'https://api.test/cancel'{cancel_tier}}}\n"
         "pipelines:\n  - {id: undo, steps: [{tool: cancel}]}\n",
     )
-    yaml = _swap(
+    return _swap(
         yaml,
         "handlers:\n",
         "handlers:\n  - {id: off, on: webhook.off, pipeline: undo}\n",
+    )
+
+
+OFF = ExternalEvent(kind="webhook", name="off", payload={})
+CANCEL_ONCE = ", tier: irreversible, requires: [name, date]"
+
+
+@pytest.mark.parametrize("cancel_tier", ["", CANCEL_ONCE])
+async def test_booked_and_cancelled_in_turn(cancel_tier: str) -> None:
+    yaml = _cancellable(cancel_tier).replace("required: true}", "gate: soft}")
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    for event in (PAID, OFF, PAID, OFF):
+        await rt.on_external(event.model_copy())
+    assert http.sent == ["book", "cancel", "book", "cancel"]
+
+
+async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:
+    rt, http = _rt(_cancellable(), http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    for date in ("2027-01-05", "2027-01-06"):
+        _write(rt, "date", date)
+        await rt.on_external(PAID.model_copy())
+    await rt.on_external(OFF)  # the 6th
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book", "book", "cancel"]
+    _write(rt, "date", "2027-01-06")
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book", "book", "cancel", "book"]
+
+
+async def test_cancel_and_rebook_in_one_pipeline_books_again() -> None:
+    yaml = _swap(
+        _cancellable(),
+        "undo, steps: [{tool: cancel}]",
+        "undo, steps: [{tool: cancel}, {tool: create_booking}]",
     )
     rt, http = _rt(yaml, http=Http())
     await rt.start()
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
     await rt.on_external(PAID)
-    await rt.on_external(ExternalEvent(kind="webhook", name="off", payload={}))
-    await rt.on_external(PAID.model_copy())
+    await rt.on_external(OFF)
     assert http.sent == ["book", "cancel", "book"]
+    assert rt.state.tool_results["booking"].data == {"id": "b3"}
+
+
+@pytest.mark.parametrize("webhook", [True, False])
+async def test_a_run_cancelled_after_the_booking_does_not_book_again(
+    webhook: bool,
+) -> None:
+    class SlowSms(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "sms":
+                await anyio.sleep_forever()
+            return answer
+
+    yaml = _swap(
+        YAML, "[{tool: create_booking}]", "[{tool: create_booking}, {tool: sms}]"
+    )
+    yaml = _swap(
+        yaml, "tools:\n", "tools:\n  - {id: sms, url: 'https://api.test/sms'}\n"
+    )
+    http = SlowSms()
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    for _ in range(2):
+        with anyio.move_on_after(0.05):
+            if webhook:
+                await rt.on_external(PAID.model_copy())
+            else:
+                await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "sms", "sms"]
+
+
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
+async def test_a_detail_changed_while_sending_is_not_announced_as_booked(
+    yaml: str,
+) -> None:
+    class Changed(Http):
+        async def __call__(self, **kw):
+            _write(rt, "date", "2027-01-06")
+            return await super().__call__(**kw)
+
+    http = Changed()
+    rt, _ = _rt(_with_failure_step(yaml), http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
+    assert "Booked for Asha." not in said
+
+
+async def test_middleware_does_not_replay_a_request_without_an_answer() -> None:
+    yaml = _swap(
+        YAML,
+        "tools:\n",
+        "middleware: {on_status: 503, refresh_with: refresh}\n"
+        "tools:\n  - {id: refresh, url: 'https://api.test/refresh'}\n",
+    )
+    _, http = await _booking(yaml, Http(503))
+    assert http.sent == ["book"]
 
 
 async def test_step_entered_while_a_webhook_is_booking_uses_its_result() -> None:

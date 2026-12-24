@@ -973,8 +973,11 @@ tool, so it holds wherever the tool runs:
   earlier result. New details are a new request, except with `run_once`, where
   the step then fails. If the playbook can cancel it, name the cancelling tool
   in `compensate`, or the same details cannot be booked again in that call.
-- A timeout, a 5xx or a lost connection means it **may have gone through**. It
-  is not sent again: the call goes to `on_failure`, not to the retry or its
+  A cancellation frees the booking that matches the current details, else the
+  latest one.
+- A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
+  caller changed meanwhile means it **may have gone through**, or not as the
+  caller now wants it. It is not sent again: the call goes to `on_failure`, not to the retry or its
   `on_exhaust`, and the Talker says it could not be confirmed. Write that
   step's script to match. A 4xx is a plain failure and may be retried.
 - A pipeline is checked as a whole before its first step, ignoring each
