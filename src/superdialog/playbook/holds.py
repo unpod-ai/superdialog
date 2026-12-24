@@ -174,7 +174,11 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
         run is not None and run.version > state.checkpoint_entered_version
     ) and not run.ok
     tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
-    if unsent_tools(pb, state) or (failed and any(t.requires for t in tools)):
+    if (
+        unsent_tools(pb, state)
+        or failed_tools(pb, state)
+        or (failed and any(t.requires for t in tools))
+    ):
         return True
     cancelling = set(cancels(pb).values())
     anew = {t.compensate for t in tools if t.id in state.visit}
@@ -195,6 +199,36 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
         if sent_key(tool.id, done.details) != done.key:
             return True
     return False
+
+
+def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Tools with ``requires`` that ran on this visit and did not succeed, or
+    may not have."""
+    if state.checkpoint_id is None:
+        return []
+    cp = pb.checkpoint(state.checkpoint_id)
+    result = state.tool_results.get("pipeline")
+    pipeline_failed = (
+        result is not None
+        and result.version > state.checkpoint_entered_version
+        and not result.ok
+    )
+    return [
+        t
+        for t in pb.step_tools(cp)
+        if t.requires
+        and (
+            t.id in state.tools_called and t.id in state.failed_tools
+            if t.id in cp.on_enter
+            else pipeline_failed
+        )
+    ]
+
+
+def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Tools with ``requires`` the current step cannot say it has done, so its
+    script, its outcome and the step after it do not hold."""
+    return unsent_tools(pb, state) + failed_tools(pb, state)
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:

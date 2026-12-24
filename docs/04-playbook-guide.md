@@ -987,13 +987,16 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- An `on_enter` tool that failed, or was turned away by `run_once`, does not hold
-  the script back (a failed pipeline does), so route on its result and keep it
-  off terminal steps.
+- A step whose tool failed, or may have, does not speak its `say_verbatim` or
+  set its `outcome`. A failed pipeline goes to `on_failure`, and so does a
+  failed `on_enter` tool of a terminal step. Elsewhere, route on the
+  `on_enter` tool's result.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open. Give the collecting step before it an `on_failure`
   too: its turn budget otherwise moves the call into the booking step, which
-  sends the tool if its details are settled.
+  sends the tool if its details are settled. Without `on_failure` a spent budget
+  ends the call there, with no script and no `outcome`: the next step in order
+  is often the one that says "booked".
 - If the caller cannot supply the key (only a tool or rule sets it, or it is
   picked from a look-up that another step runs), nobody is asked: the tool
   stays unsent and the step's `expr` rules run, so give it a failure route
