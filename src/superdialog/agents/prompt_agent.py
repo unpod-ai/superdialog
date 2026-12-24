@@ -189,6 +189,13 @@ def _joined(parts: list[str]) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
+def _content_text(content: Any) -> str:
+    """The words in a message's content: a string, or the text parts of a list."""
+    parts = content if isinstance(content, list) else [{"text": content}]
+    texts = [p.get("text") for p in parts if isinstance(p, dict)]
+    return _joined([t for t in texts if isinstance(t, str)])
+
+
 #: A tool call the model wrote as TEXT: Gemma's ``<|tool_call>call:name{...}``
 #: (any tool tag), or ``call:name{...}`` once the server strips special tokens.
 _TOOL_CALL_TEXT_RE = re.compile(
@@ -419,8 +426,11 @@ class PromptAgent:
         try:
             if self._memory is not None:
                 # In here so a barge-in during the lookup records the user message.
-                said = [(m["role"], m.get("content") or "") for m in self._messages]
-                passages = await self._look_up(build_query([*said, ("user", text)]))
+                said = [*self._messages, {"role": "user", "content": text}]
+                query = build_query(
+                    (m["role"], _content_text(m.get("content"))) for m in said
+                )
+                passages = await self._look_up(query)
                 messages = self.request_messages(
                     text, directive=directive, passages=passages
                 )

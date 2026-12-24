@@ -198,6 +198,22 @@ async def test_the_query_carries_the_previous_turn_and_reply() -> None:
     )
 
 
+async def test_the_query_reads_the_text_parts_of_a_message() -> None:
+    memory = FakeMemory()
+    agent = agent_with(FakeProvider(), memory=memory)
+    image = {"type": "image_url", "image_url": {"url": "data:,"}}
+    parts = [
+        {"type": "text", "text": "which"},
+        image,
+        {"type": "text", "text": "days?"},
+    ]
+    agent.messages.append({"role": "user", "content": parts})
+
+    await agent.turn("this week")
+
+    assert memory.queries == [MemoryQuery(kind="turn", text="which days? this week")]
+
+
 # ---- a memory that fails does not break the turn --------------------------------
 
 
