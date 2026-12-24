@@ -780,7 +780,8 @@ render in a sandboxed Jinja environment over three namespaces:
 A 2xx response stores under `store_response_as`; `env_updates` then copies
 values out of the response into env, each value a dotted path into the
 response JSON (`{hold_id: data.hold_id}` for a `{"data": {...}}` envelope).
-`run_once: true` caps the tool at one call per session; `when:` is an expr
+`run_once: true` caps the tool at one call per session: later pipelines skip
+it, or take its failure branch again if that call failed; `when:` is an expr
 that skips the call when falsy; `args` declares typed parameters coerced via
 `SlotSpec`. Failures - non-2xx, timeouts, template errors - are recorded as
 failed `ToolResultEvent`s, never crashes. Secret-shaped keys (token, key,
@@ -937,12 +938,11 @@ tool, so it holds wherever the tool runs:
   sent. What already ran is not undone. After a change the pipeline starts
   over once the new value is settled, unless one of its tools already had an
   effect (a charge): then the step takes `on_failure`, now and whenever the
-  call comes back to it, and a webhook's run of that pipeline is refused. A
-  write or python tool counts as having one unless it says `tier: reversible`.
-- The same goes for a `run_once` tool that failed before a tool with `requires`
-  in the pipeline: it cannot be sent again, so the later one is not sent either.
-- Only an *unsent* tool holds the script back. One that was sent and failed
-  does not, so route on its result and keep it off terminal steps.
+  call comes back to it. A webhook's run of that pipeline, or of another one
+  with the same charge and booking, is refused. A write or python tool counts
+  as having an effect unless it says `tier: reversible`.
+- An `on_enter` tool that was sent and failed does not hold the script back, so
+  route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open.
 - If the caller cannot supply the key (only a tool or rule sets it, or it is

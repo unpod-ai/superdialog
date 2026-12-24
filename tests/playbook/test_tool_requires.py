@@ -1864,3 +1864,68 @@ async def test_declined_charge_that_no_longer_applies_does_not_block() -> None:
     )
     await rt.redirect("b.confirm", "pays in cash")
     assert http.sent == ["charge", "book"]
+
+
+async def test_retrying_a_run_once_charge_does_not_turn_it_into_a_success() -> None:
+    yaml = _swap(
+        _CHARGE_ONCE_YAML,
+        "{tool: charge}",
+        "{tool: charge, on: {failed: {retry: 2, on_exhaust: b.sorry}}}",
+    )
+    http = _DeclinedHttp()
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
+
+
+async def test_declined_charge_holds_back_a_tool_without_requires() -> None:
+    http = _DeclinedHttp()
+    yaml = _swap(_CHARGE_ONCE_YAML, "    requires: [name, date]\n", "")
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    await rt.on_external(paid)
+    await rt.on_external(paid.model_copy())
+    assert http.sent == ["charge"]
+
+
+async def test_run_once_tool_that_worked_still_lets_the_pipeline_go_on() -> None:
+    http = _SlowHttp()
+    rt, _ = _rt(_CHARGE_ONCE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    await rt.on_external(paid)
+    await rt.on_external(paid.model_copy())
+    assert http.sent == ["charge", "book", "book"]
+
+
+@pytest.mark.parametrize("other", ["charge_and_book", "note_charge"])
+async def test_cut_short_charge_is_not_repeated_by_another_pipeline(other: str) -> None:
+    yaml = _swap(_CHARGE_YAML, "paid, pipeline: book}", f"paid, pipeline: {other}}}")
+    yaml = _swap(
+        yaml,
+        "pipelines:\n",
+        "pipelines:\n"
+        "  - {id: charge_and_book, steps: [{tool: charge}, {tool: create_booking}]}\n"
+        "  - {id: note_charge, steps: [{tool: charge}]}\n",
+    )
+
+    async def change() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    await rt.on_external(ExternalEvent(kind="webhook", name="paid", payload={}))
+    # A pipeline that does not book is another matter, e.g. a log entry that
+    # the ``on_failure`` step shares with this one.
+    again = [] if other == "charge_and_book" else ["charge"]
+    assert http.sent == ["charge", *again]

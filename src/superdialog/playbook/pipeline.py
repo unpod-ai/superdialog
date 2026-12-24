@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from .events import Event, EventLog, ToolResultEvent
 from .models import Playbook, RetrySpec, ToolSpec
 from .state import ConversationState
-from .toolexec import ToolExecutor
+from .toolexec import ToolExecutor, skips
 
 
 class PipelineResult(BaseModel):
@@ -37,7 +37,19 @@ def _refold(state: ConversationState, events: list[Event]) -> ConversationState:
     merged.env.update(overlay.env)
     for tool, n in overlay.tool_call_counts.items():
         merged.tool_call_counts[tool] = merged.tool_call_counts.get(tool, 0) + n
+        merged.failed_tools.pop(tool, None)
+    merged.failed_tools.update(overlay.failed_tools)
     return merged
+
+
+def _spent(tool: ToolSpec, state: ConversationState) -> ToolResultEvent | None:
+    """The failure of a ``run_once`` tool that may not be tried again. Skipping
+    it must not pass for a success: a declined charge would book for free."""
+    if not tool.run_once or tool.id not in state.failed_tools:
+        return None
+    if skips(tool.model_copy(update={"run_once": False}), state):
+        return None  # its ``when`` no longer asks for it
+    return ToolResultEvent(tool=tool.id, ok=False, status=state.failed_tools[tool.id])
 
 
 class PipelineRunner:
@@ -95,7 +107,7 @@ class PipelineRunner:
                 state = _refold(state, events)
                 last = next(
                     (e for e in reversed(events) if isinstance(e, ToolResultEvent)),
-                    None,
+                    _spent(self._pb.tool(step.tool), state),
                 )
                 if last is None:  # skipped (when/run_once): treat as ok-continue
                     outcome = "continue"

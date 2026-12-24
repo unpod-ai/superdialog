@@ -117,6 +117,8 @@ class ConversationState(BaseModel):
     slots: dict[str, SlotValue] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
+    # tools whose last request failed -> its HTTP status, if any
+    failed_tools: dict[str, int | None] = Field(default_factory=dict)
     tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     scratchpad: list[str] = Field(default_factory=list)
@@ -289,6 +291,10 @@ class ConversationState(BaseModel):
             elif isinstance(e, ToolCallEvent):
                 s.tool_call_counts[e.tool] = s.tool_call_counts.get(e.tool, 0) + 1
             elif isinstance(e, ToolResultEvent):
+                if e.ok:
+                    s.failed_tools.pop(e.tool, None)
+                elif e.store_as != "pipeline":  # that one names a pipeline
+                    s.failed_tools[e.tool] = e.status
                 if e.store_as:
                     s.tool_results[e.store_as] = ToolResult(
                         tool=e.tool,

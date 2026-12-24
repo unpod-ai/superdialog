@@ -891,7 +891,7 @@ class PlaybookRuntime:
         """Run the checkpoint's pipeline; True when it routed (hop consumed)."""
         entered, ref = self.state.checkpoint_entered_version, self.state.checkpoint_id
         tools = [self._pb.tool(s.tool) for s in self._pb.pipeline(pipeline_id).steps]
-        if self._must_not_rerun(pipeline_id, tools):
+        if self._must_not_rerun(pipeline_id):
             return await self._abandon(cp, pipeline_id, pass_through)
         if await self._run_once_landed(*tools):
             return True  # look again at where the call is now
@@ -964,22 +964,21 @@ class PlaybookRuntime:
         self.log.append(DegradedEvent(component="runtime", detail=_CUT % pipeline_id))
         return True
 
-    def _must_not_rerun(self, pipeline_id: str, tools: list[ToolSpec]) -> bool:
-        """An earlier run was cut short, or a ``run_once`` tool that a guarded one
-        comes after failed: skipping it now would pass for a success."""
-        ok: dict[str, bool] = {}
-        for e in self.log.events:
-            if isinstance(e, DegradedEvent) and e.detail == _CUT % pipeline_id:
+    def _must_not_rerun(self, pipeline_id: str) -> bool:
+        """This pipeline, or one that does the same, was cut short: both send a
+        guarded tool and something else with an effect."""
+        cut = {e.detail for e in self.log.events if isinstance(e, DegradedEvent)}
+        mine = {s.tool for s in self._pb.pipeline(pipeline_id).steps}
+        for other in self._pb.pipelines:
+            if _CUT % other.id not in cut:
+                continue
+            shared = [self._pb.tool(t) for t in mine & {s.tool for s in other.steps}]
+            effects = [t for t in shared if t.effective_tier != "reversible"]
+            if other.id == pipeline_id or (
+                len(effects) > 1 and any(t.requires for t in effects)
+            ):
                 return True
-            if isinstance(e, ToolResultEvent):
-                ok[e.tool] = e.ok
-        return any(
-            tool.run_once
-            and ok.get(tool.id) is False
-            and any(later.requires for later in tools[i:])
-            and not skips(tool.model_copy(update={"run_once": False}), self.state)
-            for i, tool in enumerate(tools)
-        )
+        return False
 
     async def _abandon(
         self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
@@ -1031,7 +1030,7 @@ class PlaybookRuntime:
         tools = [self._pb.tool(step.tool) for step in steps]
         await self._run_once_landed(*tools)
         marked = [t.id for t in tools if t.tier in _RISKY or t.run_once]
-        if self._must_not_rerun(handler.pipeline, tools):
+        if self._must_not_rerun(handler.pipeline):
             for tool in tools:
                 if tool.requires:
                     why = "an earlier run stopped midway"
