@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from contextlib import aclosing
 from typing import Any
@@ -196,6 +197,7 @@ async def test_the_query_carries_the_previous_turn_and_reply() -> None:
         previous="which days?",
         agent_reply="Let me check. Monday to Friday.",
     )
+    assert memory.remembered[0] == ("which days?", "Let me check. Monday to Friday.")
 
 
 async def test_the_query_reads_the_text_parts_of_a_message() -> None:
@@ -240,9 +242,11 @@ async def test_a_lookup_that_hangs_waits_no_longer_than_the_limit() -> None:
     provider = FakeProvider([["Let me check that."]])
     agent = agent_with(provider, memory=FakeMemory(HANG), memory_timeout=0.01)
 
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(0.3):  # less than the default limit
         await agent.turn("price?")
 
+    default = inspect.signature(PromptAgent).parameters["memory_timeout"].default
+    assert default == 0.5
     assert provider.messages() == [system(SYSTEM), UNFINISHED_BLOCK, user("price?")]
     assert agent.messages == [user("price?"), said("Let me check that.")]
 
