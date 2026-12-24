@@ -329,6 +329,8 @@ class PlaybookAgent:
             # correcting an older one would corrupt history.
             return
         words = (heard_text or "").split()
+        if lines[-1].text.split()[: len(words)] == words:
+            lines = lines[-1:]  # the host reports the last line alone
         for line in lines[:-1]:  # heard before the last line, so not part of it
             before = line.text.split()
             if words[: len(before)] == before[: len(words)]:
@@ -497,7 +499,9 @@ class PlaybookAgent:
                     # The utterance is already in the log (appended before the
                     # snapshot below); record=False avoids a double-append.
                     pass_through.extend(
-                        await self.runtime.on_user_text(text, record=False)
+                        await self.runtime.on_user_text(
+                            text, record=False, line=mark.user_version
+                        )
                     )
                 except Exception as exc:  # noqa: BLE001 — loud, never silent
                     # A dead Director must not strand the Talker on its
@@ -526,9 +530,7 @@ class PlaybookAgent:
         self.runtime.log.append(
             UtteranceEvent(role="user", text=text, language=language)
         )
-        mark = _TurnMark(
-            user_version=self.runtime.log.version, started=time.monotonic()
-        )
+        mark = _TurnMark(user_version=self.runtime.hear(), started=time.monotonic())
         self._last_turn = mark
         entry_cp = self.runtime.state.checkpoint_id
 
@@ -640,11 +642,10 @@ class PlaybookAgent:
                 self._director_timer.end_turn()
                 self._talker_timer.end_turn()
                 await speech.aclose()  # close the Talker's LLM stream now
-                # Let the Director's decision land. It is shielded, so the only
-                # cancellation that can reach it is loop teardown — tolerate
-                # that; real Director errors still surface.
+                # Let the Director's decision land. ``wait`` keeps a cancel of this
+                # turn out of it: what the caller said must still be judged.
                 try:
-                    await director
+                    await asyncio.wait({director})
                 except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
                     pass
                 talker_text = "".join(
@@ -767,27 +768,36 @@ class PlaybookAgent:
         filler reached the host) and this one follows within
         ``_FRAGMENT_WINDOW_S``, its state effects are rewound: both fragments
         stay in the transcript and the Director routes the whole answer once.
-        Once anything with an effect was sent, or while a tool with ``requires``
-        waits for the caller or is being sent, the previous routing stays.
+        A rewind the runtime refuses (an irreversible tool ran) leaves the
+        previous routing in place.
+
+        In a playbook with ``requires`` nothing is awaited here: this line may be
+        to stop a booking, so it has to reach the log at once. The move of a
+        verdict still pending is dropped (the verdict on this line covers both),
+        and one that landed is rewound. It stands when it sent something or gave
+        a guarded tool a detail, and while such a tool is in flight.
         """
         prev, self._last_turn = self._last_turn, None
         if prev is None or prev.spoke:
             return
         if time.monotonic() - prev.started > _FRAGMENT_WINDOW_S:
             return
-        # Never rewind under a live Director. Do not wait for it either while a
-        # guarded tool is at stake: this line may be to stop the booking, and the
-        # runtime sorts out overlapping turns there.
-        while not self.runtime.guarding():
-            if prev.director is None or prev.director.done():
-                break
-            await asyncio.wait({prev.director}, timeout=0.02)
-        else:
-            return
+        live = prev.director is not None and not prev.director.done()
+        if any(t.requires for t in self._playbook.tools):
+            if self.runtime.guarding():
+                return
+            if live:
+                self.runtime.drop_move(prev.user_version)
+                return
+            if self.runtime.must_stand(prev.user_version):
+                return
+        elif live and prev.director is not None:
+            try:
+                await prev.director  # shielded; never rewind under a live Director
+            except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
+                pass
         if self.runtime.log.version <= prev.user_version:
             return  # the fragment changed nothing yet
-        if self.runtime.sent_since(prev.user_version):
-            return  # a request that went out, even a failed one, stays sent
         before = self.runtime.state.checkpoint_id
         outcome = await self.runtime.rewind(
             prev.user_version, "caller_continued", by="runtime"

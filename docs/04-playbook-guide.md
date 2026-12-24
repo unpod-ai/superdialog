@@ -955,6 +955,9 @@ tool, so it holds wherever the tool runs:
   (it waits up to 3 seconds for that). This needs a host that passes the new
   line on at once: one that first waits for the interrupted stream's `aclose()`
   waits for the booking too.
+- When the caller goes on before the agent has answered, the lines are judged as
+  one: only the last verdict moves the call. A detail given or corrected in an
+  earlier line is kept.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts
@@ -973,7 +976,12 @@ tool, so it holds wherever the tool runs:
   stays unsent and the step's `expr` rules run, so give it a failure route
   such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
-  the event is not replayed.
+  the event is not replayed. It checks the details only, so a caller who says
+  "stop" without changing one does not stop it, and it runs after the call has
+  ended too. If a risky tool in it is already being sent by the step, that tool
+  and the ones after it are left out and logged.
+- A booking that is on its way cannot be stopped. If the caller says "stop" and
+  then asks for it again, the step sends it again: use `run_once: true`.
 - A pipeline is checked as a whole before its first step, ignoring each
   tool's `when`, so put only always-needed keys on a conditional tool.
 - A step whose `say_verbatim` does not contain the detail cannot read it back
