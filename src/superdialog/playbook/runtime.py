@@ -54,11 +54,12 @@ from .holds import (
     unmet_requires,
     unsent_tools,
     unsettled,
+    was_sent,
 )
 from .models import Checkpoint, Playbook, RetrySpec, ToolSpec
 from .pipeline import PipelineRunner
 from .render import render_template
-from .state import ConversationState, _ekey, _superseded_versions, sent_key
+from .state import ConversationState, _ekey, _superseded_versions, cancels, sent_key
 from .toolexec import HttpFn, PythonToolFn, ToolExecutor, details_of, skips
 
 _log = logging.getLogger(__name__)
@@ -118,10 +119,16 @@ class PlaybookRuntime:
         self._director = Director(
             playbook, director_llm, anchor=anchor, decider=TypedDecider.from_env()
         )
+        self._cancel_tools = {
+            by
+            for tool, by in cancels(playbook).items()
+            if playbook.tool(tool).tier == "irreversible"
+        }
         self._executor = ToolExecutor(
             http=http,
             python_tools=python_tools,
             allow_private_hosts=allow_private_hosts,
+            cancel_tools=self._cancel_tools,
         )
         self._pipelines = PipelineRunner(playbook, self._executor)
         self._max_hops = max_hops
@@ -669,7 +676,8 @@ class PlaybookRuntime:
         """A running pipeline read its details from ``sent_from``; they are no
         longer what ``tool`` may be sent with."""
         slots = self.state.slots
-        return bool(unmet_requires(self._pb, tool, self.state)) or any(
+        unmet = unmet_requires(self._pb, tool, self.state)
+        return bool(unmet and not was_sent(tool, self.state)) or any(
             slots[k].value != sent_from.slots[k].value for k in tool.requires
         )
 
@@ -856,9 +864,11 @@ class PlaybookRuntime:
         self, *tools: ToolSpec, own: int | None = -1, always: bool = False
     ) -> bool:
         """Wait for ``run_once`` (or ``always``: all) tools being sent elsewhere
-        (not by the step entered at ``own``): they count as sent only once that is
-        logged. True when there was something to wait for."""
+        (not by the step entered at ``own``), and for a cancellation of one: they
+        count as sent only once that is logged. True when there was something to
+        wait for."""
         once, waited = {t.id for t in tools if always or t.run_once}, False
+        once |= {t.compensate for t in tools if t.compensate} & self._cancel_tools
         while any(once & set(ids) for at, ids in self._in_flight if at != own):
             if own != -1 and tools[0].requires and self._left(own):
                 break  # entered again meanwhile: that entry waits for this one
@@ -911,14 +921,18 @@ class PlaybookRuntime:
     @contextmanager
     def _salvage(self, done: list[Event]) -> Iterator[None]:
         """Log what a cancelled run already sent, or it would be sent again.
-        ``done``: its events so far. Without an irreversible tool nothing is
-        kept from being repeated, so nothing is logged."""
+        ``done``: its events so far. Without an irreversible tool, or one that
+        cancels it, nothing is kept from being repeated, so nothing is logged."""
         try:
             yield
         except BaseException:
             events = [*done, *self._executor.cut_off]
             self._executor.cut_off.clear()
-            if any(isinstance(e, ToolCallEvent) and e.details for e in events):
+            if any(
+                isinstance(e, ToolCallEvent)
+                and (e.details or e.tool in self._cancel_tools)
+                for e in events
+            ):
                 self._apply(events)
             raise
 
@@ -1051,22 +1065,24 @@ class PlaybookRuntime:
                 return False  # stay and ask; the next turn retries
         if await self._retry_denied_on_enter(cp):
             return True  # a previously-denied on_enter tool ran; re-hop
+        if self._busy():
+            return True  # meanwhile a webhook began to send the step's tool
         if cp.terminal and guarded:  # entry ended it unless a tool had to wait
             if not self._must_wait():
                 self._finish(cp, pass_through)
             return False
-        if cp.pipeline and hold is None and not self._pipeline_ran_this_entry(state):
-            if await self._run_checkpoint_pipeline(cp, cp.pipeline, pass_through):
-                return True
-            if guarded and unsent_tools(self._pb, self.state):
-                return False  # refused: the rules wait for its result
-            # pipeline finished without routing: fall through to expr rules
         if cp.on_failure and any(
             t in self.state.unsure_tools and t in self.state.tools_called
             for t in cp.on_enter
         ):
             await self._advance(cp.on_failure, "on_failure", pass_through)
             return True
+        if cp.pipeline and hold is None and not self._pipeline_ran_this_entry(state):
+            if await self._run_checkpoint_pipeline(cp, cp.pipeline, pass_through):
+                return True
+            if guarded and unsent_tools(self._pb, self.state):
+                return False  # refused: the rules wait for its result
+            # pipeline finished without routing: fall through to expr rules
         # Just jumped onto a resume=True detour target and the caller has not
         # heard the answer yet: hold here even if the target's own expr rule
         # is already satisfied, or the off-flow question goes unanswered and
@@ -1211,6 +1227,7 @@ class PlaybookRuntime:
                 elif tool.requires:
                     self._take_back()
                     stopped = awaits_yes(self._pb, tool, self.state)
+                    stopped = stopped and not was_sent(tool, self.state)
                     stopped = stopped or self._outdated(tool, before)
                 return stopped
 
@@ -1371,7 +1388,8 @@ class PlaybookRuntime:
         marked = [
             t.id
             for t in tools
-            if t.id not in by_step and (t.tier in _RISKY or t.run_once)
+            if t.id not in by_step
+            and (t.tier in _RISKY or t.run_once or t.id in self._cancel_tools)
         ]
 
         async def stop_before(tool: ToolSpec) -> bool:
@@ -1546,7 +1564,7 @@ class PlaybookRuntime:
         return [
             (t, self._why_not(t))
             for t in unsent_tools(self._pb, self.state)
-            if t.id not in on_its_way
+            if t.id not in on_its_way and not was_sent(t, self.state)
         ]
 
     def _left_unsent(self, ref: str | None, unsent: list[tuple[ToolSpec, str]]) -> None:

@@ -24,7 +24,7 @@ from superdialog.playbook.events import (
     SteeringNoteEvent,
     UtteranceEvent,
 )
-from superdialog.playbook.holds import agrees, unsettled
+from superdialog.playbook.holds import agrees, awaits_yes
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.replay import replay
 from superdialog.playbook.runtime import PlaybookRuntime
@@ -1226,7 +1226,9 @@ async def test_webhook_does_not_ask_again() -> None:
     await agent.turn("the 5th")  # repeated: still agreed to, still to be asked
     assert rt.state.taken_back
     await rt.on_external(ExternalEvent(kind="webhook", name="paid"))
-    assert [name for name, _ in http.sent] == ["look", "look", "book"]
+    # The step goes on, and gets the webhook's booking instead of its own.
+    assert [name for name, _ in http.sent] == ["look", "look", "book", "look"]
+    assert rt.state.outcome == "booked"
 
 
 async def test_lead_is_saved_on_a_goodbye_after_a_look_up_was_talked_over() -> None:
@@ -1955,7 +1957,7 @@ async def test_a_yes_to_a_call_back_does_not_send_the_booking() -> None:
     await agent.turn("great, thanks")
     assert [name for name, _ in http.sent] == ["look", "callback"]
     rt.log.append(AgreementEvent(given=False))  # and a new "no" counts for both
-    assert unsettled(rt._pb, rt._pb.tool("call_back"), rt.state)
+    assert awaits_yes(rt._pb, rt._pb.tool("call_back"), rt.state)
     await agent.turn("hm")
     await agent.turn("yes")
     assert http.sent[2:] == [("look", None), ("book", _DAY)]

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from .events import Event, EventLog, ToolResultEvent
 from .models import Playbook, RetrySpec, ToolSpec
-from .state import ConversationState, cancel_links, track_sent
+from .state import ConversationState, cancels, track_sent
 from .toolexec import ToolExecutor, skips
 
 
@@ -48,7 +48,7 @@ def _refold(
     merged.unsure_tools |= overlay.unsure_tools
     sending: dict[str, dict[str, Any]] = {}
     for e in events:
-        track_sent(merged.sent, sending, e, cancel_links(pb), merged.slots)
+        track_sent(merged.sent, sending, e, cancels(pb), merged.slots)
     return merged
 
 

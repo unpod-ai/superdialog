@@ -10,6 +10,7 @@ import pytest
 
 from superdialog.playbook import toolexec
 from superdialog.playbook.events import (
+    AgreementEvent,
     EventLog,
     ExternalEvent,
     RevertEvent,
@@ -457,4 +458,191 @@ def test_compensate_still_needs_a_risky_tier() -> None:
     yaml = _swap(YAML, "    tier: irreversible\n    requires: [name, date]\n", "")
     yaml = _swap(yaml, "store_response_as: booking", "compensate: create_booking")
     with pytest.raises(ValueError, match="compensate requires tier"):
+        Playbook.from_yaml(yaml)
+
+
+# -- cancelled, or in doubt, or already done: what the step may still do -----
+
+
+class SlowSms(Http):
+    """The text message after the request takes a while."""
+
+    async def __call__(self, **kw):
+        answer = await super().__call__(**kw)
+        if self.sent[-1] == "sms":
+            await anyio.sleep(0.1)
+        return answer
+
+
+SMS = "  - {id: sms, method: POST, url: 'https://api.test/sms'}\n"
+OPEN_YAML = _swap(  # the booking step stays open once it has booked
+    _cancellable(), 'when: "pipeline.ok", judge: expr', 'when: "bye", judge: llm'
+)
+
+
+async def _booked_by_webhook(yaml: str, http: Http | None = None, **kw):
+    http = http or Http()
+    rt, _ = _rt(yaml, http=http, **kw)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book"]
+    return rt, http
+
+
+def _cancel_then_sms() -> str:
+    yaml = _swap(_cancellable(), "[{tool: cancel}]", "[{tool: cancel}, {tool: sms}]")
+    return _swap(yaml, "tools:\n", "tools:\n" + SMS)
+
+
+async def test_back_from_cancelling_the_step_asks_before_it_books_again() -> None:
+    rt, http = await _booking(OPEN_YAML)
+    await rt.on_external(OFF)
+    await rt.redirect("b.collect", "aside")
+    await rt.redirect("b.confirm", "and back")
+    assert http.sent == ["book", "cancel"]
+    assert "Do not perform" in (rt.state.steering_note or "")
+    rt.log.append(AgreementEvent(given=True, tools=["create_booking"]))
+    await rt.redirect("b.confirm", "yes")
+    assert http.sent == ["book", "cancel", "book"]
+
+
+async def test_new_booking_waits_for_a_cancellation_under_way() -> None:
+    rt, http = await _booked_by_webhook(_cancel_then_sms(), SlowSms())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, OFF)
+        await anyio.sleep(0.03)
+        _write(rt, "date", "2027-01-06")
+        tg.start_soon(rt.on_external, PAID.model_copy())
+    await rt.on_external(PAID.model_copy())  # the 6th was not the one cancelled
+    assert http.sent == ["book", "cancel", "sms", "book"]
+
+
+@pytest.mark.parametrize("cut_at", ["cancel", "sms"])
+async def test_a_cancellation_is_remembered_when_the_host_gives_up(cut_at) -> None:
+    class Slow(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == cut_at:
+                await anyio.sleep_forever()
+            return answer
+
+    rt, http = await _booked_by_webhook(_cancel_then_sms(), Slow())
+    with anyio.move_on_after(0.03):
+        await rt.on_external(OFF)
+    said = await rt.redirect("b.confirm", "go")
+    assert "Booked for Asha." not in said and rt.state.outcome != "booked"
+    assert http.sent.count("book") == 1
+
+
+@pytest.mark.parametrize("tier", ["", CANCEL_ONCE])
+@pytest.mark.parametrize("answer, booked", [(TimeoutError(), False), (409, True)])
+async def test_booking_is_in_doubt_after_an_unanswered_cancellation(
+    tier: str, answer, booked: bool
+) -> None:
+    yaml = _cancellable(tier).replace("required: true}", "gate: soft}")
+    rt, http = await _booked_by_webhook(yaml, Http(200, answer))
+    await rt.on_external(OFF)
+    said = await rt.redirect("b.confirm", "book it after all")
+    assert http.sent == ["book", "cancel"]
+    assert ("Booked for Asha." in said) is booked
+
+
+async def test_booking_without_an_answer_can_be_cancelled_again() -> None:
+    http = Http(200, 200, TimeoutError())
+    yaml = _cancellable(CANCEL_ONCE).replace("required: true}", "gate: soft}")
+    rt, _ = await _booked_by_webhook(yaml, http)
+    for event in (OFF, PAID, OFF):
+        await rt.on_external(event.model_copy())
+    assert http.sent == ["book", "cancel", "book", "cancel"]
+
+
+@pytest.mark.parametrize("run_once", [True, False])
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
+async def test_no_new_question_about_a_booking_already_made(
+    yaml: str, run_once: bool
+) -> None:
+    if run_once:
+        yaml = _swap(
+            yaml, "tier: irreversible", "run_once: true\n    tier: irreversible"
+        )
+    rt, http = await _booked_by_webhook(yaml)
+    rt.log.append(AgreementEvent(given=False))
+    await rt.redirect("b.confirm", "paid")
+    assert http.sent == ["book"] and rt.state.outcome == "booked"
+
+
+async def test_step_that_would_charge_again_still_asks() -> None:
+    charge = "  - {id: charge, method: POST, url: 'https://api.test/charge'}\n"
+    steps = "[{tool: charge}, {tool: create_booking}]"
+    yaml = _swap(OPEN_YAML, "[{tool: create_booking}]", steps)
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + charge)
+    rt, http = await _booking(yaml)
+    assert http.sent == ["charge", "book"]
+    rt.log.append(AgreementEvent(given=False))
+    await rt.redirect("b.collect", "no, wait")
+    await rt.redirect("b.confirm", "back")
+    assert http.sent == ["charge", "book"]
+    assert "Do not perform" in (rt.state.steering_note or "")
+    await rt.redirect("b.collect", "leave it")
+    assert "NOT done" not in str(rt.state.steering_note)  # it was booked
+
+
+async def test_unknown_result_is_not_called_not_done() -> None:
+    yaml = _swap(RETRY_YAML, "on_failure: b.sorry", "on_failure: b.collect")
+    rt, http = await _booking(yaml, Http(TimeoutError()))
+    rt.log.append(AgreementEvent(given=False))
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"] and rt.state.checkpoint_id == "b.collect"
+    prompt = render_view(rt._pb, rt.state).messages[0]["content"]
+    assert "Result unknown" in prompt and "NOT done" not in prompt
+
+
+async def test_unknown_on_enter_result_stops_the_step_before_its_pipeline() -> None:
+    yaml = _with_failure_step(ON_ENTER_YAML)
+    yaml = _swap(
+        yaml, "        gate: hard\n", "        gate: hard\n        pipeline: tell\n"
+    )
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + SMS)
+    tell = "  - {id: tell, steps: [{tool: sms, on: {ok: b.close}}]}\n"
+    yaml = _swap(yaml, "pipelines:\n", "pipelines:\n" + tell)
+    rt, http = await _booking(yaml, Http(TimeoutError()))
+    assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
+
+
+async def test_webhook_that_books_during_a_slow_check_is_not_repeated() -> None:
+    class Classifier:
+        async def complete(self, messages, **kw):
+            await anyio.sleep(0.05)
+            refused = "Action: notify" in messages[0]["content"]
+            return '{"allow": false}' if refused else '{"allow": true}'
+
+    yaml = _swap(
+        YAML, "        gate: hard\n", "        gate: hard\n        on_enter: [notify]\n"
+    )
+    notify = SMS.replace("sms", "notify").replace("}", ", tier: irreversible}")
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + SMS + notify)
+    paid = "  - {id: paid, steps: [{tool: create_booking}, {tool: sms}]}\n"
+    yaml = _swap(yaml, "pipelines:\n", "pipelines:\n" + paid)
+    yaml = _swap(
+        yaml, "on: webhook.paid, pipeline: book", "on: webhook.paid, pipeline: paid"
+    )
+    http = SlowSms()
+    rt, _ = _rt(yaml, http=http, intercept_llm=Classifier())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.075)  # the second check of `notify`
+        tg.start_soon(rt.on_external, PAID)
+    assert http.sent == ["book", "sms"] and rt.state.outcome == "booked"
+
+
+def test_booking_may_not_change_the_details_it_requires() -> None:
+    yaml = _swap(
+        YAML, "tier: irreversible", "tier: irreversible\n    slot_updates: {date: day}"
+    )
+    with pytest.raises(ValueError, match="slot_updates changes"):
         Playbook.from_yaml(yaml)

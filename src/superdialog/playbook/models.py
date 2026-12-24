@@ -751,6 +751,11 @@ class Playbook(BaseModel):
                     f"tool {t.id!r}: requires is only checked for tier "
                     "'compensable' or 'irreversible'"
                 )
+            if t.tier == "irreversible" and (own := t.slot_updates.keys() & t.requires):
+                raise ValueError(
+                    f"tool {t.id!r}: slot_updates changes {sorted(own)}, which it "
+                    "requires, so it would be sent again; store it in another slot"
+                )
             for req in t.requires:
                 if req not in settable and req not in writers:
                     raise ValueError(

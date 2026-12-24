@@ -12,8 +12,8 @@ import re
 from dataclasses import dataclass
 
 from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
-from .state import ConversationState, _ekey
-from .toolexec import skips
+from .state import ConversationState, _ekey, sent_key
+from .toolexec import details_of, skips
 
 #: Prefix of every note that holds a tool back.
 DENY_PREFIX = "Do not perform or promise"
@@ -104,8 +104,19 @@ def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
     return state.taken_back > since and tool.id not in state.agreed_tools
 
 
+def was_sent(tool: ToolSpec, state: ConversationState) -> bool:
+    """An irreversible tool that already went out with these details: to run it
+    again only returns that result."""
+    details = details_of(tool, state)
+    return details is not None and sent_key(tool.id, details) in state.sent
+
+
 def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
     """``tool.requires`` keys that keep a step from running it."""
+    return [] if was_sent(tool, state) else _unsettled(pb, tool, state)
+
+
+def _unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
     if awaits_yes(pb, tool, state):
         return list(tool.requires)
     return unmet_requires(pb, tool, state)
@@ -143,7 +154,7 @@ def caller_left(pb: Playbook, state: ConversationState) -> bool:
 
 def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Tools with ``requires`` that the current step has yet to run."""
-    return [t for t in _to_run(pb, state) if t.requires]
+    return [t for t in _to_do(pb, state) if t.requires]
 
 
 def script_untrue(pb: Playbook, state: ConversationState) -> bool:
@@ -171,8 +182,8 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
-    for tool in _to_run(pb, state):
-        for key in unsettled(pb, tool, state):
+    for tool in _to_do(pb, state):
+        for key in _unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
@@ -213,6 +224,15 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
     if not extra:
         return cp
     return cp.model_copy(update={"slots": {**cp.slots, **extra}})
+
+
+def _to_do(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Without the requests already sent, unless the step would repeat something
+    else with an effect, such as a charge: then they still make it ask."""
+    tools = _to_run(pb, state)
+    if any(t.effective_tier != "reversible" and not t.requires for t in tools):
+        return tools
+    return [t for t in tools if not was_sent(t, state)]
 
 
 def _to_run(pb: Playbook, state: ConversationState) -> list[ToolSpec]:

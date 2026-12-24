@@ -23,6 +23,7 @@ import logging
 import random
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -333,8 +334,10 @@ class ToolExecutor:
         python_tools: dict[str, PythonToolFn] | None = None,
         *,
         allow_private_hosts: bool = False,
+        cancel_tools: Collection[str] = (),
     ) -> None:
         self._http = http
+        self._cancel_tools = cancel_tools  # they cancel an irreversible request
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
@@ -346,8 +349,8 @@ class ToolExecutor:
     @contextmanager
     def _send(self, spec: ToolSpec, key: str, events: list[Event]) -> Iterator[None]:
         """Mark an irreversible request, whose call is in ``events``, as under
-        way. Cancelled, it may have gone through."""
-        if not key:
+        way. Cut off, it (or the cancellation of one) may have gone through."""
+        if not key and spec.id not in self._cancel_tools:
             yield
             return
         self._sending.add(key)

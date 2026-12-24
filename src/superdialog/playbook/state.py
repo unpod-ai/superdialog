@@ -89,37 +89,38 @@ class ToolResult(BaseModel):
     version: int
 
 
-def cancel_links(playbook: Playbook | None) -> dict[str, set[str]]:
-    """Tool -> the tools that may be sent again once it succeeded: a booking
-    after its cancellation, and the cancellation after a new booking."""
-    links: dict[str, set[str]] = {}
-    for tool in playbook.tools if playbook else ():
-        if tool.compensate:
-            links.setdefault(tool.compensate, set()).add(tool.id)
-            links.setdefault(tool.id, set()).add(tool.compensate)
-    return links
+def cancels(playbook: Playbook | None) -> dict[str, str]:
+    """Tool -> the tool that cancels it."""
+    tools = playbook.tools if playbook else ()
+    return {tool.id: tool.compensate for tool in tools if tool.compensate}
 
 
 def track_sent(
     sent: dict[str, ToolResult],
     calls: dict[str, dict[str, Any]],
     e: Event,
-    links: dict[str, set[str]],
+    cancelled_by: dict[str, str],
     slots: dict[str, SlotValue],
-) -> None:
+) -> set[str]:
     """Keep ``sent``, the requests that must not go out again, up to date with
-    ``e``. ``calls`` holds the details of those without a result yet."""
+    ``e``. ``calls`` holds the details of those without a result yet. Returns the
+    tools whose request with the current details was cancelled."""
+    freed: set[str] = set()
     if isinstance(e, ToolCallEvent) and e.details is not None:
         calls[e.tool] = e.details
     if not isinstance(e, ToolResultEvent) or e.reused:
-        return
+        return freed
     details = calls.pop(e.tool, None)
     if details is not None and (e.ok or e.unknown):
         result = _tool_result(e).model_copy(update={"details": details})
         key = sent_key(e.tool, details)
         sent.pop(key, None)  # so that the latest comes last
         sent[key] = result
-    for other in links.get(e.tool, ()) if e.ok else ():
+    # Without a clear answer it may have been done. Then a booking is in doubt
+    # after its cancellation, and may be cancelled again after a new booking.
+    unclear = e.unknown or (not e.ok and (e.status is None or e.status >= 500))
+    undone = {t for t, by in cancelled_by.items() if by == e.tool}
+    for other in undone | {cancelled_by.get(e.tool)} if e.ok or unclear else ():
         # Only the one it was about: other bookings still stand.
         keys = [k for k, r in sent.items() if r.tool == other]
         now = [
@@ -135,7 +136,14 @@ def track_sent(
             )
         ]
         for k in now or keys[-1:]:
+            if unclear and other in undone:
+                doubt = {"ok": False, "unknown": True}
+                sent[k] = sent[k].model_copy(update=doubt)
+                continue
             del sent[k]
+            if now and other in undone:
+                freed.add(other)
+    return freed
 
 
 def _tool_result(e: ToolResultEvent) -> ToolResult:
@@ -232,7 +240,7 @@ class ConversationState(BaseModel):
         # Playbook.slot_spec semantics).
         specs: dict[str, SlotSpec] = {}
         interrupt_resume: dict[str, bool] = {}
-        links = cancel_links(playbook)
+        cancelled_by = cancels(playbook)
         if playbook:
             for journey in playbook.journeys.values():
                 for cp in journey.checkpoints:
@@ -255,7 +263,12 @@ class ConversationState(BaseModel):
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
             # Before the revert check: a revert does not un-send a request.
-            track_sent(s.sent, sending, e, links, s.slots)
+            if freed := track_sent(s.sent, sending, e, cancelled_by, s.slots):
+                # The "yes" was to the booking they cancelled: a step asks again.
+                if not s.taken_back and playbook:
+                    s.agreed_tools = {t.id for t in playbook.tools}
+                s.taken_back = e.version
+                s.agreed_tools -= freed
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the

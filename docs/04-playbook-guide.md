@@ -1009,7 +1009,11 @@ tool, so it holds wherever the tool runs:
   the step then fails. If the playbook can cancel it, name the cancelling tool
   in `compensate`, or the same details cannot be booked again in that call.
   A cancellation frees the booking that matches the current details, else the
-  latest one.
+  latest one, and a step asks again before it makes the same booking. If no
+  clear answer came to the cancellation, the booking counts as unknown. The
+  tool may not change a detail it `requires` through its `slot_updates`.
+- A step does not ask again about a booking already made with these details,
+  unless it would also repeat something without `requires`, such as a charge.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
   caller now wants it. It is not sent again: the call goes to `on_failure`, not
