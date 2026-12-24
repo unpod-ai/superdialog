@@ -8,6 +8,7 @@ They need the script's own packages, which the project does not install:
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import threading
 import zlib
@@ -53,6 +54,12 @@ class GoodModel:
         for number, fact in enumerate(bench.FACTS):
             vector[0, number] += self.pull * any(part in text for part in fact)
         return bench.unit(vector)
+
+
+class FaintModel(GoodModel):
+    """Finds the right passages, but with clearly different vectors."""
+
+    pull = 0.3
 
 
 class BrokenModel(GoodModel):
@@ -157,3 +164,23 @@ def test_container_limit(
         path.write_text(content)
     monkeypatch.setattr(bench, "CPU_MAX", path, raising=False)
     assert bench.cpu_limit() == expected
+
+
+@pytest.mark.parametrize("compressed", [GoodModel, FaintModel, BrokenModel])
+def test_compressed_model_is_compared_with_the_full_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compressed: type[GoodModel]
+) -> None:
+    paragraphs = [
+        {"context": fact[0], "qas": [{"question": text} for text in fact[1:]]}
+        for fact in bench.FACTS
+    ]
+    for name in bench.TEXTS.values():
+        (tmp_path / name).write_text(json.dumps({"data": [{"paragraphs": paragraphs}]}))
+
+    def load(folder: Path, file: str = bench.MODEL_FILE) -> GoodModel:
+        return (compressed if file == bench.MODEL_FILE else GoodModel)(folder)
+
+    monkeypatch.setattr(bench, "Embedder", load)
+    report = bench.check_model(tmp_path)
+    expected = set() if compressed is GoodModel else set(bench.TEXTS)
+    assert _missed(report) == expected

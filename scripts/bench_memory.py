@@ -22,10 +22,13 @@ Prints a Markdown report. Exits with 1 when a goal or check is missed:
   index  it agrees with an exact scan on at least 98% of the top 10
   model  at least 80% of the questions find their own passage first
 
-The last check only finds a model that is broken on this processor.
+The last check only finds a model that is broken on this processor. --check-model
+does a finer one instead of the speed test: it downloads the full model (470 MB) and
+public questions, and compares how often both models find the right passage.
 
 Usage:
     uv run scripts/bench_memory.py [--quick] [--model-dir DIR] [--json FILE]
+    uv run scripts/bench_memory.py --check-model [--model-dir DIR] [--json FILE]
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -63,12 +66,24 @@ MODEL_URL = (
     "https://huggingface.co/intfloat/multilingual-e5-small/resolve/"
     "614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/"
 )
+# XQuAD, 240 passages with 1,190 questions in each language, under CC BY-SA 4.0.
+TEXTS_URL = (
+    "https://raw.githubusercontent.com/google-deepmind/xquad/"
+    "7d30520c717524000f0d9d2f9c10a069acd9d285/"
+)
+# A provisional choice, until --check-model has passed on every processor type we
+# support. If it misses, compress FULL_MODEL ourselves with 7-bit weights.
 MODEL_FILE = "model_qint8_avx512_vnni.onnx"
+FULL_MODEL = "model.onnx"
+TEXTS = {"English": "xquad.en.json", "Hindi": "xquad.hi.json"}
 SHA256 = {
     MODEL_FILE: "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88",
     "tokenizer.json": (
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     ),
+    FULL_MODEL: "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+    "xquad.en.json": "e4c57d1c9143aaa1c5d265ba5987a65f4e69528d2a98f29d6e75019b10344f29",
+    "xquad.hi.json": "df2cce3532b37e9beb8979704b5c9a4bf874358f105395a298b89427b43b9d24",
 }
 # Only cgroup version 2 has this file. An older system shows "no limit found".
 CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
@@ -78,6 +93,8 @@ SPEED_GOAL_MS = 50.0
 AUDIO_GOAL_MS = 5.0
 INDEX_GOAL = 0.98
 MODEL_GOAL = 0.8
+LOST_GOAL = 1.0
+ALIKE_GOAL = 0.99
 LOOKUPS = 2_000  # in the main run, each with its own vector
 TICK_S = 0.02
 TIME_LIMIT_S = 0.5
@@ -198,11 +215,11 @@ class Samples:
 class Embedder:
     """Turns text into vectors of length 1, on the calling thread only."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, file: str = MODEL_FILE) -> None:
         options = ort.SessionOptions()
         options.intra_op_num_threads = options.inter_op_num_threads = 1
         self._session = ort.InferenceSession(
-            str(folder / MODEL_FILE), options, providers=["CPUExecutionProvider"]
+            str(folder / file), options, providers=["CPUExecutionProvider"]
         )
         self._tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         self._tokenizer.no_padding()
@@ -254,21 +271,22 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def fetch_model(folder: Path) -> None:
-    """Download the model files that are missing, then check all of them."""
+def fetch(folder: Path, names: Iterable[str]) -> None:
+    """Download the files that are missing, then check all of them."""
     folder.mkdir(parents=True, exist_ok=True)
-    for name, expected in SHA256.items():
+    for name in names:
         path = folder / name
+        url = TEXTS_URL if name in TEXTS.values() else MODEL_URL
         if not path.exists():
             part = path.with_suffix(".part")
             with (
-                urllib.request.urlopen(MODEL_URL + name, timeout=60) as source,
+                urllib.request.urlopen(url + name, timeout=60) as source,
                 part.open("wb") as target,
             ):
                 shutil.copyfileobj(source, target)
             part.replace(path)
         with path.open("rb") as file:
-            if hashlib.file_digest(file, "sha256").hexdigest() != expected:
+            if hashlib.file_digest(file, "sha256").hexdigest() != SHA256[name]:
                 raise SystemExit(f"{path} is not the expected file. Delete it.")
 
 
@@ -548,7 +566,8 @@ def table(runs: list[dict[str, Any]]) -> list[str]:
 def markdown(report: dict[str, Any]) -> str:
     """Return the report as Markdown."""
     lines = [f"*   **{name}:** {value}" for name, value in report["facts"].items()]
-    lines += [*table(report["runs"]), "", f"*   {report['note']}"]
+    if "runs" in report:
+        lines += [*table(report["runs"]), "", f"*   {report['note']}"]
     for name, goal in report["goals"].items():
         result = "met" if goal["met"] else "MISSED"
         lines.append(f"*   **{name}: {result}.** {goal['measured']}")
@@ -602,6 +621,41 @@ def judge(
             f"among {len(FACTS)}. It must be at least {MODEL_GOAL:.0%}.",
         },
     }
+
+
+def check_model(folder: Path) -> dict[str, Any]:
+    """Compare the compressed model with the full one, on this processor."""
+    embedders = [Embedder(folder, file) for file in (FULL_MODEL, MODEL_FILE)]
+    goals = {}
+    for language, name in TEXTS.items():
+        articles = json.loads((folder / name).read_text(encoding="utf-8"))["data"]
+        passages = [part for article in articles for part in article["paragraphs"]]
+        texts = [f"passage: {passage['context']}" for passage in passages]
+        texts += [
+            f"query: {qa['question']}" for passage in passages for qa in passage["qas"]
+        ]
+        answers = np.repeat(
+            np.arange(len(passages)), [len(passage["qas"]) for passage in passages]
+        )
+        vectors, right = [], []
+        for embedder in embedders:
+            with ThreadPoolExecutor(4) as pool:
+                rows = np.vstack(list(pool.map(embedder.embed, texts)))
+            scores = rows[len(passages) :] @ rows[: len(passages)].T
+            best = np.argsort(-scores, axis=1)[:, :BEST]
+            vectors.append(rows)
+            right.append(100 * (best == answers[:, None]).any(axis=1).mean())
+        full, compressed = right
+        alike = (vectors[0] * vectors[1]).sum(axis=1).mean()
+        goals[language] = {
+            "met": bool(full - compressed <= LOST_GOAL and alike >= ALIKE_GOAL),
+            "measured": f"The right passage is in the top {BEST} for "
+            f"{compressed:.1f}% of {len(answers):,} questions, and for {full:.1f}% "
+            f"with the full model. It may be at most {LOST_GOAL:g} point lower. The "
+            f"cosine similarity to the full model's vectors is {alike:.4f}. It must "
+            f"be at least {ALIKE_GOAL}.",
+        }
+    return {"facts": machine(), "goals": goals}
 
 
 def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
@@ -675,10 +729,19 @@ def main() -> int:
     parser.add_argument(
         "--quick", action="store_true", help="small run that only shows it works"
     )
+    parser.add_argument(
+        "--check-model",
+        action="store_true",
+        help="compare the compressed model with the full one instead",
+    )
     args = parser.parse_args()
-    fetch_model(args.model_dir)
-    with tempfile.TemporaryDirectory() as work:
-        report = measure(args.model_dir, Path(work).resolve(), args.quick)
+    if args.check_model:
+        fetch(args.model_dir, SHA256)
+        report = check_model(args.model_dir)
+    else:
+        fetch(args.model_dir, (MODEL_FILE, "tokenizer.json"))
+        with tempfile.TemporaryDirectory() as work:
+            report = measure(args.model_dir, Path(work).resolve(), args.quick)
     print(markdown(report))
     if args.json:
         args.json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
