@@ -56,6 +56,7 @@ YAML = textwrap.dedent("""
               - {when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}
           - id: confirm
             goal: "Book it"
+            on_failure: b.unbooked
             gate: hard
             pipeline: book
             say_verbatim: "Booked for {{ slots.name }}."
@@ -65,6 +66,8 @@ YAML = textwrap.dedent("""
             say_verbatim: "Goodbye."
             terminal: true
             outcome: booked
+          - id: unbooked
+            terminal: true
     tools:
       - id: create_booking
         method: POST
@@ -85,10 +88,23 @@ ON_ENTER_YAML = YAML.replace(
 COMPENSABLE_YAML = YAML.replace("tier: irreversible", "tier: compensable")
 
 
+def _bare(yaml: str) -> str:
+    """The booking as a risky tool that lists no details to check."""
+    out = yaml.replace("tier: irreversible", "tier: compensable")
+    return _swap(out, "    requires: [name, date]\n", "")
+
+
+def _hear(rt: PlaybookRuntime, text: str) -> None:
+    rt.log.append(UtteranceEvent(role="user", text=text))
+
+
+
+
 def _rt(
     yaml: str = YAML, verdicts=(), http=None, **kw
 ) -> tuple[PlaybookRuntime, FakeHttp]:
     http = http or FakeHttp([(200, {"id": "x"})])
+    kw.setdefault("intercept_llm", _AllowLLM(allow=True))
     rt = PlaybookRuntime(
         Playbook.from_yaml(yaml),
         director_llm=SequencedLLM(list(verdicts) or [_IDLE]),
@@ -232,7 +248,10 @@ async def test_missing_detail_can_be_given_on_the_blocked_step() -> None:
 
     http = FakeHttp([(200, {})])
     rt = PlaybookRuntime(
-        Playbook.from_yaml(YAML), director_llm=Recording([given, _IDLE]), http=http
+        Playbook.from_yaml(YAML),
+        director_llm=Recording([given, _IDLE]),
+        http=http,
+        intercept_llm=_AllowLLM(allow=True),
     )
     await rt.start()
     _write(rt, "name", "Asha")
@@ -322,6 +341,7 @@ async def test_leaving_caller_is_let_go_and_the_unsent_tool_logged(how: str) -> 
         await rt.on_external(ExternalEvent(kind="silence", name="user_silence"))
     else:
         await rt._advance("b.confirm", "interrupt:goodbye", [])
+        await rt._quiesce()
     assert rt.state.ended and http.calls == []
     assert rt.state.outcome is None  # "booked" would be a lie
     assert not any("Booked" in m.text for m in rt.state.transcript)
@@ -337,7 +357,8 @@ async def test_detour_stays_until_its_tool_has_run() -> None:
         yaml,
         "tools:\n",
         "  x:\n    checkpoints:\n"
-        "      - {id: cancel, on_enter: [create_booking]}\ntools:\n",
+        "      - {id: cancel, on_enter: [create_booking], on_failure: b.unbooked}\n"
+        "tools:\n",
     )
     go = {"slots": {}, "advance": None, "interrupt": "cancel", "note": None}
     rt, http = _rt(yaml, [go, _IDLE, _IDLE])
@@ -362,7 +383,8 @@ async def test_same_key_for_two_people_is_named_and_confirmed() -> None:
             checkpoints:
               - {id: own, slots: {dob: {type: date}}}
               - {id: partner, entity: partner, slots: {dob: {type: date}}}
-              - {id: submit, on_enter: [file]}
+              - {id: submit, on_enter: [file], on_failure: k.sorry}
+              - {id: sorry}
         tools:
           - id: file
             method: POST
@@ -434,6 +456,7 @@ async def test_agent_reads_back_after_a_late_block_then_books() -> None:
         Playbook.from_yaml(YAML),
         talker_llm=Talk(),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
         settle_before_speak=True,
     )
@@ -459,6 +482,7 @@ async def test_agent_reports_a_held_terminal_line_once() -> None:
         Playbook.from_yaml(TERMINAL_YAML),
         talker_llm=Talk(),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=FakeHttp([(200, {})]),
     )
     await agent.runtime.start()
@@ -661,7 +685,7 @@ async def test_camping_detour_returns_when_its_budget_is_spent() -> None:
         "tools:\n",
         "  x:\n    checkpoints:\n"
         "      - {id: cancel, on_enter: [create_booking], turn_budget: 1}\ntools:\n",
-    )
+    ).replace("tier: irreversible", "tier: compensable")  # needs no on_failure
     rt, http = _rt(yaml, [{**_IDLE, "interrupt": "cancel"}, _IDLE])
     await rt.start()
     for text in ("cancel my old one", "never mind", "hello", "um", "for Friday"):
@@ -752,7 +776,7 @@ async def test_webhook_during_the_request_does_not_send_it_again(yaml: str) -> N
 
 async def test_denial_without_requires_keeps_its_script_and_its_note() -> None:
     """The step's own question is how the caller gets to settle it."""
-    yaml = _swap(ON_ENTER_YAML, "    requires: [name, date]\npipelines", "pipelines")
+    yaml = _bare(ON_ENTER_YAML)
     yaml = _swap(yaml, "[create_booking]\n", "[create_booking]\n        pipeline: n\n")
     yaml = _swap(
         yaml,
@@ -878,10 +902,8 @@ def test_requires_without_a_risky_tier_is_rejected(tier: str) -> None:
 
 
 def test_risky_tool_with_nothing_to_check_warns(caplog) -> None:
-    bare = YAML.replace("    requires: [name, date]\npipelines", "pipelines")
-    assert bare != YAML
     with caplog.at_level(logging.WARNING):
-        Playbook.from_yaml(bare)
+        Playbook.from_yaml(_bare(YAML))
     assert "create_booking" in caplog.text and "requires" in caplog.text
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -927,6 +949,7 @@ async def test_example_booking_is_not_sent_unconfirmed(status: str | None) -> No
     rt = PlaybookRuntime(
         Playbook.load("examples/playbooks/booking.yaml"),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     await rt.start()
@@ -1010,6 +1033,7 @@ async def test_yes_after_an_aborted_line_confirms_nothing() -> None:
         Playbook.from_yaml(YAML),
         talker_llm=Talk(),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     await agent.runtime.start()
@@ -1101,7 +1125,7 @@ async def test_webhook_during_the_model_check_does_not_send_twice(yaml: str) -> 
     class Slow:
         async def complete(self, messages, **kwargs):
             await rt.on_external(ExternalEvent(kind="webhook", name="x", payload={}))
-            return '{"allow": true}'
+            return await _AllowLLM(allow=True).complete(messages)
 
     yaml = _swap(
         _swap(yaml, "tools:\n", "tools:\n  - {id: n, url: 'https://api.test/n'}\n"),
@@ -1179,6 +1203,7 @@ async def test_yes_counts_only_if_the_question_was_heard(
         Playbook.from_yaml(YAML),
         talker_llm=SequencedLLM([]),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     rt = agent.runtime
@@ -1439,7 +1464,7 @@ async def test_caller_does_not_wait_for_an_unguarded_look_up() -> None:
 
 
 async def test_two_events_run_an_unguarded_tool_twice() -> None:
-    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _bare(YAML)
     http = _SlowHttp(delay=0.03)
     rt, _ = _rt(yaml, http=http)
     await rt.start()
@@ -1500,7 +1525,7 @@ async def test_goodbye_is_honoured_while_an_unrelated_webhook_runs() -> None:
     yaml = _swap(
         yaml,
         "tools:\n",
-        "tools:\n  - {id: n, url: 'https://api.test/n', tier: irreversible}\n",
+        "tools:\n  - {id: n, url: 'https://api.test/n', tier: compensable}\n",
     )
     http = _SlowHttp(delay=0.05)
     rt, _ = _rt(yaml, http=http)
@@ -1619,7 +1644,7 @@ async def test_booking_dropped_after_a_charge_is_not_announced() -> None:
 
 
 async def test_tool_is_checked_against_its_own_step_after_the_call_left() -> None:
-    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _bare(YAML)
     yaml = _swap(
         yaml, "tools:\n", "tools:\n  - {id: look, url: 'https://api.test/look'}\n"
     )
@@ -1658,7 +1683,7 @@ async def test_run_once_on_enter_tool_is_not_sent_by_two_steps_at_once() -> None
 
 
 async def test_webhook_delivered_twice_runs_a_run_once_tool_once() -> None:
-    yaml = _swap(YAML, "    requires: [name, date]\n", "    run_once: true\n")
+    yaml = _swap(_bare(YAML), "tier: comp", "run_once: true\n    tier: comp")
     http = _SlowHttp(delay=0.03)
     rt, _ = _rt(yaml, http=http)
     await rt.start()
@@ -1885,7 +1910,7 @@ async def test_retrying_a_run_once_charge_does_not_turn_it_into_a_success() -> N
 
 async def test_declined_charge_holds_back_a_tool_without_requires() -> None:
     http = _DeclinedHttp()
-    yaml = _swap(_CHARGE_ONCE_YAML, "    requires: [name, date]\n", "")
+    yaml = _bare(_CHARGE_ONCE_YAML)
     rt, _ = _rt(yaml, http=http)
     await rt.start()
     paid = ExternalEvent(kind="webhook", name="paid", payload={})
@@ -1903,6 +1928,7 @@ async def test_run_once_tool_that_worked_still_lets_the_pipeline_go_on() -> None
     paid = ExternalEvent(kind="webhook", name="paid", payload={})
     await rt.on_external(paid)
     _write(rt, "date", "2027-01-06")  # the same details would not be sent again
+    _hear(rt, "yes, book the 6th")
     await rt.on_external(paid.model_copy())
     assert http.sent == ["charge", "book", "book"]
 
@@ -1984,7 +2010,7 @@ async def test_slot_level_soft_gate_opts_out_of_the_read_back() -> None:
 
 
 @pytest.mark.parametrize(
-    "yaml", [COMPENSABLE_YAML, _swap(YAML, "    requires: [name, date]\n", "")]
+    "yaml", [COMPENSABLE_YAML, _bare(YAML)]
 )
 async def test_other_tools_do_not_add_a_read_back(yaml: str) -> None:
     rt, _ = _rt(yaml, [_said(name="Asha")])
@@ -2090,7 +2116,7 @@ async def test_auto_router_still_follows_the_matching_rule() -> None:
 
 async def test_other_risky_tool_on_the_collecting_step_is_not_refused() -> None:
     """The name is still to be read back for the booking, not for this one."""
-    code = "  - {id: code, url: 'https://api.test/code', tier: irreversible}\n"
+    code = "  - {id: code, url: 'https://api.test/code', tier: compensable}\n"
     verify = (
         "      - id: verify\n"
         "        slots: {name: {type: str, required: true}}\n"
@@ -2274,6 +2300,7 @@ async def test_soft_booking_step_reads_back_and_books() -> None:
         Playbook.from_yaml(yaml),
         talker_llm=Talk(),
         director_llm=Slow([noted]),
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     await agent.runtime.start()
@@ -2347,6 +2374,7 @@ async def test_yes_to_a_greeting_that_failed_confirms_nothing() -> None:
         Playbook.from_yaml(YAML),
         talker_llm=Down(),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=FakeHttp([]),
     )
     chunks = [c async for c in agent.greet()]
@@ -2355,7 +2383,7 @@ async def test_yes_to_a_greeting_that_failed_confirms_nothing() -> None:
 
 
 async def test_without_requires_a_date_still_needs_the_narrow_yes() -> None:
-    yaml = _swap(YAML, "    requires: [name, date]\n", "")
+    yaml = _bare(YAML)
     rt, _ = await _read_back(yaml, [_said("b.confirm")])
     await rt.on_user_text("haan ji")
     assert _status(rt, "date") == "provisional"

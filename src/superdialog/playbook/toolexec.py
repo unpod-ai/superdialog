@@ -308,6 +308,15 @@ def details_of(spec: ToolSpec, state: ConversationState) -> dict[str, Any] | Non
     return {k: s.value if (s := state.slots.get(k)) else None for k in spec.requires}
 
 
+def already_sent(spec: ToolSpec, state: ConversationState) -> bool:
+    """True when running irreversible ``spec`` now would send nothing."""
+    details = details_of(spec, state)
+    return details is not None and (
+        sent_key(spec.id, details) in state.sent
+        or (spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0)
+    )
+
+
 def skips(spec: ToolSpec, state: ConversationState) -> bool:
     """True when run_once/when policies mean ``spec`` would not run now."""
     if (

@@ -79,6 +79,16 @@ class ToolResultEvent(_Base):
     reused: bool = False
 
 
+class PermissionEvent(_Base):
+    """Whether the caller agreed to irreversible tools, sent with ``details``."""
+
+    type: Literal["permission"] = "permission"
+    tools: list[str]
+    details: dict[str, Any] = Field(default_factory=dict)  # storage key -> value
+    granted: bool
+    counted: bool = False  # a refusal that answered the question (see runtime)
+
+
 class EnvWriteEvent(_Base):
     type: Literal["env_write"] = "env_write"
     key: str
@@ -163,6 +173,7 @@ Event = Annotated[
         SteeringNoteEvent,
         ToolCallEvent,
         ToolResultEvent,
+        PermissionEvent,
         EnvWriteEvent,
         SessionStartEvent,
         ScratchpadEvent,

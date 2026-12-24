@@ -903,9 +903,29 @@ check at all for `reversible` or untiered ones. Neither tier may fire while
 a repair is in flight. Beyond that, a `compensable` tool needs the
 checkpoint's required slots to meet the same per-slot gate the Director
 uses to advance; an `irreversible` one needs every required slot
-*confirmed*, plus - when the host passes
-`PlaybookAgent(intercept_llm=...)` - a single fast classifier call that
-fails **closed**.
+*confirmed* and the caller's go-ahead for it.
+
+**The go-ahead.** A caller who agrees to a date has not asked to book. Right
+before an `irreversible` tool is sent, a model judges three things: does the
+caller's last turn answer a request for permission to do this, do they agree,
+and do they change anything or ask to wait? Anything but yes, yes, no sends
+nothing, and so does an error. It is the Director's model unless the host
+passes a faster one as `PlaybookAgent(intercept_llm=...)`; expect one more model
+call on the turn that books.
+
+- The Talker is told to read the details back and end with a question such as
+  "Shall I book it?". A "yes" to anything else neither books nor confirms.
+- One go-ahead covers one attempt with exactly those details. A changed detail,
+  or a retry after a refusal by the API, needs a new one. Retries inside one
+  pipeline run do not.
+- After two answers that were not a go-ahead the step takes `on_failure`.
+  Side questions and corrections do not count.
+- A webhook, a silence or a supervisor cannot ask: they need a go-ahead given
+  earlier in the call.
+- Loading fails if an `irreversible` tool has no `requires`, or a step that runs
+  one has no `on_failure`. That step also has to cover "nothing was booked":
+  `slots.error_context` contains `result unknown` only when a pipeline's request
+  may have gone through (see `examples/playbooks/booking.yaml`).
 
 **List what a risky tool needs in `requires`.** The checkpoint's required
 slots are those of the step *running* the tool, and a booking step usually

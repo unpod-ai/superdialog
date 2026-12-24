@@ -824,15 +824,32 @@ class Playbook(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _check_webhook_details(self) -> "Playbook":
-        """A webhook cannot ask the caller, so its tool needs the details agreed
-        to earlier. If no step runs that tool, the author has to say how."""
+    def _check_irreversible_tools(self) -> "Playbook":
+        """What an irreversible tool needs to be asked about and to fail well.
+
+        A webhook cannot ask the caller, so its tool needs the details agreed to
+        earlier. If no step runs that tool, the author has to say how."""
         in_steps = {
             t.id
             for j in self.journeys.values()
             for cp in j.checkpoints
             for t in self.step_tools(cp)
         }
+        for t in self.tools:
+            if t.tier == "irreversible" and not t.requires:
+                raise ValueError(
+                    f"tool {t.id!r} is irreversible: list the details the caller "
+                    "has to agree to in `requires`"
+                )
+        for jid, j in self.journeys.items():
+            for cp in j.checkpoints:
+                for t in self.step_tools(cp):
+                    if t.tier == "irreversible" and not cp.on_failure:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r}: set "
+                            "`on_failure` to the step that says it was not done, or "
+                            "could not be confirmed"
+                        )
         for h in self.handlers:
             for tool in (self.tool(s.tool) for s in self.pipeline(h.pipeline).steps):
                 if tool.tier != "irreversible":

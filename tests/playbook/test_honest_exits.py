@@ -10,6 +10,7 @@ from superdialog.playbook.agent import PlaybookAgent
 from superdialog.playbook.events import DegradedEvent
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.render import render_view
+from tests.playbook.test_intercept import _AllowLLM
 from tests.playbook.test_replay import SequencedLLM
 from tests.playbook.test_send_once import PAID, Http, _booking, _with_failure_step
 from tests.playbook.test_tool_requires import (
@@ -18,12 +19,16 @@ from tests.playbook.test_tool_requires import (
     TERMINAL_YAML,
     YAML,
     _blocked_on_date,
+    _hear,
     _rt,
     _swap,
     _write,
 )
 
 BUDGET = ("        gate: hard\n", "        gate: hard\n        turn_budget: 1\n")
+
+
+TALKS = ("id: unbooked\n        terminal: true\n", "id: unbooked\n")
 
 
 def _said(rt) -> str:
@@ -74,7 +79,7 @@ async def test_terminal_step_does_not_announce_a_failed_booking(
 
 
 async def test_two_failing_terminal_steps_do_not_loop_forever() -> None:
-    yaml = _swap(_with_failure_step(TERMINAL_YAML), "b.sorry", "b.confirm")
+    yaml = _swap(_with_failure_step(TERMINAL_YAML), "b.unbooked", "b.confirm")
     rt, http = await _booking(yaml, Http(504))
     assert http.sent == ["book"]
 
@@ -84,6 +89,8 @@ async def test_two_failing_terminal_steps_do_not_loop_forever() -> None:
 async def test_talker_does_not_read_the_success_script_after_a_failure(
     yaml: str, answer: int, claim: str
 ) -> None:
+    yaml = _swap(yaml, *TALKS)  # the `on_failure` step
+
     class Talk:
         async def stream(self, messages, **kwargs):
             assert claim in messages[0]["content"]
@@ -93,6 +100,7 @@ async def test_talker_does_not_read_the_success_script_after_a_failure(
         Playbook.from_yaml(yaml),
         talker_llm=Talk(),
         director_llm=SequencedLLM([_IDLE]),
+        intercept_llm=_AllowLLM(allow=True),
         http=Http(answer),
     )
     rt = agent.runtime
@@ -148,15 +156,17 @@ async def test_a_charge_that_went_through_is_not_denied() -> None:
 
 
 async def test_a_webhook_can_still_make_the_booking_that_failed() -> None:
-    rt, http = await _booking(YAML, Http(409))
+    rt, http = await _booking(_swap(YAML, *TALKS), Http(409))
     assert "NOT done" in _prompt(rt)
+    _hear(rt, "please try again")
     await rt.on_external(PAID)
     assert http.sent == ["book", "book"] and "NOT done" not in _prompt(rt)
 
 
 async def test_an_unknown_booking_is_remembered_after_another_one_failed() -> None:
-    rt, http = await _booking(YAML, Http(504, 409))
+    rt, http = await _booking(_swap(YAML, *TALKS), Http(504, 409))
     _write(rt, "date", "2027-01-06")
+    _hear(rt, "yes, the 6th then")
     await rt.on_external(PAID)
     assert http.sent == ["book", "book"]
     assert "(name: Asha, date: 2027-01-05) was sent but could not" in _prompt(rt)
@@ -184,28 +194,22 @@ async def test_auto_step_does_not_move_on_after_a_failed_booking(
     assert rt.state.outcome == ("unconfirmed" if on_failure else None)
 
 
-async def test_terminal_step_without_requires_does_not_claim_an_unknown_booking() -> (
-    None
-):
-    yaml = _swap(TERMINAL_YAML, "    requires: [name, date]\n", "")
-    rt, _ = await _booking(_with_failure_step(yaml), Http(TimeoutError()))
-    assert rt.state.outcome == "unconfirmed" and "Booked" not in _said(rt)
-
-
 @pytest.mark.parametrize("answer", [409, 504])
 async def test_a_failure_route_back_to_the_booking_ends_the_call(answer: int) -> None:
-    yaml = _swap(
-        TERMINAL_YAML, "gate: hard\n", "gate: hard\n        on_failure: b.collect\n"
-    )
+    yaml = _swap(TERMINAL_YAML, "on_failure: b.unbooked\n", "on_failure: b.collect\n")
     yaml = _swap(
         yaml,
         '{when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}',
         '{when: "slots.name and slots.date", judge: expr, to: b.confirm}',
     )
     rt, http = await _booking(yaml, Http(*[answer] * 9))
+    rt._intercept_llm = _AllowLLM(allow=False)
     await rt.on_user_text("so?")
-    assert rt.state.ended and rt.state.outcome is None
-    assert len(http.sent) == (1 if answer == 504 else 2)
+    assert http.sent == ["book"]
+    if answer == 504:
+        assert rt.state.ended and rt.state.outcome is None
+    else:  # may be tried again, once the caller says so
+        assert "Shall I book it?" in _prompt(rt)
     assert not any(
         isinstance(e, DegradedEvent) and "exhaustion" in e.detail for e in rt.log.events
     )
