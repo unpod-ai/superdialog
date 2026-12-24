@@ -1135,7 +1135,7 @@ class PlaybookRuntime:
                 return True
             self._finish(cp, pass_through)
             return False
-        if cp.on_failure and any(
+        if self._may_fail(cp) and any(
             t in self.state.unsure_tools and t in self.state.tools_called
             for t in cp.on_enter
         ):
@@ -1192,8 +1192,10 @@ class PlaybookRuntime:
             await self._apply_with_entry(decision.events, pass_through)
             return True
         if cp.auto and undone_tools(self._pb, self.state):
-            if cp.on_failure:
-                await self._advance(cp.on_failure, "on_failure", pass_through)
+            if self._must_wait():
+                return False
+            if self._must_fail(cp):
+                await self._advance(cp.on_failure or "", "on_failure", pass_through)
                 return True
             self._finish(cp, pass_through)
             return False
@@ -1634,9 +1636,13 @@ class PlaybookRuntime:
         return any(t.requires or t.tier == "irreversible" for t in tools)
 
     def _must_fail(self, cp: Checkpoint) -> bool:
-        """The terminal step ``cp`` did not do its job and has ``on_failure``.
-        Taken once per caller turn, or a route back here would never end."""
-        if not cp.on_failure or not undone_tools(self._pb, self.state):
+        """Step ``cp`` did not do its job and can say so in ``on_failure``."""
+        return bool(undone_tools(self._pb, self.state)) and self._may_fail(cp)
+
+    def _may_fail(self, cp: Checkpoint) -> bool:
+        """``cp.on_failure`` can be taken: once per caller turn, or a route back
+        here would never end."""
+        if not cp.on_failure:
             return False
         for e in reversed(self.log.events):
             if isinstance(e, UtteranceEvent) and e.role == "user":

@@ -215,3 +215,52 @@ async def test_a_failed_compensable_tool_leaves_the_goodbye_alone() -> None:
     yaml = _swap(TERMINAL_YAML, "tier: irreversible", "tier: compensable")
     rt, _ = await _booking(yaml, Http(500))
     assert rt.state.outcome == "booked" and "Booked for Asha." in _said(rt)
+
+
+BACK = '{when: "slots.name and slots.date", judge: expr, to: b.confirm}'
+
+
+@pytest.mark.parametrize(
+    "auto, answer, sent", [(True, 409, 2), (True, 504, 1), (False, 504, 1)]
+)
+async def test_on_failure_and_its_way_back_do_not_loop(
+    auto: bool, answer: int, sent: int
+) -> None:
+    more = "        on_failure: b.collect\n" + "        auto: true\n" * auto
+    yaml = _swap(ON_ENTER_YAML, "        gate: hard\n", "        gate: hard\n" + more)
+    yaml = _swap(
+        yaml,
+        '{when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}',
+        BACK,
+    )
+    rt, http = await _booking(yaml, Http(*[answer] * 9))
+    assert len(http.sent) == sent and rt.state.ended == auto
+    assert not any(
+        isinstance(e, DegradedEvent) and "exhaustion" in e.detail for e in rt.log.events
+    )
+
+
+async def test_a_booking_made_on_an_earlier_visit_is_not_denied() -> None:
+    check = "{id: check, method: GET, url: 'https://api.test/check'}"
+    yaml = _then("[{tool: check}, {tool: create_booking}]", check)
+    yaml = _swap(yaml, '"pipeline.ok"', '"pipeline.ok and slots.done"')
+    rt, http = await _booking(yaml, Http(200, 200, 500))
+    await rt._advance("b.collect", "llm:0", [])
+    await rt.redirect("b.confirm", "back")
+    assert http.sent == ["check", "book", "check"]
+    assert "NOT done" not in _prompt(rt)
+
+
+@pytest.mark.parametrize("tier, ends", [("irreversible", True), ("compensable", False)])
+async def test_spent_budget_with_an_unsent_tool(tier: str, ends: bool) -> None:
+    yaml = _swap(YAML, "tier: irreversible", f"tier: {tier}")
+    yaml = _swap(yaml, "        gate: hard\n", "        turn_budget: 1\n")
+    http = Http()
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    await rt.redirect("b.confirm", "go")
+    for _ in range(4):
+        await rt.on_user_text("hmm")
+    assert http.sent == [] and rt.state.ended
+    assert rt.state.outcome == (None if ends else "booked")
