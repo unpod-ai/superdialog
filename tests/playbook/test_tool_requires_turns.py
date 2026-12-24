@@ -31,6 +31,7 @@ from superdialog.playbook.runtime import PlaybookRuntime
 from superdialog.playbook.supervisor import Supervisor, SupervisorDecision
 from superdialog.playbook.talker import RECOVERY_LINE
 from tests.playbook.test_tool_requires import (
+    HANDLER_ONLY,
     ON_ENTER_YAML,
     YAML,
     _plain,
@@ -1442,6 +1443,113 @@ async def test_two_webhooks_at_once_book_once() -> None:
         await anyio.sleep(0.01)
         tg.start_soon(agent.runtime.on_external, paid)
     assert len(http.sent) == 1
+
+
+_PAID = ExternalEvent(kind="webhook", name="paid", payload={})
+_ONLY_PAID = _swap(
+    HANDLER_ONLY, "name: {type: str, required: true", "name: {type: str, gate: hard"
+)
+
+
+async def _paid_while_judging(
+    yaml: str, line: str, http: _Http | None = None, delay: float = 0.1
+) -> tuple[PlaybookAgent, _Http]:
+    """The webhook lands while ``line``, the answer to a read-back, is judged."""
+    said = {"yes": _said("b.confirm"), "no, the 6th": _said(date="2027-01-06")}
+    said["book it"] = said["yes"]
+    slow = {"yes": delay, "no": delay, "no, the 6th": delay, "thanks": 0.3}
+    agent, http = await _agent(yaml, said, slow, http, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY, "provisional")
+    await rt.on_user_text("book it")  # now the engine asks for a "yes"
+    _speak(rt, "Asha, 5 January, right?")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, line)
+        await anyio.sleep(0.02)
+        tg.start_soon(rt.on_external, _PAID)
+        await anyio.sleep(0.02)
+        if http.during:
+            tg.start_soon(rt.on_user_text, "thanks")
+    return agent, http
+
+
+@pytest.mark.parametrize(
+    "line, sent", [("yes", [("book", _DAY)]), ("no", []), ("no, the 6th", [])]
+)
+async def test_webhook_waits_for_the_yes_being_judged(line: str, sent: list) -> None:
+    agent, http = await _paid_while_judging(_ONLY_PAID, line)
+    assert http.sent == sent
+    logged = [e.detail for e in agent.runtime.log.events if e.type == "degraded"]
+    assert any("still need confirmation" in d for d in logged) is (not sent)
+
+
+class _Instant(_Http):
+    """Answers before anyone else gets a turn."""
+
+    async def __call__(self, *, url: str, body=None, **kwargs):
+        self.sent.append((url.rsplit("/", 1)[1], (body or {}).get("date")))
+        return 200, {"id": "x"}
+
+
+_CHARGE = "  - {id: charge, method: POST, url: 'https://api.test/charge'%s}\n"
+
+
+def _charged(extra: str) -> str:
+    yaml = _swap(YAML, "tools:\n", "tools:\n" + _CHARGE % extra)
+    return _swap(yaml, "[{tool: create", "[{tool: charge}, {tool: create")
+
+
+@pytest.mark.parametrize("http", [_Http, _Instant])
+@pytest.mark.parametrize(
+    "yaml",
+    [
+        YAML,
+        ON_ENTER_YAML,
+        _LOOK_FIRST,
+        _LOOK_ON_ENTER,
+        # the look-up runs before the booking is marked as being sent
+        _swap(
+            _swap(YAML, "tools:\n", _LOOK_TOOL),
+            "        pipeline: book\n",
+            "        on_enter: [look]\n        pipeline: book\n",
+        ),
+        _charged(", tier: irreversible, run_once: true"),
+    ],
+    ids=["pipeline", "on_enter", "look", "look_enter", "look_apart", "charge_once"],
+)
+async def test_webhook_leaves_the_booking_to_the_step(yaml: str, http: type) -> None:
+    """The "yes" being judged has the step send it: waiting would send it twice."""
+    _, sent = await _paid_while_judging(yaml, "yes", http(delay=0.05))
+    names = [name for name, _ in sent.sent]
+    assert names.count("book") == 1 and names.count("charge") <= 1
+
+
+@pytest.mark.parametrize("tier", ["", ", tier: irreversible"])
+async def test_webhook_does_not_charge_again_beside_the_step(tier: str) -> None:
+    """Its own text message waits for the date, but the step sends the charge."""
+    sms = "  - {id: sms, method: POST, url: 'https://api.test/sms', "
+    sms += "tier: irreversible, requires: [date]}\n"
+    yaml = _swap(_charged(tier), "tools:\n", "tools:\n" + sms)
+    own = "  - {id: own, steps: [{tool: charge}, {tool: sms}]}\nhandlers:\n"
+    yaml = _swap(yaml, "handlers:\n", own)
+    yaml = _swap(yaml, "webhook.paid, pipeline: book", "webhook.paid, pipeline: own")
+    _, http = await _paid_while_judging(yaml, "yes", _Instant())
+    assert [name for name, _ in http.sent] == ["charge", "book"]
+
+
+async def test_webhook_books_once_though_the_caller_goes_on() -> None:
+    async def nothing() -> None: ...
+
+    http = _Http(delay=0.05, during={"book": nothing})
+    _, http = await _paid_while_judging(_ONLY_PAID, "yes", http)
+    assert http.sent == [("book", _DAY)]
+
+
+async def test_webhook_gives_up_on_a_verdict_that_does_not_come(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_mod, "_JUDGE_WAIT_S", 0.05)
+    _, http = await _paid_while_judging(_ONLY_PAID, "yes", delay=0.3)
+    assert http.sent == []
 
 
 @pytest.mark.parametrize("once", ["", "    run_once: true\n"])

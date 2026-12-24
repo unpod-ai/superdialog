@@ -966,6 +966,11 @@ tool, so it holds wherever the tool runs:
   there, but anything but a "yes" said while it runs leaves its tool unsent, even
   a "thanks". A webhook goes by the details, after waiting up to 3 seconds for
   the verdict on what the caller just said: "stop" alone does not hold it back.
+  If a detail is not settled, the event is refused, logged and not tried again.
+  When no step sends any of the webhook's requests, it first waits as long for a
+  "yes" that is being judged; otherwise the step sends them after that "yes". So
+  give `on_external` more than 3 seconds, and set `run_once: true` on a booking
+  that both a step and a webhook can send.
 - Pass the caller's next line on as soon as you have it. Closing a reply that was
   cut off (`aclose()`) no longer waits for the step in a playbook with
   `requires`: the run goes on in the background, so do not tear down the event

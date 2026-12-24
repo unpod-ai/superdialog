@@ -693,6 +693,19 @@ class PlaybookRuntime:
         finally:
             self._listening = [h for h in self._listening if h is not heard]
 
+    async def _details_agreed(self, tools: list[ToolSpec]) -> None:
+        """Let a webhook wait for the "yes" being judged that settles its details:
+        refused, the event would be lost. Not when a step sends one of its
+        requests: that step acts on the "yes", and both would send it."""
+        effects = {t.id for t in tools if t.effective_tier != "reversible"}
+        if not any(t.requires for t in tools) or effects & self._pb.tools_in_steps():
+            return
+        with anyio.move_on_after(_JUDGE_WAIT_S):
+            while self._judging and any(
+                unmet_requires(self._pb, tool, self.state) for tool in tools
+            ):
+                await next(iter(self._judging.values())).wait()
+
     async def _caller_heard(self, tool: ToolSpec) -> None:
         """Let what the caller just said be judged before a webhook sends
         ``tool``: refused, the event would be lost."""
@@ -1278,6 +1291,7 @@ class PlaybookRuntime:
         # loudly. Only ``requires`` applies, the running step is unrelated.
         steps = self._pb.pipeline(handler.pipeline).steps
         tools = [self._pb.tool(step.tool) for step in steps]
+        await self._details_agreed(tools)
         await self._run_once_landed(*tools)
         if self._must_not_rerun(handler.pipeline):
             for tool in tools:
