@@ -210,7 +210,8 @@ Per step:
   routed with `then:` can be pushed to its *list neighbour*, which is not
   where its happy path goes; and only the journey's last step is exempt,
   having no successor (reached by a `resume: true` interrupt, it returns to
-  the interrupted step instead, with rule `resume`). Graduate to the full format and declare
+  the interrupted step instead, with rule `resume`). A step whose tool with
+  `requires` has not gone through ends the call instead. Graduate to the full format and declare
   `on_failure` when the list neighbour is the wrong place to land.
 - `kb` (optional) - whether this step's Talker prompt carries the (large)
   `facts.knowledge_base`. Unset = legacy heuristic (the step's `say`
@@ -854,8 +855,9 @@ call can never livelock on a gate the Director cannot satisfy; the price
 is that the forced target is list order, not the step's own `then:`
 routing. Only the journey's last checkpoint is exempt, having no
 successor; if a `resume: true` interrupt led there, the call returns to the
-interrupted step instead, with rule `resume`. Declare `on_failure` wherever the successor is the wrong place
-to land.
+interrupted step instead, with rule `resume`. A step whose tool with
+`requires` was not sent, or whose `irreversible` tool failed, ends the call
+instead. Declare `on_failure` wherever the successor is the wrong place to land.
 
 ### Reversibility: tool tiers, rewind, compensation
 
@@ -987,10 +989,12 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- A step whose tool failed, or may have, does not speak its `say_verbatim` or
-  set its `outcome`. A failed pipeline goes to `on_failure`, and so does a
-  failed `on_enter` tool of a terminal step. Elsewhere, route on the
-  `on_enter` tool's result.
+- A step whose `irreversible` tool failed, or may have, does not speak its
+  `say_verbatim`, set its `outcome` or, with `auto`, move on. A failed pipeline
+  goes to `on_failure`, and so does a terminal step whose tool failed or could
+  not be sent (once per caller turn). Elsewhere, route on the `on_enter`
+  tool's result. `failed: continue` in a pipeline says the failure is fine: the
+  step then counts as done.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open. Give the collecting step before it an `on_failure`
   too: its turn budget otherwise moves the call into the booking step, which
