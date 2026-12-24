@@ -225,21 +225,18 @@ async def test_a_failed_compensable_tool_leaves_the_goodbye_alone() -> None:
 BACK = '{when: "slots.name and slots.date", judge: expr, to: b.confirm}'
 
 
-@pytest.mark.parametrize(
-    "auto, answer, sent", [(True, 409, 2), (True, 504, 1), (False, 504, 1)]
-)
-async def test_on_failure_and_its_way_back_do_not_loop(
-    auto: bool, answer: int, sent: int
-) -> None:
-    more = "        on_failure: b.collect\n" + "        auto: true\n" * auto
-    yaml = _swap(ON_ENTER_YAML, "        gate: hard\n", "        gate: hard\n" + more)
+@pytest.mark.parametrize("auto, answer", [(True, 409), (True, 504), (False, 504)])
+async def test_on_failure_and_its_way_back_do_not_loop(auto: bool, answer: int) -> None:
+    more = "on_failure: b.collect\n" + "        auto: true\n" * auto
+    yaml = _swap(ON_ENTER_YAML, "on_failure: b.unbooked\n", more)
     yaml = _swap(
         yaml,
         '{when: "agrees", judge: llm, to: b.confirm, requires: [name, date]}',
         BACK,
     )
     rt, http = await _booking(yaml, Http(*[answer] * 9))
-    assert len(http.sent) == sent and rt.state.ended == auto
+    assert http.sent == ["book"]
+    assert rt.state.ended == (auto and answer == 504)  # a 409 may be tried again
     assert not any(
         isinstance(e, DegradedEvent) and "exhaustion" in e.detail for e in rt.log.events
     )
@@ -260,6 +257,8 @@ async def test_a_booking_made_on_an_earlier_visit_is_not_denied() -> None:
 async def test_spent_budget_with_an_unsent_tool(tier: str, ends: bool) -> None:
     yaml = _swap(YAML, "tier: irreversible", f"tier: {tier}")
     yaml = _swap(yaml, "        gate: hard\n", "        turn_budget: 1\n")
+    if not ends:
+        yaml = _swap(yaml, "        on_failure: b.unbooked\n", "")
     http = Http()
     rt, _ = _rt(yaml, http=http)
     await rt.start()
