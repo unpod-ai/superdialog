@@ -15,10 +15,14 @@ vector, search the index, and read the text of the best 4 passages from SQLite. 
 asyncio event loop sends the questions to a few worker threads. The same loop runs a
 20 ms timer that stands in for audio, so its lateness shows what callers would hear.
 
-Prints a Markdown report. Exits with 1 when a goal is missed:
+Prints a Markdown report. Exits with 1 when a goal or check is missed:
 
   speed  at least 99% of lookups finish in under 50 ms, with 20 asked at once
   audio  the timer's 99th percentile is at most 5 ms later than with no lookups
+  index  it agrees with an exact scan on at least 98% of the top 10
+  model  at least 80% of the questions find their own passage first
+
+The last check only finds a model that is broken on this processor.
 
 Usage:
     uv run scripts/bench_memory.py [--quick] [--model-dir DIR] [--json FILE]
@@ -66,10 +70,15 @@ SHA256 = {
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
     ),
 }
+# Only cgroup version 2 has this file. An older system shows "no limit found".
+CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
 DIM = 384
 BEST = 4
 SPEED_GOAL_MS = 50.0
 AUDIO_GOAL_MS = 5.0
+INDEX_GOAL = 0.98
+MODEL_GOAL = 0.8
+LOOKUPS = 2_000  # in the main run, each with its own vector
 TICK_S = 0.02
 TIME_LIMIT_S = 0.5
 COLUMNS = ("wait", "embed", "search", "total")
@@ -172,10 +181,18 @@ SHORT_REPLIES = ("haan", "जी हाँ", "and on Sunday?")
 
 @dataclass
 class Samples:
-    """Times from one or more runs, in milliseconds."""
+    """Times from one or more runs, in milliseconds, and the process at the end."""
 
     rows: list[tuple[float, float, float, float]] = field(default_factory=list)
     late: list[float] = field(default_factory=list)
+    resident_mb: int = 0
+    process_threads: int = 0
+
+    def read_process(self) -> None:
+        """Note the RAM and threads in use. Call it before the workers end."""
+        process = psutil.Process()
+        self.resident_mb = round(process.memory_info().rss / 1e6)
+        self.process_threads = process.num_threads()
 
 
 class Embedder:
@@ -271,15 +288,15 @@ def make_questions() -> list[str]:
     return mixed
 
 
-def right_answers(embedder: Embedder) -> str:
-    """Check the model on this processor: does each question find its passage?"""
+def right_answers(embedder: Embedder) -> float:
+    """Return the share of the questions that find their own passage first."""
     passages = np.vstack([embedder.embed(f"passage: {fact[0]}") for fact in FACTS])
     right = [
         int((embedder.embed(f"query: {question}") @ passages.T).argmax()) == number
         for number, fact in enumerate(FACTS)
         for question in fact[1:]
     ]
-    return f"{sum(right)} of {len(right)}"
+    return sum(right) / len(right)
 
 
 def made_up_vectors(
@@ -345,23 +362,30 @@ async def idle(seconds: float) -> Samples:
     timer = asyncio.create_task(audio_timer(samples.late))
     await asyncio.sleep(seconds)
     timer.cancel()
+    samples.read_process()
     return samples
 
 
 class Bench:
-    """Sends bursts of questions to the memories and times each lookup."""
+    """Sends bursts of questions to the memories and times each lookup.
 
-    def __init__(self, embedder: Embedder) -> None:
+    There are too few real questions to search for: the processor would still have
+    the answers in its cache. So a lookup embeds a real question, for the cost of it,
+    and then searches for the next of ``vectors``.
+    """
+
+    def __init__(self, embedder: Embedder, vectors: np.ndarray) -> None:
         self._embedder = embedder
         self._questions = itertools.cycle(make_questions())
+        self._vectors = itertools.cycle(vectors[:, None])
         self._gaps = np.random.default_rng(1)
 
     def _work(
-        self, asked: float, question: str, memory: OpenMemory
+        self, asked: float, question: str, vector: np.ndarray, memory: OpenMemory
     ) -> tuple[float, float, float]:
         """Do one lookup on a worker thread."""
         started = time.perf_counter()
-        vector = self._embedder.embed(f"query: {question}")
+        self._embedder.embed(f"query: {question}")
         embedded = time.perf_counter()
         memory.lookup(vector)
         done = time.perf_counter()
@@ -371,8 +395,9 @@ class Bench:
         self, pool: ThreadPoolExecutor, asked: float, memory: OpenMemory
     ) -> tuple[float, float, float, float]:
         """Wait for one lookup, as an agent would. A timeout has no parts."""
+        question, vector = next(self._questions), next(self._vectors)
         job = asyncio.get_running_loop().run_in_executor(
-            pool, self._work, asked, next(self._questions), memory
+            pool, self._work, asked, question, vector, memory
         )
         try:
             parts = await asyncio.wait_for(job, TIME_LIMIT_S)
@@ -397,22 +422,16 @@ class Bench:
                 )
             )
         timer.cancel()
+        samples.read_process()
         return samples
 
     def run(
-        self,
-        memories: list[OpenMemory],
-        bursts: int,
-        at: int = 20,
-        threads: int = 4,
-        warm: bool = True,
+        self, memories: list[OpenMemory], bursts: int, at: int = 20, threads: int = 4
     ) -> Samples:
         """Send ``bursts`` bursts of ``at`` questions to ``threads`` threads."""
         with ThreadPoolExecutor(
             threads, initializer=faiss.omp_set_num_threads, initargs=(1,)
         ) as pool:
-            if warm:
-                asyncio.run(self._bursts(pool, memories, 5, at))
             return asyncio.run(self._bursts(pool, memories, bursts, at))
 
 
@@ -431,7 +450,7 @@ def only_cpus(count: int) -> Iterator[None]:
 
 
 def drop_from_ram(folder: Path) -> bool:
-    """Ask the system to forget the folder's files, which must not be open."""
+    """Ask the system to forget the folder's files. It keeps those mapped into RAM."""
     if sys.platform != "linux":
         return False
     for path in folder.iterdir():
@@ -455,15 +474,14 @@ def summary(
     name: str, samples: Samples, at: int = 0, threads: int = 0
 ) -> dict[str, Any]:
     """Return one row of the report."""
-    process = psutil.Process()
     row: dict[str, Any] = {
         "run": name,
         "threads": threads,
         "at_once": at,
         "lookups": len(samples.rows),
         "audio_late_ms": [percentile(samples.late, share) for share in (50, 99)],
-        "resident_mb": round(process.memory_info().rss / 1e6),
-        "process_threads": process.num_threads(),
+        "resident_mb": samples.resident_mb,
+        "process_threads": samples.process_threads,
     }
     if samples.rows:
         times = np.array(samples.rows)
@@ -483,56 +501,83 @@ def processor() -> str:
     return names[0] if names else platform.machine()
 
 
-def markdown(report: dict[str, Any]) -> str:
-    """Return the report as Markdown. Pairs are typical / 99th percentile."""
-    lines = [f"*   **{name}:** {value}" for name, value in report["facts"].items()]
+def cpu_limit() -> str:
+    """Return the container's CPU limit, which the CPU count does not show."""
+    if not CPU_MAX.exists():
+        return "no limit found"
+    quota, period = CPU_MAX.read_text().split()
+    if quota == "max":
+        return "no limit found"
+    return f"limited to {int(quota) / int(period):g} CPUs"
+
+
+def machine() -> dict[str, str]:
+    """Return what the results depend on, for the report."""
+    return {
+        "Processor": f"{processor()}, {platform.machine()}, {os.cpu_count()} CPUs, "
+        f"{cpu_limit()}",
+        "System": f"{platform.system()} {platform.release()}",
+        "Versions": f"Python {platform.python_version()}, FAISS "
+        f"{faiss.__version__}, ONNX Runtime {ort.__version__}",
+    }
+
+
+def table(runs: list[dict[str, Any]]) -> list[str]:
+    """Return the runs as Markdown lines. Pairs are typical / 99th percentile."""
     head = ("Run", "Threads", "At once", "Lookups")
     head += (*(name.capitalize() for name in COLUMNS), "Over 0.5 s")
     head += ("Audio late", "RAM MB", "All threads")
-    lines += [
+    lines = [
         "",
         "Times are in ms, typical / 99th percentile. Search includes reading the text.",
+        "Wait, embed and search leave out lookups over 0.5 s. The total has them all.",
         "RAM is for the whole process, with the model and leftovers of the test data.",
         "",
     ]
     lines += [f"| {' | '.join(head)} |", "|---" * len(head) + "|"]
-    for row in report["runs"]:
+    for row in runs:
         pairs = [row.get(f"{name}_ms") for name in (*COLUMNS, "audio_late")]
         *times, late = [f"{p[0]:.1f} / {p[1]:.1f}" if p else "" for p in pairs]
         cells = [row["run"], row["threads"], row["at_once"], row["lookups"], *times]
         cells += [row.get("timed_out", ""), late, row["resident_mb"]]
         cells += [row["process_threads"]]
         lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
-    lines += ["", f"*   {report['note']}"]
+    return lines
+
+
+def markdown(report: dict[str, Any]) -> str:
+    """Return the report as Markdown."""
+    lines = [f"*   **{name}:** {value}" for name, value in report["facts"].items()]
+    lines += [*table(report["runs"]), "", f"*   {report['note']}"]
     for name, goal in report["goals"].items():
         result = "met" if goal["met"] else "MISSED"
         lines.append(f"*   **{name}: {result}.** {goal['measured']}")
     return "\n".join(lines)
 
 
-def first_lookups(
-    bench: Bench, folders: list[Path]
-) -> tuple[list[OpenMemory], Samples, int]:
+def first_lookups(bench: Bench, folders: list[Path]) -> tuple[Samples, int]:
     """Open each folder after dropping it from RAM, and ask 20 questions at once.
 
-    Returns the open memories, the times, and how often a lookup waited for the disk.
-    There are no times where the system cannot drop files.
+    Returns the times, and how often a lookup waited for the disk. There are no times
+    where the system cannot drop files.
     """
-    memories, samples, reads = [], Samples(), 0
+    samples, reads = Samples(), 0
     for folder in folders:
-        dropped = drop_from_ram(folder)
-        memories.append(OpenMemory(folder))
-        if dropped:
-            before = disk_reads()
-            cold = bench.run(memories[-1:], 1, warm=False)
-            reads += disk_reads() - before
-            samples.rows += cold.rows
-            samples.late += cold.late
-    return memories, samples, reads
+        if not drop_from_ram(folder):
+            break
+        memory = OpenMemory(folder)
+        before = disk_reads()
+        cold = bench.run([memory], 1)
+        reads += disk_reads() - before
+        cold.rows, cold.late = samples.rows + cold.rows, samples.late + cold.late
+        samples = cold
+    return samples, reads
 
 
-def judge(quiet: dict[str, Any], busy: dict[str, Any]) -> dict[str, Any]:
-    """Compare the main run with the two goals."""
+def judge(
+    quiet: dict[str, Any], busy: dict[str, Any], same: float, right: float
+) -> dict[str, Any]:
+    """Compare the main run with its goals, and check that the answers are right."""
     slowest = busy["total_ms"][1]
     later = round(busy["audio_late_ms"][1] - quiet["audio_late_ms"][1], 2)
     return {
@@ -545,6 +590,16 @@ def judge(quiet: dict[str, Any], busy: dict[str, Any]) -> dict[str, Any]:
             "met": later <= AUDIO_GOAL_MS,
             "measured": f"The 99th percentile is {later} ms later than with no "
             f"lookups. The goal is at most {AUDIO_GOAL_MS:.0f} ms.",
+        },
+        "Index check": {
+            "met": same >= INDEX_GOAL,
+            "measured": f"The index agrees with an exact scan on {same:.1%} of the "
+            f"top 10. It must be at least {INDEX_GOAL:.0%}.",
+        },
+        "Model check": {
+            "met": right >= MODEL_GOAL,
+            "measured": f"{right:.0%} of the questions find their own passage first "
+            f"among {len(FACTS)}. It must be at least {MODEL_GOAL:.0%}.",
         },
     }
 
@@ -559,10 +614,13 @@ def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
     real = np.vstack([embedder.embed(question) for question in sorted(set(questions))])
     first = work / "0"
     first.mkdir()
-    same = write_index(first / "index.faiss", made_up_vectors(passages, real, rng), rng)
+    # The vectors to search for are made with the stored ones, but not stored.
+    vectors = made_up_vectors(LOOKUPS + passages, real, rng)
+    same = write_index(first / "index.faiss", vectors[LOOKUPS:], rng)
     write_passages(first / "passages.db", passages, rng)
 
-    bench = Bench(embedder)
+    bench = Bench(embedder, vectors[:LOOKUPS].copy())
+    del vectors
     memory = OpenMemory(first)
     quiet = summary("No lookups", asyncio.run(idle(1 if quick else 5)))
     busy = summary("20 at once", bench.run([memory], bursts), 20, 4)
@@ -579,29 +637,28 @@ def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
     folders = [work / str(number) for number in range(1, copies + 1)]
     for folder in folders:
         shutil.copytree(first, folder)
-    memories, cold, reads = first_lookups(bench, folders)
+    memories = [OpenMemory(folder) for folder in folders]
+    many = bench.run(memories, bursts)
+    runs.append(summary(f"{copies} memories open", many, 20, 4))
+
+    # Last, so that no other run waits for the disk. An open index cannot be dropped.
+    del memories
+    cold, reads = first_lookups(bench, folders)
     note = "First lookups after the files have left RAM: not measured here."
     if reads:
         runs.append(summary("First 20 after leaving RAM", cold, 20, 4))
         note = f"The first lookups after leaving RAM waited for the disk {reads} times."
-    many = bench.run(memories, bursts)
-    runs.append(summary(f"{copies} memories open", many, 20, 4))
 
     return {
         "facts": {
-            "Processor": f"{processor()}, {platform.machine()}, {os.cpu_count()} CPUs",
-            "System": f"{platform.system()} {platform.release()}",
-            "Versions": f"Python {platform.python_version()}, FAISS "
-            f"{faiss.__version__}, ONNX Runtime {ort.__version__}",
-            "Passages": f"{passages:,} of 150 words. The index agrees with an exact "
-            f"scan on {same:.1%} of the top 10",
+            **machine(),
+            "Passages": f"{passages:,} of 150 words",
             "Questions": f"{min(tokens)} to {max(tokens)} tokens, typically "
-            f"{int(np.median(tokens))}. {right_answers(embedder)} find their own "
-            f"passage first among {len(FACTS)}",
+            f"{int(np.median(tokens))}",
         },
         "runs": runs,
         "note": note,
-        "goals": judge(quiet, busy),
+        "goals": judge(quiet, busy, same, right_answers(embedder)),
     }
 
 
