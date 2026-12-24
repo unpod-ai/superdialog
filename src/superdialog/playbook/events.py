@@ -36,6 +36,15 @@ class SlotWriteEvent(_Base):
     correction: bool = False
 
 
+class AgreementEvent(_Base):
+    """The caller took back their agreement to what tools with ``requires`` do
+    (``given=False``), or gave it again with a plain yes to a question."""
+
+    type: Literal["agreement"] = "agreement"
+    given: bool
+    tools: list[str] = Field(default_factory=list)  # the yes was to these; empty: all
+
+
 class AdvanceEvent(_Base):
     type: Literal["advance"] = "advance"
     from_checkpoint: str | None
@@ -159,6 +168,7 @@ Event = Annotated[
     Union[
         UtteranceEvent,
         SlotWriteEvent,
+        AgreementEvent,
         AdvanceEvent,
         SteeringNoteEvent,
         ToolCallEvent,

@@ -534,6 +534,11 @@ class Playbook(BaseModel):
             ids += [s.tool for s in self.pipeline(cp.pipeline).steps]
         return [self.tool(tool_id) for tool_id in ids]
 
+    def tools_in_steps(self) -> set[str]:
+        """Ids of the tools that any step runs."""
+        steps = [cp for j in self.journeys.values() for cp in j.checkpoints]
+        return {t.id for cp in steps for t in self.step_tools(cp)}
+
     def slot_gate(self, key: str, cp: Checkpoint) -> str:
         """Effective gate for ``key``: the slot's own ``gate`` if set, else the
         checkpoint's gate when the author SET one, else soft.
@@ -827,12 +832,7 @@ class Playbook(BaseModel):
     def _check_webhook_details(self) -> "Playbook":
         """A webhook cannot ask the caller, so its tool needs the details agreed
         to earlier. If no step runs that tool, the author has to say how."""
-        in_steps = {
-            t.id
-            for j in self.journeys.values()
-            for cp in j.checkpoints
-            for t in self.step_tools(cp)
-        }
+        in_steps = self.tools_in_steps()
         for h in self.handlers:
             for tool in (self.tool(s.tool) for s in self.pipeline(h.pipeline).steps):
                 if tool.tier != "irreversible":

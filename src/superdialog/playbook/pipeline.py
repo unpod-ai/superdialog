@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -62,14 +62,21 @@ def _spent(tool: ToolSpec, state: ConversationState) -> ToolResultEvent | None:
     return ToolResultEvent(tool=tool.id, ok=False, status=state.failed_tools[tool.id])
 
 
+async def _never(tool: ToolSpec) -> bool:
+    return False
+
+
 class PipelineRunner:
     def __init__(self, playbook: Playbook, executor: ToolExecutor) -> None:
         self._pb = playbook
         self._ex = executor
 
     async def _execute_with_middleware(
-        self, tool_id: str, state: ConversationState
-    ) -> list[Event]:
+        self,
+        tool_id: str,
+        state: ConversationState,
+        stop_before: Callable[[ToolSpec], Awaitable[bool]],
+    ) -> tuple[list[Event], bool]:
         events = await self._ex.execute(self._pb.tool(tool_id), state)
         mw = self._pb.middleware
         result = next((e for e in events if isinstance(e, ToolResultEvent)), None)
@@ -86,15 +93,17 @@ class PipelineRunner:
             # that 401s is intentionally replayed (real-log count converges
             # after the caller appends these events).
             state = _refold(self._pb, state, refresh_events)
+            if await stop_before(self._pb.tool(tool_id)):
+                return [*events, *refresh_events], True
             replay_events = await self._ex.execute(self._pb.tool(tool_id), state)
-            return [*events, *refresh_events, *replay_events]
-        return events
+            return [*events, *refresh_events, *replay_events], False
+        return events, False
 
     async def run(
         self,
         pipeline_id: str,
         state: ConversationState,
-        stop_before: Callable[[ToolSpec], bool] = lambda tool: False,
+        stop_before: Callable[[ToolSpec], Awaitable[bool]] = _never,
         done: list[Event] | None = None,
     ) -> PipelineResult:
         """Run a pipeline's steps in order and report the outcome.
@@ -117,11 +126,16 @@ class PipelineRunner:
             outcome: str | None = None
             last: ToolResultEvent | None = None
             while True:
-                if stop_before(self._pb.tool(step.tool)):
+                if await stop_before(self._pb.tool(step.tool)):
                     result.ok = False
                     return result
-                events = await self._execute_with_middleware(step.tool, state)
+                events, stopped = await self._execute_with_middleware(
+                    step.tool, state, stop_before
+                )
                 result.events.extend(events)
+                if stopped:
+                    result.ok = False
+                    return result
                 state = _refold(self._pb, state, events)
                 last = next(
                     (e for e in reversed(events) if isinstance(e, ToolResultEvent)),

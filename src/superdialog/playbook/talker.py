@@ -13,7 +13,7 @@ import anyio
 _log = logging.getLogger(__name__)
 from pydantic import BaseModel
 
-from .holds import find_hold, unsent_tools
+from .holds import find_hold, script_untrue
 from .models import Checkpoint, Playbook
 from .render import render_template, render_view
 from .state import ConversationState
@@ -647,9 +647,12 @@ class Talker:
         scripted = (
             cp is not None
             and cp.say_verbatim is not None
-            and not unsent_tools(self._pb, state)
+            and not script_untrue(self._pb, state)
         )
-        if cp is not None and (scripted or cp.strict):
+        # Agreed to before, then taken back: only this step can ask again.
+        hold = find_hold(self._pb, state)
+        asks_again = hold is not None and hold.askable and hold.taken_back
+        if cp is not None and (scripted or (cp.strict and not asks_again)):
             if scripted and cp.say_verbatim is not None:
                 text = render_template(cp.say_verbatim, self._pb, state)
                 yield SpeechChunk(

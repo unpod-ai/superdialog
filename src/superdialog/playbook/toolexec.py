@@ -344,9 +344,7 @@ class ToolExecutor:
         self.cut_off: list[Event] = []
 
     @contextmanager
-    def _send(
-        self, spec: ToolSpec, key: str, events: list[Event]
-    ) -> Iterator[None]:
+    def _send(self, spec: ToolSpec, key: str, events: list[Event]) -> Iterator[None]:
         """Mark an irreversible request, whose call is in ``events``, as under
         way. Cancelled, it may have gone through."""
         if not key:
@@ -475,9 +473,7 @@ class ToolExecutor:
                         error=f"python tool not registered: {spec.id}",
                     ),
                 ]
-            events.append(
-                ToolCallEvent(tool=spec.id, args=args or {}, details=details)
-            )
+            events.append(ToolCallEvent(tool=spec.id, args=args or {}, details=details))
             try:
                 with self._send(spec, key, events):
                     data = await fn(args or {}, state)

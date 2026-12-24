@@ -398,6 +398,30 @@ async def test_a_detail_changed_while_sending_is_not_announced_as_booked(
     assert "Booked for Asha." not in said
 
 
+async def test_a_detail_changed_while_sending_does_not_start_the_run_over() -> None:
+    """The booking stands, though its `failed` branch says to send it again."""
+
+    class Changed(Http):
+        async def __call__(self, **kw):
+            _write(rt, "date", f"2027-01-0{6 + len(self.sent)}")
+            return await super().__call__(**kw)
+
+    yaml = _swap(
+        RETRY_YAML,
+        "on_exhaust: b.collect}}}]",
+        "on_exhaust: b.collect}}}, {tool: sms}]",
+    )
+    sms = "{id: sms, method: POST, url: 'https://api.test/sms', requires: [date]"
+    yaml = _swap(yaml, "tools:\n", f"tools:\n  - {sms}, tier: irreversible}}\n")
+    http = Changed()
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
+
+
 async def test_middleware_does_not_replay_a_request_without_an_answer() -> None:
     yaml = _swap(
         YAML,
@@ -409,13 +433,16 @@ async def test_middleware_does_not_replay_a_request_without_an_answer() -> None:
     assert http.sent == ["book"]
 
 
-async def test_step_entered_while_a_webhook_is_booking_uses_its_result() -> None:
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
+async def test_step_entered_while_a_webhook_is_booking_uses_its_result(
+    yaml: str,
+) -> None:
     class Slow(Http):
         async def __call__(self, **kw):
             await anyio.sleep(0.03)
             return await super().__call__(**kw)
 
-    rt, http = _rt(ON_ENTER_YAML, http=Slow())
+    rt, http = _rt(_with_failure_step(yaml), http=Slow())
     await rt.start()
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")

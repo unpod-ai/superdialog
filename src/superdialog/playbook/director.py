@@ -16,6 +16,7 @@ from ._canon import canonical_json
 from ._guidelines import DATE_DISCIPLINE, datetime_anchor_line, normalize_date
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     DegradedEvent,
     Event,
     SlotWriteEvent,
@@ -25,6 +26,7 @@ from .expr import ExprError, evaluate
 from .holds import (
     Hold,
     agrees,
+    caller_left,
     find_hold,
     needs_text,
     unsent_tools,
@@ -67,6 +69,8 @@ class DirectorDecision(BaseModel):
     # detour we are already inside): the runtime must hold the detour open
     # this turn instead of forcing the resume return.
     detour_continues: bool = False
+    #: Known details the caller (or just the model) gave again: no event.
+    repeated: list[str] = Field(default_factory=list)
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -308,6 +312,18 @@ def _last_user_text(state: ConversationState) -> str:
         if m.role == "user":
             return m.text or ""
     return ""
+
+
+def _whole_answer(state: ConversationState) -> str:
+    """All the caller said since the agent last spoke: one answer may arrive as
+    several turns, and "no" before "okay" is not a yes."""
+    said: list[str] = []
+    for m in reversed(state.transcript):
+        if m.role == "assistant":
+            break
+        if m.role == "user":
+            said.insert(0, m.text or "")
+    return ", ".join(said)
 
 
 def _wrap_would_complete(
@@ -695,6 +711,35 @@ def _goodbye_classifier_prompt(
     ]
 
 
+#: The same single-purpose check as _GOODBYE_CLASSIFIER_INSTRUCTIONS, for
+#: every OTHER LLM-judged interrupt that ends the call (routes to a terminal
+#: step). Live QA: the shared verdict call fired "can't speak Hindi" on a
+#: plain Hindi question and "not interested" mid-pitch, and each hung up.
+_ENDING_CLASSIFIER_INSTRUCTIONS = (
+    "You are a strict binary classifier. Ending the call is irreversible, so "
+    "it needs clear evidence. Read the short exchange below and answer STRICT "
+    'JSON only: {{"match": true|false}}.\n\n'
+    "Answer true ONLY if the caller's last line clearly and explicitly says "
+    "this, in his own words:\n{when}\n\n"
+    "Answer false for everything else: questions, requests for information "
+    "or details, ordinary answers, hesitation, doubts, objections he still "
+    "wants answered, fillers, garbled or unclear speech, and any sentence that "
+    "merely mentions the topic. The language he speaks in is never itself the "
+    "signal. When unsure, answer false."
+)
+
+
+def _ending_classifier_prompt(
+    when: str, state: ConversationState
+) -> list[dict[str, str]]:
+    system = _ENDING_CLASSIFIER_INSTRUCTIONS.format(when=when)
+    convo = "\n".join(f"{m.role}: {m.text}" for m in state.transcript[-4:])
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": convo},
+    ]
+
+
 class _PipelineNs:
     """expr namespace: pipeline.ok / pipeline.failed over the 'pipeline' result key.
 
@@ -906,6 +951,31 @@ class Director:
             return False
         return isinstance(verdict, dict) and verdict.get("goodbye") is True
 
+    def _ends_call(self, spec: Any) -> bool:
+        """True when ``spec`` is an LLM-judged interrupt that ends the call."""
+        if getattr(spec, "judge", None) != "llm":
+            return False
+        try:
+            return bool(self._pb.checkpoint(spec.to).terminal)
+        except KeyError:
+            return False
+
+    async def _confirm_ending(self, spec: Any, state: ConversationState) -> bool:
+        """Dedicated yes/no check before a call-ending interrupt is honored.
+
+        Any failure (call error, unparseable or missing answer) is False: a
+        wrongly kept call costs one more turn, a wrongly ended one is lost.
+        """
+        try:
+            raw = await self._llm.complete(
+                _ending_classifier_prompt(spec.when, state),
+                **({"json_mode": True} if self._structured_output else {}),
+            )
+            verdict = json.loads(_strip_fences(getattr(raw, "text", raw)))
+        except Exception:  # noqa: BLE001 — degrade to "keep the call"
+            return False
+        return isinstance(verdict, dict) and verdict.get("match") is True
+
     def _slot_gate(self, key: str, cp: Checkpoint) -> str:
         return self._pb.slot_gate(key, cp)
 
@@ -980,6 +1050,8 @@ class Director:
         if len(matches) != 1:
             return []
         rule = matches[0]
+        if any(t.requires for t in self._pb.step_tools(self._pb.checkpoint(rule.to))):
+            return []  # "okay" may follow a "no": the model reads what it answers
         return [
             AdvanceEvent(
                 from_checkpoint=cp_ref,
@@ -1102,22 +1174,24 @@ class Director:
         Only when the last thing they heard was the Talker speaking on this
         step with every detail, and any correction, in view, and nothing is
         missing (then the open question is the missing one). A strict step
-        reads nothing back.
+        reads back only what was taken back.
         """
-        details = {k for t in unsent_tools(self._pb, state) for k in t.requires}
+        asked = unsent_tools(self._pb, state)
+        details = {k for t in asked for k in t.requires}
         seen = max(
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
             state.steering_version if state.steering_kind == "repair" else 0,
+            state.taken_back,
         )
         if (
-            cp.strict
+            (cp.strict and not hold.taken_back)
             or hold.missing
             or state.spoke_from_version < seen
-            or not agrees(_last_user_text(state))
+            or not agrees(_whole_answer(state))
         ):
             return []
-        return [
+        confirmed: list[Event] = [
             SlotWriteEvent(
                 key=key.rpartition(":")[2],
                 value=state.slots[key].value,
@@ -1126,7 +1200,14 @@ class Director:
                 entity=state.slots[key].entity,
             )
             for key in hold.unconfirmed
+            if state.slots[key].status != "confirmed"
         ]
+        if not hold.taken_back:
+            return confirmed
+        # To what this step asked about, not to a tool of another step.
+        other = any(t.requires and t not in asked for t in self._pb.tools)
+        yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
+        return [*confirmed, yes]
 
     def _line_can_ask(
         self, key: str, cp: Checkpoint, state: ConversationState
@@ -1173,8 +1254,9 @@ class Director:
             return []
         said = _last_user_text(state)
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
-        agreed = agrees(said) and "still need: " not in note
+        agreed = agrees(_whole_answer(state)) and "still need: " not in note
         events: list[Event] = []
+        read_back: set[str] = set()
         guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
             spec = cp.slots.get(key) or self._pb.slot_spec(key)
@@ -1200,6 +1282,13 @@ class Director:
                     entity=cp.entity,
                 )
             )
+            read_back.add(_ekey(cp.entity, key))
+        if (
+            0 < state.taken_back <= state.spoke_from_version
+            and (given := guarded & state.slots.keys())
+            and given <= read_back
+        ):
+            events.append(AgreementEvent(given=True))  # to all of it at once
         return events
 
     async def _evaluate(
@@ -1210,7 +1299,15 @@ class Director:
         expr_only: bool,
         held: bool = False,
     ) -> DirectorDecision:
-        expr_events = [] if held else self._expr_advance(cp, state, cp_ref)
+        # Refused, but tried again: results on record are of an earlier visit.
+        refused = (
+            find_hold(self._pb, state) is None
+            and unsent_tools(self._pb, state)
+            and not caller_left(self._pb, state)
+        )
+        expr_events = (
+            [] if held or refused else self._expr_advance(cp, state, cp_ref)
+        )
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
@@ -1237,6 +1334,7 @@ class Director:
         if not isinstance(spans, dict):
             spans = {}
         events: list[Event] = []
+        repeated: list[str] = []
         for key, value in (verdict.get("slots") or {}).items():
             slot_spec = cp.slots.get(key)
             if slot_spec is None and not self._pb.multi_entity:
@@ -1314,6 +1412,7 @@ class Director:
                 # audit-only shadow mode. With no-ops filtered first, anchor_miss
                 # means what it says -- a NEW value with no support in the
                 # caller's turn -- and enforce becomes safe to switch on.
+                repeated.append(_ekey(cp.entity, key))
                 continue
             # G37 anchor check: the Director points at evidence ("spans"),
             # the engine verifies it against the caller's actual turn.
@@ -1441,6 +1540,24 @@ class Director:
                 and not _confirmed_goodbye(_last_user_text(state))
             ):
                 interrupt_id = None
+        if interrupt_id and (gb is None or interrupt_id != gb.id):
+            # Every other call-ending interrupt gets its own confirmation
+            # (the goodbye one is confirmed above, with its own guards).
+            claimed = next(
+                (i for i in self._pb.interrupts if i.id == interrupt_id), None
+            )
+            if (
+                claimed is not None
+                and self._ends_call(claimed)
+                and not await self._confirm_ending(claimed, state)
+            ):
+                logger.info(
+                    "[DIRECTOR] call-ending interrupt %s not confirmed; "
+                    "call continues cp=%s",
+                    interrupt_id,
+                    cp_ref,
+                )
+                interrupt_id = None
         if interrupt_id:
             spec = next((i for i in self._pb.interrupts if i.id == interrupt_id), None)
             if spec is None:
@@ -1472,7 +1589,9 @@ class Director:
                         kind="steer",
                     )
                 )
-                return DirectorDecision(events=events, detour_continues=True)
+                return DirectorDecision(
+                    events=events, repeated=repeated, detour_continues=True
+                )
             if spec is not None:
                 # Terminal-interrupt slot guard: a goodbye should not silently
                 # drop required capture — but ONLY when one wrap question
@@ -1506,7 +1625,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                    return DirectorDecision(events=events)
+                    return DirectorDecision(events=events, repeated=repeated)
                 events.append(
                     AdvanceEvent(
                         from_checkpoint=cp_ref,
@@ -1535,7 +1654,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                return DirectorDecision(events=events)
+                return DirectorDecision(events=events, repeated=repeated)
 
         target = verdict.get("advance")
         if target:
@@ -1575,7 +1694,7 @@ class Director:
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
-                        return DirectorDecision(events=events)
+                        return DirectorDecision(events=events, repeated=repeated)
                     # Computed before rule.set writes — a rule's own set:
                     # stamp must not vouch for its advance; clause (c)
                     # evidence is caller-derived verdict extraction only.
@@ -1675,7 +1794,7 @@ class Director:
             events.append(
                 SteeringNoteEvent(text=" ".join(str(note).split())[:200], kind="steer")
             )
-        return DirectorDecision(events=events)
+        return DirectorDecision(events=events, repeated=repeated)
 
     def _steer_text(
         self, requires: list[str], cp: Checkpoint, state: ConversationState
