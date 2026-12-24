@@ -201,10 +201,18 @@ async def test_the_query_carries_the_previous_turn_and_reply() -> None:
 # ---- a memory that fails does not break the turn --------------------------------
 
 
-@pytest.mark.parametrize("error", [ValueError("down"), asyncio.CancelledError()])
-async def test_a_failed_lookup_still_gets_a_reply(error: BaseException) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ValueError("down"),
+        asyncio.CancelledError(),
+        BaseException("a panic in a library written in Rust"),
+        MemoryResult(json.loads("null")),
+    ],
+)
+async def test_a_failed_lookup_still_gets_a_reply(answer: Any) -> None:
     provider = FakeProvider([["Let me check that."]])
-    agent = agent_with(provider, memory=FakeMemory(error))
+    agent = agent_with(provider, memory=FakeMemory(answer))
 
     result = await agent.turn("price?")
 

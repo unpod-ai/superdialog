@@ -73,8 +73,9 @@ class TurnMemory(Protocol):
     def remember(self, user_text: str, agent_reply: str) -> None:
         """Take note of a finished turn. Must not block: audio may be waiting.
 
-        ``agent_reply`` is what was spoken, which is less than the whole reply
-        when the caller interrupted.
+        ``agent_reply`` is the text handed to the host, which is less than the
+        whole reply when the caller interrupted. If the host later corrects it to
+        what was heard, the memory is not told.
         """
         ...
 
@@ -104,10 +105,14 @@ async def _recall(memory: TurnMemory, query: MemoryQuery) -> MemoryResult | None
     """``memory.recall``, with an error or a wrong answer as an unfinished lookup."""
     try:
         result = await memory.recall(query)
-        if result is not None and not isinstance(result, MemoryResult):
+        if result is None:
+            return None
+        if not (isinstance(result, MemoryResult) and isinstance(result.text, str)):
             raise TypeError
         return result
-    except Exception as exc:  # noqa: BLE001 — a memory must not end the turn
+    except (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 — a Rust panic is no Exception
         _log.warning("[memory] lookup failed: %s", type(exc).__name__)
         return MemoryResult("", complete=False)
 
@@ -139,7 +144,10 @@ def remember_safely(memory: TurnMemory, user_text: str, agent_reply: str) -> Non
     """Tell ``memory`` a turn ended. An error is logged, by type only."""
     try:
         memory.remember(user_text, agent_reply)
-    except Exception as exc:  # noqa: BLE001 — a memory must not end the turn
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    # Nothing is awaited here, so a CancelledError is the memory's own.
+    except BaseException as exc:  # noqa: BLE001 — a memory must not end the turn
         _log.warning("[memory] remember failed: %s", type(exc).__name__)
 
 
@@ -155,9 +163,10 @@ def passages_block(result: MemoryResult | None) -> str:
     else:
         rule, nothing = "are checking", "The lookup has not finished."
     block = _BLOCK.format(rule=rule, passages=result.text.strip() or nothing)
-    raw = block.encode()
+    # Half an emoji, left by a service that cut its text, cannot be sent as UTF-8.
+    raw = block.encode(errors="replace")
     if len(raw) <= _MAX_BLOCK_BYTES:
-        return block
+        return raw.decode()
     # Half a number would be read as the whole price, so it goes too.
     cut = raw[:_MAX_BLOCK_BYTES].decode(errors="ignore")
     return cut.rstrip("0123456789०१२३४५६७८९.,:/-")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 import sys
@@ -39,8 +40,12 @@ CHECKING = (
 )
 
 
+class Panic(BaseException):
+    """Like a panic in a library written in Rust, this is not an ``Exception``."""
+
+
 class FakeMemory:
-    """Answers ``recall`` with ``answer``, or raises it when it is an exception."""
+    """Answers ``recall`` with ``answer``. Both methods raise it if it is an error."""
 
     def __init__(self, answer: Any = None) -> None:
         self.answer = answer
@@ -51,7 +56,8 @@ class FakeMemory:
         return self.answer
 
     def remember(self, user_text: str, agent_reply: str) -> None:
-        raise ValueError(f"could not save {user_text}")
+        if isinstance(self.answer, BaseException):
+            raise self.answer
 
 
 class SlowMemory(FakeMemory):
@@ -73,7 +79,7 @@ class SlowMemory(FakeMemory):
                 self.cancelled.set()
                 if not self.stubborn:
                     raise
-        raise RuntimeError(f"late failure for {query.text}")
+        raise Panic(f"late failure for {query.text}")
 
 
 # ---- importing ---------------------------------------------------------------
@@ -176,7 +182,10 @@ async def test_an_answer_passes_through(answer: MemoryResult | None) -> None:
         (ValueError("no match for my secret question"), "ValueError"),
         # A memory that cancels itself must not look like a barge-in.
         (asyncio.CancelledError("my secret question"), "CancelledError"),
+        (Panic("my secret question"), "Panic"),
         ("my secret question", "TypeError"),
+        (MemoryResult(json.loads("null")), "TypeError"),
+        (MemoryResult(json.loads('["my secret question"]')), "TypeError"),
     ],
 )
 async def test_a_failed_lookup_is_incomplete_and_logged_by_type(
@@ -226,11 +235,20 @@ async def test_cancelling_the_caller_is_not_swallowed(stubborn: bool) -> None:
 # ---- remember_safely ---------------------------------------------------------
 
 
-def test_a_failed_remember_is_logged_by_type(caplog: pytest.LogCaptureFixture) -> None:
-    remember_safely(FakeMemory(), "my secret question", "an answer")
+@pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError, Panic])
+def test_a_failed_remember_is_logged_by_type(
+    error: type[BaseException], caplog: pytest.LogCaptureFixture
+) -> None:
+    remember_safely(FakeMemory(error("my secret question")), "price?", "Rs 499.")
 
-    assert "ValueError" in caplog.text
+    assert error.__name__ in caplog.text
     assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+def test_stopping_the_program_is_not_swallowed(error: type[BaseException]) -> None:
+    with pytest.raises(error):
+        remember_safely(FakeMemory(error()), "price?", "Rs 499.")
 
 
 # ---- passages_block ----------------------------------------------------------
@@ -244,6 +262,8 @@ def test_a_failed_remember_is_logged_by_type(caplog: pytest.LogCaptureFixture) -
         (MemoryResult(" \n"), NOT_THERE, "No passages were found."),
         (MemoryResult("9 to 5", complete=False), CHECKING, "9 to 5"),
         (INCOMPLETE, CHECKING, "The lookup has not finished."),
+        # Half an emoji, from a service that cut its text, cannot be sent as UTF-8.
+        (MemoryResult(json.loads(r'"Rs 499 \ud83d"')), NOT_THERE, "Rs 499 ?"),
     ],
 )
 def test_block_text(result: MemoryResult, rule: str, body: str) -> None:
@@ -266,10 +286,11 @@ def test_long_text_is_cut_at_the_end(sentence: str) -> None:
     assert 1990 <= estimate_tokens(block) <= 2000
 
 
-def test_a_cut_never_leaves_half_a_number() -> None:
-    room = 8000 - len(f"{HEADING}{NOT_THERE}\n\n".encode())
+@pytest.mark.parametrize("price", ["4,999", "४,९९९"])
+def test_a_cut_never_leaves_half_a_number(price: str) -> None:
     # The limit falls after "4,9": a model would read that as the price.
-    text = "x" * (room - 11) + " Price: 4,999 rupees"
+    kept = f"{HEADING}{NOT_THERE}\n\n Price: {price[:3]}"
+    text = "x" * (8000 - len(kept.encode())) + f" Price: {price} rupees"
 
     block = passages_block(MemoryResult(text))
 
