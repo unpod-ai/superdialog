@@ -618,19 +618,31 @@ class PlaybookRuntime:
         self._landed = self._landed or anyio.Event()
         await self._landed.wait()
 
+    async def _run_once_landed(self, *tools: ToolSpec) -> bool:
+        """Wait for ``run_once`` tools being sent elsewhere: they count as sent
+        only once that is logged. True when there was something to wait for."""
+        once, waited = {t.id for t in tools if t.run_once}, False
+        while any(once & set(ids) for _, ids in self._in_flight):
+            waited = True
+            await self._next_landing()
+        return waited
+
     def _tell_waiting(self, speech: list[str]) -> None:
         for heard in self._listening:
             heard.extend(speech)
 
     async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
-        while spec.run_once and any(spec.id in ids for _, ids in self._in_flight):
-            await self._next_landing()  # it counts as sent once that is logged
+        if await self._run_once_landed(spec) and skips(spec, self.state):
+            return False
         if spec.requires and self._left(entered):
             return False  # reported when the call left; the others still run
-        # An unguarded tool is not re-sent by a hop, so nobody has to wait for it.
+        # An unguarded tool is not re-sent by a hop, so no caller has to wait for
+        # it; a run_once one is marked without its step, for other senders only.
         guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
-        with self._flight(entered, spec.id) if guarded else nullcontext():
+        marked = guarded or spec.run_once
+        flight = self._flight(entered if guarded else None, spec.id)
+        with flight if marked else nullcontext():
             deny = await self._intercept(spec, cp)
             if deny is not None and self._left(entered):
                 self._log_unsent(spec.id, deny)  # no steer: not the live step's
@@ -878,6 +890,16 @@ class PlaybookRuntime:
         """Run the checkpoint's pipeline; True when it routed (hop consumed)."""
         entered, ref = self.state.checkpoint_entered_version, self.state.checkpoint_id
         tools = [self._pb.tool(s.tool) for s in self._pb.pipeline(pipeline_id).steps]
+        cut_short = DegradedEvent(
+            component="runtime", detail=f"{pipeline_id}: cut short, not repeatable"
+        )
+        if any(
+            isinstance(e, DegradedEvent) and e.detail == cut_short.detail
+            for e in self.log.events
+        ):
+            return await self._abandon(cp, pipeline_id, pass_through)
+        if await self._run_once_landed(*tools):
+            return True  # look again at where the call is now
         with self._flight(entered, *(t.id for t in tools)):
             # Pre-materialization gate: check every step's tool BEFORE the first
             # side effect, so a denial never leaves a half-run pipeline behind.
@@ -911,7 +933,10 @@ class PlaybookRuntime:
                 and self.state.resume_stack[-1:] == [ref]
                 and result.advance_to is not None
             )
-            half_done = stopped and not left and self._took_effect(result.events)
+            cut = stopped and self._took_effect(result.events)
+            if cut:
+                self.log.append(cut_short)
+            half_done = cut and not left
             if not half_done and (stopped or (left and not asked_aside)):
                 # Not the result of the step the call is on now, or the caller
                 # changed a detail: start over with what holds now.
@@ -937,19 +962,16 @@ class PlaybookRuntime:
         return False
 
     def _took_effect(self, events: list[Event]) -> bool:
-        """A request was made that must not be repeated."""
-        return any(
-            isinstance(e, ToolCallEvent)
-            and self._pb.tool(e.tool).effective_tier != "reversible"
-            for e in events
-        )
+        """A request was made that running the pipeline again would repeat."""
+        called = [self._pb.tool(e.tool) for e in events if isinstance(e, ToolCallEvent)]
+        return any(t.effective_tier != "reversible" and not t.run_once for t in called)
 
     async def _abandon(
         self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
     ) -> bool:
-        """A detail changed after the pipeline already did something, such as a
-        charge: starting over would do it twice, so this is a failure."""
-        why = f"{pipeline_id}: a detail changed midway"
+        """The pipeline was stopped after it did something, such as a charge:
+        starting over would do it twice, so this is a failure."""
+        why = f"{pipeline_id}: stopped midway"
         self.log.append(
             SlotWriteEvent(
                 key="error_context", value=why, status="confirmed", by="director"
@@ -991,17 +1013,14 @@ class PlaybookRuntime:
         # Nobody is mid-sentence to ask, and the event is not replayed: refuse
         # loudly. Only ``requires`` applies, the running step is unrelated.
         steps = self._pb.pipeline(handler.pipeline).steps
-        risky = [
-            step.tool
-            for step in steps
-            if self._pb.tool(step.tool).tier in _RISKY
-        ]
+        tools = [self._pb.tool(step.tool) for step in steps]
+        await self._run_once_landed(*tools)
+        marked = [t.id for t in tools if t.tier in _RISKY or t.run_once]
         for step in steps:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
-            if tool.id in risky and any(
-                tool.id in ids
-                and (entered is not None or tool.requires or tool.run_once)
+            if tool.tier in _RISKY and any(
+                tool.id in ids and (entered is not None or tool.requires)
                 for entered, ids in self._in_flight
             ):
                 why = "it is already being sent"
@@ -1016,7 +1035,7 @@ class PlaybookRuntime:
             self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
             return True
 
-        with self._flight(None, *risky):
+        with self._flight(None, *marked):
             result = await self._pipelines.run(handler.pipeline, before, stop_before)
             self._apply(result.events)
         for k, v in result.error_slot.items():

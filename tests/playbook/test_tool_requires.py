@@ -1665,3 +1665,117 @@ async def test_webhook_delivered_twice_runs_a_run_once_tool_once() -> None:
         tg.start_soon(rt.on_external, paid)
         tg.start_soon(rt.on_external, paid.model_copy())
     assert http.sent == ["book"]
+
+
+_CHARGE_YAML = _swap(
+    _swap(
+        _swap(
+            YAML,
+            "tools:\n",
+            "tools:\n  - {id: charge, method: POST, url: 'https://api.test/charge'}\n",
+        ),
+        "[{tool: create_booking}]",
+        "[{tool: charge}, {tool: create_booking}]",
+    ),
+    "gate: hard\n",
+    "gate: hard\n        on_failure: b.sorry\n",
+).replace("      - id: close\n", "      - {id: sorry, goal: x}\n      - id: close\n")
+
+
+@pytest.mark.parametrize("once", [False, True])
+async def test_step_left_after_a_charge_does_not_charge_again(once: bool) -> None:
+    yaml = _CHARGE_YAML
+    if once:
+        yaml = _swap(yaml, "test/charge'}", "test/charge', run_once: true}")
+    http = _SlowHttp(during=lambda: rt.redirect("b.collect", "one question"))
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"]
+    for _ in range(2):
+        await rt.redirect("b.confirm", "back")
+    if once:  # the author said how to go on
+        assert http.sent[:2] == ["charge", "book"] and "charge" not in http.sent[2:]
+        return
+    assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
+
+
+async def test_untiered_run_once_tool_is_not_sent_by_two_entries() -> None:
+    yaml = _swap(
+        _plain(ON_ENTER_YAML),
+        "    store_response_as",
+        "    run_once: true\n    store_response_as",
+    )
+    http = _SlowHttp(delay=0.05)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.01)
+        await rt.redirect("b.collect", "wait")
+        await rt.redirect("b.confirm", "back")
+    assert http.sent == ["book"]
+
+
+async def test_second_webhook_skips_a_run_once_tool_but_runs_the_rest() -> None:
+    yaml = _swap(
+        _plain(YAML),
+        "    store_response_as",
+        "    run_once: true\n    store_response_as",
+    )
+    yaml = _swap(
+        yaml,
+        "tools:\n",
+        "tools:\n  - {id: crm, method: POST, url: 'https://api.test/crm'}\n",
+    )
+    yaml = _swap(
+        yaml, "[{tool: create_booking}]", "[{tool: create_booking}, {tool: crm}]"
+    )
+    http = _SlowHttp(delay=0.03)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    paid = ExternalEvent(kind="webhook", name="paid", payload={})
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, paid)
+        tg.start_soon(rt.on_external, paid.model_copy())
+    assert sorted(http.sent) == ["book", "crm", "crm"]
+
+
+async def test_caller_does_not_wait_for_an_untiered_run_once_look_up() -> None:
+    yaml = _swap(
+        _plain(ON_ENTER_YAML),
+        "    store_response_as",
+        "    run_once: true\n    store_response_as",
+    )
+    http = _SlowHttp(delay=0.3)
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.01)
+        with anyio.fail_after(0.2):
+            await rt.on_user_text("hello?")
+
+
+async def test_nobody_is_asked_to_confirm_a_change_that_came_too_late() -> None:
+    async def change() -> None:
+        rt.log.append(
+            SlotWriteEvent(
+                key="date",
+                value="2027-01-06",
+                status="provisional",
+                by="director",
+                correction=True,
+            )
+        )
+
+    http = _SlowHttp(during=change)
+    rt, _ = _rt(_CHARGE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["charge"] and rt.state.checkpoint_id == "b.sorry"
+    assert "NOT done" in (rt.state.steering_note or "")
