@@ -128,7 +128,10 @@ async def test_without_on_failure_the_authors_failure_route_is_taken() -> None:
     assert http.sent == ["book"] and not rt.state.ended
 
 
-@pytest.mark.parametrize("answer", [ConnectError(), 409, 422])
+NEVER_LEFT = UnicodeEncodeError("ascii", "é", 0, 1, "header")
+
+
+@pytest.mark.parametrize("answer", [ConnectError(), NEVER_LEFT, 409, 422])
 async def test_known_failure_may_be_retried(answer) -> None:
     rt, http = await _booking(RETRY_YAML, Http(answer))
     assert http.sent == ["book", "book"]
@@ -178,6 +181,7 @@ async def test_a_run_cut_off_while_sending_is_not_repeated() -> None:
         await rt.redirect("b.confirm", "go")
     assert rt.state.unsure_tools == {"create_booking"}
     assert (await rt.rewind(1, "undo", confirmed=True)).status == "refused"
+    assert not rt._executor.cut_off  # logged, and only once
     rt.load_log(_restored(rt.log))
     await rt.redirect("b.confirm", "again")
     assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
@@ -307,6 +311,17 @@ async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:
     _write(rt, "date", "2027-01-06")
     await rt.on_external(PAID.model_copy())
     assert http.sent == ["book", "book", "cancel", "book"]
+
+
+async def test_cancelling_after_the_details_moved_on_frees_the_latest() -> None:
+    rt, http = _rt(_cancellable(), http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    _write(rt, "date", "2027-01-06")  # wanted instead, not booked yet
+    await rt.on_external(OFF)
+    assert http.sent == ["book", "cancel"] and not rt.state.sent
 
 
 async def test_cancel_and_rebook_in_one_pipeline_books_again() -> None:
