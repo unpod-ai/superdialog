@@ -955,11 +955,13 @@ tool, so it holds wherever the tool runs:
   look-up, say), before their previous line has been judged, or after a tool was
   refused although its details were settled, takes the agreement back. From then
   on no step sends a tool with `requires`, wherever the call goes, until a plain
-  "yes" to a new question. Repeating or changing a detail is not a "yes". The
+  "yes" to a new question about that tool: a "yes" to a call-back does not send
+  the booking. Repeating or changing a detail is not a "yes". The
   caller is asked also about details with `gate: soft`, an id only a tool can
   write, and on a `strict` step (the one time it speaks in its own words). So
   "hello?" costs a question, and "stop" never comes too late because a model is
-  slow. An answer to what the step itself still asks for takes nothing back.
+  slow. While the step still asks for a detail of its own, an answer to that
+  takes nothing back; anything else does.
 - A goodbye or silence step cannot ask: what was said before it does not count
   there, but anything but a "yes" said while it runs leaves its tool unsent, even
   a "thanks". A webhook goes by the details, after waiting up to 3 seconds for
@@ -984,7 +986,9 @@ tool, so it holds wherever the tool runs:
   failed pipeline does), so
   route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
-  cannot hold the call open.
+  cannot hold the call open. Give the collecting step before it an `on_failure`
+  too: its turn budget otherwise moves the call into the booking step, which
+  sends the tool if its details are settled.
 - If the caller cannot supply the key (only a tool or rule sets it, or it is
   picked from a look-up that another step runs), nobody is asked: the tool
   stays unsent and the step's `expr` rules run, so give it a failure route

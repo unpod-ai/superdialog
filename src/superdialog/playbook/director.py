@@ -26,6 +26,7 @@ from .expr import ExprError, evaluate
 from .holds import (
     Hold,
     agrees,
+    caller_left,
     find_hold,
     needs_text,
     unsent_tools,
@@ -68,6 +69,8 @@ class DirectorDecision(BaseModel):
     # detour we are already inside): the runtime must hold the detour open
     # this turn instead of forcing the resume return.
     detour_continues: bool = False
+    #: Known details the caller (or just the model) gave again: no event.
+    repeated: list[str] = Field(default_factory=list)
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -1047,6 +1050,8 @@ class Director:
         if len(matches) != 1:
             return []
         rule = matches[0]
+        if any(t.requires for t in self._pb.step_tools(self._pb.checkpoint(rule.to))):
+            return []  # "okay" may follow a "no": the model reads what it answers
         return [
             AdvanceEvent(
                 from_checkpoint=cp_ref,
@@ -1171,7 +1176,8 @@ class Director:
         missing (then the open question is the missing one). A strict step
         reads back only what was taken back.
         """
-        details = {k for t in unsent_tools(self._pb, state) for k in t.requires}
+        asked = unsent_tools(self._pb, state)
+        details = {k for t in asked for k in t.requires}
         seen = max(
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
@@ -1196,7 +1202,12 @@ class Director:
             for key in hold.unconfirmed
             if state.slots[key].status != "confirmed"
         ]
-        return confirmed + ([AgreementEvent(given=True)] if hold.taken_back else [])
+        if not hold.taken_back:
+            return confirmed
+        # To what this step asked about, not to a tool of another step.
+        other = any(t.requires and t not in asked for t in self._pb.tools)
+        yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
+        return [*confirmed, yes]
 
     def _line_can_ask(
         self, key: str, cp: Checkpoint, state: ConversationState
@@ -1288,7 +1299,15 @@ class Director:
         expr_only: bool,
         held: bool = False,
     ) -> DirectorDecision:
-        expr_events = [] if held else self._expr_advance(cp, state, cp_ref)
+        # Refused, but tried again: results on record are of an earlier visit.
+        refused = (
+            find_hold(self._pb, state) is None
+            and unsent_tools(self._pb, state)
+            and not caller_left(self._pb, state)
+        )
+        expr_events = (
+            [] if held or refused else self._expr_advance(cp, state, cp_ref)
+        )
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
@@ -1315,6 +1334,7 @@ class Director:
         if not isinstance(spans, dict):
             spans = {}
         events: list[Event] = []
+        repeated: list[str] = []
         for key, value in (verdict.get("slots") or {}).items():
             slot_spec = cp.slots.get(key)
             if slot_spec is None and not self._pb.multi_entity:
@@ -1370,9 +1390,7 @@ class Director:
                 existing is not None
                 and existing.value == coerced
                 and (
-                    # (said again after a "no": it counts as given in this line)
                     existing.status == "confirmed"
-                    and (held or not state.taken_back)
                     # Heard but not agreed to yet: repeating it is no answer,
                     # nothing new to read back, and an event would cut the
                     # Talker's line short.
@@ -1394,6 +1412,7 @@ class Director:
                 # audit-only shadow mode. With no-ops filtered first, anchor_miss
                 # means what it says -- a NEW value with no support in the
                 # caller's turn -- and enforce becomes safe to switch on.
+                repeated.append(_ekey(cp.entity, key))
                 continue
             # G37 anchor check: the Director points at evidence ("spans"),
             # the engine verifies it against the caller's actual turn.
@@ -1570,7 +1589,9 @@ class Director:
                         kind="steer",
                     )
                 )
-                return DirectorDecision(events=events, detour_continues=True)
+                return DirectorDecision(
+                    events=events, repeated=repeated, detour_continues=True
+                )
             if spec is not None:
                 # Terminal-interrupt slot guard: a goodbye should not silently
                 # drop required capture — but ONLY when one wrap question
@@ -1604,7 +1625,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                    return DirectorDecision(events=events)
+                    return DirectorDecision(events=events, repeated=repeated)
                 events.append(
                     AdvanceEvent(
                         from_checkpoint=cp_ref,
@@ -1633,7 +1654,7 @@ class Director:
                             kind="steer",
                         )
                     )
-                return DirectorDecision(events=events)
+                return DirectorDecision(events=events, repeated=repeated)
 
         target = verdict.get("advance")
         if target:
@@ -1673,7 +1694,7 @@ class Director:
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
-                        return DirectorDecision(events=events)
+                        return DirectorDecision(events=events, repeated=repeated)
                     # Computed before rule.set writes — a rule's own set:
                     # stamp must not vouch for its advance; clause (c)
                     # evidence is caller-derived verdict extraction only.
@@ -1773,7 +1794,7 @@ class Director:
             events.append(
                 SteeringNoteEvent(text=" ".join(str(note).split())[:200], kind="steer")
             )
-        return DirectorDecision(events=events)
+        return DirectorDecision(events=events, repeated=repeated)
 
     def _steer_text(
         self, requires: list[str], cp: Checkpoint, state: ConversationState

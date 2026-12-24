@@ -118,6 +118,7 @@ class ConversationState(BaseModel):
     slots: dict[str, SlotValue] = Field(default_factory=dict)
     # Version at which the caller last took their agreement back; 0: it stands.
     taken_back: int = 0
+    agreed_tools: set[str] = Field(default_factory=set)  # agreed to again since
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
     # tools whose last request failed -> its HTTP status, if any
@@ -190,7 +191,10 @@ class ConversationState(BaseModel):
                 continue
             if isinstance(e, AgreementEvent) and (not e.given or e.version not in dead):
                 # Rewinding does not undo a refusal, only a yes.
-                s.taken_back = 0 if e.given else e.version
+                if e.given and e.tools:
+                    s.agreed_tools |= set(e.tools)
+                else:
+                    s.taken_back, s.agreed_tools = 0 if e.given else e.version, set()
                 continue
             if e.version in dead and not isinstance(e, SessionStartEvent):
                 # Rewound: the event's STATE effect is superseded. Speech is

@@ -1165,7 +1165,8 @@ state = ConversationState.fold(agent.event_log, playbook)
   `tool_result`, `env_write`, `session_start` (the per-call date/time
   anchor), `scratchpad`, `summary`, `external`, `degraded`, `session_end`,
   `revert` (rewind: supersede a version range of earlier state effects -
-  see [PlaybookRuntime](#playbookruntime)). Import from
+  see [PlaybookRuntime](#playbookruntime)), `speech_correction` (what was
+  heard of a cut-off line). Import from
   `superdialog.playbook.events`.
 - `ConversationState.fold(log, playbook=None)` - derived snapshot:
   `checkpoint_id`, `slots` (value + provisional/confirmed status +

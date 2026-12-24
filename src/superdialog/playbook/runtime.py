@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import ContextManager, Literal
@@ -55,7 +55,7 @@ from .holds import (
     unsent_tools,
     unsettled,
 )
-from .models import Checkpoint, Playbook, ToolSpec
+from .models import Checkpoint, Playbook, RetrySpec, ToolSpec
 from .pipeline import PipelineRunner
 from .render import render_template
 from .state import ConversationState, _ekey, _superseded_versions
@@ -234,11 +234,21 @@ class PlaybookRuntime:
                 told.pop(key, None)
             self._fill_from_older_line(line, told, judged)
             return heard
-        self._told.update(dict.fromkeys(told, line))
+        self._told.update(dict.fromkeys([*told, *decision.repeated], line))
         if self.state.ended and not judged.ended:
             # A webhook finished the call meanwhile. Say what it said: a verdict
             # on the step before could contradict it ("nothing was booked").
             return heard
+        if self._waits_for_own(judged, told) and not agrees(_whole_answer(judged)):
+            # No answer to what the step still asks for: it may be a "no".
+            self.log.append(AgreementEvent(given=False))
+        overruled = self.state.taken_back > judged.version or any(
+            self.state.slot_value(k) != judged.slot_value(k) for k in guarded
+        )
+        if overruled:
+            # The "yes" was to what they had heard, not to what is new since.
+            kept = [e for e in decision.events if not isinstance(e, AgreementEvent)]
+            decision = decision.model_copy(update={"events": kept})
         if decision.degraded:
             # Loud by design: a silently-degraded Director re-speaks the current
             # checkpoint every turn (greeting loop) with zero console evidence.
@@ -277,12 +287,6 @@ class PlaybookRuntime:
         )
         is_interrupt = advance is not None and advance.rule.startswith("interrupt:")
         state = self.state
-        if state.taken_back != judged.taken_back or any(
-            state.slot_value(k) != judged.slot_value(k) for k in guarded
-        ):
-            # The "yes" was to what they had heard, not to what is new since.
-            kept = [e for e in decision.events if not isinstance(e, AgreementEvent)]
-            decision = decision.model_copy(update={"events": kept})
         # Resume takes priority over drift: at a resume=True interrupt target, if
         # the Director did NOT fire another interrupt (a fresh detour or a real
         # exit like not-interested/goodbye), the detour is done — return to the
@@ -327,7 +331,7 @@ class PlaybookRuntime:
                 and _ekey(e.entity, e.key) in needed
                 for e in events
             )
-            if (answered or stale) and agrees(_whole_answer(judged)):
+            if (answered or stale or overruled) and agrees(_whole_answer(judged)):
                 # A plain "yes" is to the tool, which runs next: the step's rules
                 # judge its result, not this turn's guess, and an older correction
                 # is no longer in flight. Any other move (a refusal) stands.
@@ -717,12 +721,22 @@ class PlaybookRuntime:
 
     def _refused(self) -> bool:
         """The step's tool was refused with all details settled, its own too."""
-        state = self.state
+        return self._own_open(self.state) == set()
+
+    def _waits_for_own(self, judged: ConversationState, told: Iterable[str]) -> bool:
+        """The step's tool waits only for the step's own slots, and the line
+        judged on it gave none of them."""
+        own = self._own_open(judged)
+        return bool(own) and own.isdisjoint(told)
+
+    def _own_open(self, state: ConversationState) -> set[str] | None:
+        """The step's own required slots without a value, when they are all that
+        its guarded tools wait for; None when it has none or waits for more."""
         if find_hold(self._pb, state) or not unsent_tools(self._pb, state):
-            return False
+            return None
         cp = self._pb.checkpoint(state.checkpoint_id or "")
-        own = [k for k, s in cp.slots.items() if s.required]
-        return state.filled(own, entity=cp.entity)
+        own = {_ekey(cp.entity, k) for k, s in cp.slots.items() if s.required}
+        return {k for k in own if state.slot_value(k) is None}
 
     def _take_back(self) -> None:
         """Have the caller agree again before a step sends a guarded tool if they
@@ -732,7 +746,10 @@ class PlaybookRuntime:
             return
         self._doubts.clear()
         state = self.state
-        at_stake = self._moves or unsent_tools(self._pb, state)
+        # On the first line of the call nothing can have been agreed to, unless
+        # a detail is known or the step is about to send a guarded tool.
+        spoke = sum(m.role == "user" for m in state.transcript) > 1
+        at_stake = self._moves and spoke or unsent_tools(self._pb, state)
         if self.guarded and (at_stake or self.guarded & state.slots.keys()):
             self.log.append(AgreementEvent(given=False))
 
@@ -1133,7 +1150,7 @@ class PlaybookRuntime:
                     stopped = True
                 elif tool.requires:
                     self._take_back()
-                    stopped = awaits_yes(self._pb, self.state)
+                    stopped = awaits_yes(self._pb, tool, self.state)
                     stopped = stopped or self._outdated(tool, before)
                 return stopped
 
@@ -1177,10 +1194,18 @@ class PlaybookRuntime:
         ``run_once``, would count towards other details."""
         mw = self._pb.middleware
         last = {e.tool: e.status for e in events if isinstance(e, ToolResultEvent)}
+        done = {e.tool for e in events if isinstance(e, ToolResultEvent) and e.ok}
+        again = {  # every request failed and the author has it sent again
+            s.tool
+            for s in self._pb.pipeline(pipeline_id).steps
+            if s.tool not in done
+            and any(isinstance(to, RetrySpec) for to in s.on.values())
+        }
         called = [
             self._pb.tool(e.tool)
             for e in events
             if isinstance(e, ToolCallEvent)
+            and e.tool not in again
             # turned away for its token: it did nothing
             and not (mw and last.get(e.tool) == mw.on_status)
         ]

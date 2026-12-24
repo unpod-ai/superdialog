@@ -42,6 +42,7 @@ class AgreementEvent(_Base):
 
     type: Literal["agreement"] = "agreement"
     given: bool
+    tools: list[str] = Field(default_factory=list)  # the yes was to these; empty: all
 
 
 class AdvanceEvent(_Base):

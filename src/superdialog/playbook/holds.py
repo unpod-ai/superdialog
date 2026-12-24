@@ -96,17 +96,17 @@ def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
     return "; ".join(parts)
 
 
-def awaits_yes(pb: Playbook, state: ConversationState) -> bool:
+def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
     """The caller took their agreement back: no step runs a tool with ``requires``
     before the next yes. A goodbye step cannot ask, so what was said before it
     does not count there."""
     since = state.checkpoint_entered_version if caller_left(pb, state) else 0
-    return state.taken_back > since
+    return state.taken_back > since and tool.id not in state.agreed_tools
 
 
 def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
     """``tool.requires`` keys that keep a step from running it."""
-    if awaits_yes(pb, state):
+    if awaits_yes(pb, tool, state):
         return list(tool.requires)
     return unmet_requires(pb, tool, state)
 
@@ -168,7 +168,7 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
     guarded = unsent_tools(pb, state)
-    taken_back = bool(guarded) and awaits_yes(pb, state)
+    taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
     for tool in _to_run(pb, state):

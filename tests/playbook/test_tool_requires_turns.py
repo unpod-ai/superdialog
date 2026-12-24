@@ -24,11 +24,11 @@ from superdialog.playbook.events import (
     SteeringNoteEvent,
     UtteranceEvent,
 )
-from superdialog.playbook.holds import agrees
+from superdialog.playbook.holds import agrees, unsettled
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.replay import replay
 from superdialog.playbook.runtime import PlaybookRuntime
-from superdialog.playbook.supervisor import SupervisorDecision
+from superdialog.playbook.supervisor import Supervisor, SupervisorDecision
 from superdialog.playbook.talker import RECOVERY_LINE
 from tests.playbook.test_tool_requires import (
     ON_ENTER_YAML,
@@ -968,6 +968,7 @@ async def test_stop_on_the_way_counts_for_the_look_up_of_the_next_step(
     yaml = _swap(_FIND_ON_ENTER, "      - id: close\n", step + "      - id: close\n")
     yaml = _swap(yaml, "tools:\n", _LOOK_TOOL[:-2] + ", store_response_as: look}\n")
     agent, http = await _agent(yaml, {}, {"no, stop": judged}, _Http(0.1), held=False)
+    agent.runtime.log.append(UtteranceEvent(role="user", text="book it"))
     _write(agent.runtime, "name", "Asha")
     async with anyio.create_task_group() as tg:
         tg.start_soon(agent.runtime.redirect, "b.check", "go")
@@ -1067,6 +1068,7 @@ async def test_answers_the_step_itself_asks_for_take_nothing_back() -> None:
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
     await rt.redirect("b.confirm", "go")
+    await agent.turn("okay")
     await agent.turn("98100")
     assert http.sent == [] and not rt.state.taken_back
     await agent.turn("Pune")
@@ -1690,7 +1692,8 @@ async def test_a_yes_while_collecting_needs_no_second_question(answer: str) -> N
 
 
 async def _taken_back(yaml: str = _LOOK_FIRST, verdicts: dict | None = None):
-    """On the booking step with settled details, after a "no, stop"."""
+    """On the booking step with settled details; "no, stop" during its first
+    request."""
     agent, http = await _agent(yaml, verdicts, {}, _Http(delay=0.1), held=False)
     rt = agent.runtime
     _write(rt, "name", "Asha")
@@ -1701,7 +1704,7 @@ async def _taken_back(yaml: str = _LOOK_FIRST, verdicts: dict | None = None):
         tg.start_soon(rt.redirect, "b.confirm", "go")
         await anyio.sleep(0.03)
         tg.start_soon(rt.on_user_text, "no, stop")
-    assert rt.state.taken_back and [name for name, _ in http.sent] == ["look"]
+    assert rt.state.taken_back and len(http.sent) == 1
     return agent, http
 
 
@@ -1820,3 +1823,192 @@ async def test_a_yes_does_not_cover_what_changed_while_it_was_judged(
     _speak(rt, "6 January, right?")
     await rt.on_user_text("yes")
     assert ("book", changed) in http.sent
+
+
+async def test_a_yes_to_a_call_back_does_not_send_the_booking() -> None:
+    step = (
+        "      - id: callback\n        goal: 'Arrange a call back'\n"
+        "        slots: {phone: {type: str, required: true}}\n"
+        "        on_enter: [call_back]\n"
+    )
+    tool = (
+        "  - {id: call_back, method: POST, url: 'https://api.test/callback',"
+        " tier: irreversible, requires: [phone]}\n"
+    )
+    yaml = _swap(_LOOK_FIRST, "      - id: close\n", step + "      - id: close\n")
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + tool)
+    agent, http = await _taken_back(yaml, {"on 555": _said(phone="555")})
+    rt = agent.runtime
+    await rt.redirect("b.callback", "asked for a call")
+    await agent.turn("on 555")
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["look", "callback"]
+    await rt.redirect("b.confirm", "back to the booking")
+    await agent.turn("great, thanks")
+    assert [name for name, _ in http.sent] == ["look", "callback"]
+    rt.log.append(AgreementEvent(given=False))  # and a new "no" counts for both
+    assert unsettled(rt._pb, rt._pb.tool("call_back"), rt.state)
+    await agent.turn("hm")
+    await agent.turn("yes")
+    assert http.sent[2:] == [("look", None), ("book", _DAY)]
+
+
+@pytest.mark.parametrize("spoken", [True, False])
+async def test_no_then_okay_does_not_book_settled_details(spoken: bool) -> None:
+    yaml = _swap(YAML, 'when: "agrees"', 'when: "caller agrees"')
+    agent, http = await _agent(yaml, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    _speak(rt, "Shall I book 5 January?")
+    await rt.on_user_text("no, don't book it")
+    if spoken:
+        _speak(rt, "All right, I won't.")
+    await rt.on_user_text("okay")
+    assert http.sent == [] and rt.state.checkpoint_id == "b.collect"
+
+
+async def test_refusal_while_the_step_asks_for_its_own_detail_counts() -> None:
+    goal = '        goal: "Book it"\n'
+    slots = "        slots: {phone: {type: str, required: true}}\n"
+    said = {"it's 555 for the callback": _said(phone="555")}
+    yaml = _swap(YAML, goal + "        gate: hard\n", goal + slots)
+    agent, http = await _agent(yaml, said, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    await rt.redirect("b.confirm", "go")
+    await agent.turn("no wait, don't book it")
+    await agent.turn("it's 555 for the callback")
+    assert http.sent == []
+    await agent.turn("yes")
+    assert http.sent == [("book", _DAY)]
+
+
+async def test_supervisor_cannot_redirect_to_the_step_it_is_on() -> None:
+    yaml = _swap(YAML, '"pipeline.ok", judge: expr', '"done", judge: llm')
+    agent, http = await _agent(yaml, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    await rt.redirect("b.confirm", "go")
+    again = SupervisorDecision(action="redirect", to_checkpoint="b.confirm")
+    supervisor = Supervisor(_Director({}), Playbook.from_yaml(yaml))
+    await supervisor.apply(rt, again)
+    assert http.sent == [("book", _DAY)]
+
+
+@pytest.mark.parametrize("retry", [True, False])
+async def test_failed_request_talked_over_is_sent_again_after_a_yes(
+    retry: bool,
+) -> None:
+    on = "{tool: create_booking, on: {failed: {retry: 1, on_exhaust: b.collect}}}"
+    yaml = _swap(YAML, "{tool: create_booking}", on) if retry else YAML
+    http = _Http(delay=0.1, status={"book": [500, 200]})
+    agent, _ = await _agent(yaml, http=http)
+    rt = agent.runtime
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "hello?")
+    assert http.sent == [("book", _DAY)]
+    await agent.turn("hm")
+    await agent.turn("yes")
+    assert http.sent == [("book", _DAY)] * (2 if retry else 1)
+
+
+async def test_repeating_known_details_after_an_overlap_writes_nothing() -> None:
+    said = {"what do you have?": _said(name="Asha", date=_DAY)}
+    agent, _ = await _agent(YAML, said, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    rt.log.append(AgreementEvent(given=False))
+    before = rt.log.version
+    await rt.on_user_text("what do you have?")
+    new = [e for e in rt.log.events if (e.version or 0) > before]
+    assert not any(isinstance(e, SlotWriteEvent) for e in new)
+
+
+async def test_hello_at_pick_up_takes_nothing_back() -> None:
+    goal = '        goal: "Get name and date"\n'
+    yaml = _swap(_soft(YAML), "tools:\n", _LOOK_TOOL)
+    yaml = _swap(yaml, goal, goal + "        on_enter: [look]\n")
+    http = _Http(delay=0.1)
+    director = _Director({})
+    agent = PlaybookAgent(
+        Playbook.from_yaml(yaml),
+        talker_llm=_Talker("Hi!"),
+        director_llm=director,
+        http=http,
+    )
+    rt = director.runtime = agent.runtime
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.start)
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "hello?")
+    assert [name for name, _ in http.sent] == ["look"] and not rt.state.taken_back
+
+
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
+async def test_refused_second_booking_is_not_announced(yaml: str) -> None:
+    agent, http = await _agent(yaml)
+    rt = agent.runtime
+    await rt.on_user_text("yes")
+    assert http.sent == [("book", _DAY)]
+    agent, http = await _agent(
+        _swap(yaml, "terminal: true\n        outcome: booked\n", "goal: 'More?'\n")
+    )
+    rt = agent.runtime
+    await rt.on_user_text("yes")
+    assert rt.state.checkpoint_id == "b.close"
+    _write(rt, "date", "2027-01-06")
+    rt._intercept_llm = _Classifier(False)
+    await rt.redirect("b.confirm", "one more")
+    await rt.on_user_text("go on")
+    assert rt.state.checkpoint_id == "b.confirm" and http.sent == [("book", _DAY)]
+
+
+async def test_a_refusal_logged_while_a_yes_is_judged_wins() -> None:
+    rule = '          - {when: "pipeline.ok", judge: expr, to: b.close}\n'
+    other = "          - {when: 'wants another day', judge: llm, to: b.collect}\n"
+    yaml = _swap(_LOOK_FIRST, rule, rule + other)
+    agent, http = await _taken_back(yaml, {"yes": _said("b.collect")})
+    rt = agent.runtime
+    agent._director_timer._inner.delays["yes"] = 0.1  # type: ignore[attr-defined]
+    _speak(rt, "5 January, right?")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.03)
+        rt.log.append(AgreementEvent(given=False))
+    assert [name for name, _ in http.sent] == ["look"] and rt.state.taken_back
+    assert rt.state.checkpoint_id == "b.confirm"  # and asks there
+
+
+async def test_a_charge_that_worked_is_not_repeated_though_it_has_a_retry() -> None:
+    charge = "tools:\n  - {id: charge, method: POST, url: 'https://api.test/charge'}\n"
+    steps = "[{tool: charge, on: {failed: {retry: 1}}}, {tool: create_booking}]"
+    yaml = _swap(YAML, "[{tool: create_booking}]", steps)
+    agent, http = await _taken_back(_swap(yaml, "tools:\n", charge))
+    await agent.turn("hm")
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["charge"]
+
+
+async def test_goodbye_step_goes_on_when_its_tool_is_refused() -> None:
+    step = (
+        "      - id: bye\n        goal: 'Say goodbye'\n"
+        "        on_enter: [create_booking]\n        advance_when:\n"
+        "          - {when: 'slots.name', judge: expr, to: b.sorry}\n"
+        "      - {id: sorry, say_verbatim: 'Bye.', terminal: true}\n"
+    )
+    yaml = _swap(YAML, "      - id: close\n", step + "      - id: close\n")
+    yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.bye}]\n"
+    agent, http = await _agent(yaml, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    rt._intercept_llm = _Classifier(False)
+    await rt._advance("b.bye", "interrupt:goodbye", [])
+    await rt._quiesce()
+    assert rt.state.checkpoint_id == "b.sorry" and http.sent == []
