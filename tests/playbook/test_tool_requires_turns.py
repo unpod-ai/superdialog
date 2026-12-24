@@ -1801,3 +1801,22 @@ async def test_first_value_from_a_talked_over_line_needs_no_extra_question() -> 
     await _later(agent.runtime)
     await agent.turn("book it")
     assert http.sent == [("book", _DAY)]
+
+
+@pytest.mark.parametrize("changed", ["2027-01-06", _DAY])
+async def test_a_yes_does_not_cover_what_changed_while_it_was_judged(
+    changed: str,
+) -> None:
+    agent, http = await _taken_back()
+    rt = agent.runtime
+    agent._director_timer._inner.delays["yes"] = 0.1  # type: ignore[attr-defined]
+    _speak(rt, "5 January, right?")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.03)
+        _write(rt, "date", changed)  # by a webhook, say
+    booked = [body for name, body in http.sent if name == "book"]
+    assert booked == ([_DAY] if changed == _DAY else [])
+    _speak(rt, "6 January, right?")
+    await rt.on_user_text("yes")
+    assert ("book", changed) in http.sent

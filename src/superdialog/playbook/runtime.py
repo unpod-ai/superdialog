@@ -277,6 +277,12 @@ class PlaybookRuntime:
         )
         is_interrupt = advance is not None and advance.rule.startswith("interrupt:")
         state = self.state
+        if state.taken_back != judged.taken_back or any(
+            state.slot_value(k) != judged.slot_value(k) for k in guarded
+        ):
+            # The "yes" was to what they had heard, not to what is new since.
+            kept = [e for e in decision.events if not isinstance(e, AgreementEvent)]
+            decision = decision.model_copy(update={"events": kept})
         # Resume takes priority over drift: at a resume=True interrupt target, if
         # the Director did NOT fire another interrupt (a fresh detour or a real
         # exit like not-interested/goodbye), the detour is done — return to the
