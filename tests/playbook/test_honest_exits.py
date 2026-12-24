@@ -181,11 +181,12 @@ async def test_last_line_of_the_call_still_knows_it_failed(answer: int) -> None:
 
 @pytest.mark.parametrize("answer", [409, 504])
 @pytest.mark.parametrize("on_failure", [True, False])
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
 async def test_auto_step_does_not_move_on_after_a_failed_booking(
-    answer: int, on_failure: bool
+    yaml: str, answer: int, on_failure: bool
 ) -> None:
     yaml = _swap(
-        YAML, "        gate: hard\n", "        gate: hard\n        auto: true\n"
+        yaml, "        gate: hard\n", "        gate: hard\n        auto: true\n"
     )
     if on_failure:
         yaml = _with_failure_step(yaml)

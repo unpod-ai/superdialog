@@ -311,6 +311,7 @@ async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:
         await rt.on_external(PAID.model_copy())
     await rt.on_external(OFF)  # the 6th
     _write(rt, "date", "2027-01-05")
+    _hear(rt, "and the 5th?")
     await rt.on_external(PAID.model_copy())
     assert http.sent == ["book", "book", "cancel"]
     _write(rt, "date", "2027-01-06")

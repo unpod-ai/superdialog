@@ -51,14 +51,16 @@ class Judge:
         return answer if isinstance(answer, str) else json.dumps(answer)
 
 
-async def _asked(*answers: object, yaml: str = YAML, verdicts=(), http=None):
+async def _asked(
+    *answers: object, yaml: str = YAML, verdicts=(), http=None, date="provisional"
+):
     """In the booking step; the agent has just asked whether to book."""
     http = http or Http()
     judge = Judge(*answers)
     rt, _ = _rt(yaml, verdicts, http=http, intercept_llm=judge)
     await rt.start()
     _write(rt, "name", "Asha")
-    _write(rt, "date", "2027-01-05", "provisional")
+    _write(rt, "date", "2027-01-05", date)
     await rt.redirect("b.confirm", "go")
     _speak(rt, ASK)
     return rt, http, judge
@@ -105,6 +107,7 @@ async def test_the_agent_is_told_to_ask_for_permission() -> None:
         {"agrees": True},
         {**YES, "agrees": "true"},
         {**YES, "changes_or_stops": None},
+        {**YES, "answers_permission": False},
         {"allow": True},
         CHANGE,
     ],
@@ -126,11 +129,23 @@ async def test_asking_twice_in_vain_ends_on_the_failure_step() -> None:
 
 @pytest.mark.parametrize("answer", [ASIDE, CHANGE])
 async def test_questions_and_corrections_do_not_use_up_the_patience(answer) -> None:
-    rt, http, _ = await _asked(answer)
+    rt, http, judge = await _asked(answer, date="confirmed")
     for text in ("is there parking?", "how long is it?", "make it later", "and you?"):
         await rt.on_user_text(text)
         _speak(rt, ASK)
     assert rt.state.checkpoint_id == "b.confirm" and http.sent == []
+    assert len(judge.seen) == 5  # once on entry, once per turn
+
+
+async def test_a_no_before_the_question_was_asked_does_not_count() -> None:
+    rt, http, _ = await _asked(NO, date="confirmed", verdicts=[_said("b.confirm")])
+    await rt._advance("b.collect", "llm:0", [])
+    await rt.on_user_text("so")  # enters the step again: not asked there yet
+    assert rt.state.checkpoint_id == "b.confirm" and rt.state.refusals == 0
+    await rt.on_user_text("not yet")
+    assert rt.state.checkpoint_id == "b.confirm" and rt.state.refusals == 1
+    await rt.on_user_text("no")
+    assert rt.state.checkpoint_id == "b.unbooked" and http.sent == []
 
 
 async def test_caller_can_leave_after_a_refusal() -> None:
@@ -166,10 +181,10 @@ async def test_nothing_else_of_the_step_goes_out_before_the_go_ahead() -> None:
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
     await rt.redirect("b.confirm", "go")
-    assert http.sent == []
+    assert http.sent == [] and len(rt._intercept_llm.seen) == 1
     _speak(rt, ASK)
     await rt.on_user_text("yes")
-    assert http.sent == ["sms", "book"]
+    assert http.sent == ["sms", "book"] and len(rt._intercept_llm.seen) == 2
 
 
 # -- one go-ahead, one attempt, these details --------------------------------
@@ -189,19 +204,26 @@ async def test_a_refused_booking_needs_a_new_go_ahead() -> None:
     assert judge.seen[-1].index("used up") < judge.seen[-1].index("try again")
 
 
-async def test_go_ahead_does_not_cover_a_detail_changed_since() -> None:
-    rt, http, judge = await _asked(YES, NO)
+@pytest.mark.parametrize(
+    "tool, date, sent",
+    [
+        ("create_booking", "2027-01-05", ["book"]),
+        ("create_booking", "2027-01-06", []),
+        ("another_tool", "2027-01-05", []),
+    ],
+)
+async def test_go_ahead_covers_this_tool_with_these_details(
+    tool: str, date: str, sent: list[str]
+) -> None:
+    rt, http, _ = await _asked(NO)
     rt.log.append(
         PermissionEvent(
-            tools=["create_booking"],
-            details={"name": "Asha", "date": "2027-01-05"},
-            granted=True,
+            tools=[tool], details={"name": "Asha", "date": "2027-01-05"}, granted=True
         )
     )
-    _write(rt, "date", "2027-01-06")
-    judge.answers = [NO]
+    _write(rt, "date", date)
     await rt._quiesce()
-    assert http.sent == []
+    assert http.sent == sent
 
 
 async def test_go_ahead_survives_a_restored_session() -> None:
