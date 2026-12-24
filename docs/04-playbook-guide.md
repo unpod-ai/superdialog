@@ -952,12 +952,14 @@ tool, so it holds wherever the tool runs:
   `on_failure`, or ends the call with no `outcome`. A tool that must still run
   there (saving a lead) needs `gate: soft` on the slots it `requires`.
 - What the caller says while a look-up runs is judged before the tool is sent
-  (it waits up to 3 seconds for that). This needs a host that passes the new
+  (it waits up to 3 seconds for that; a line whose verdict fails or comes later
+  does not stop the tool). This needs a host that passes the new
   line on at once: one that first waits for the interrupted stream's `aclose()`
   waits for the booking too.
-- When the caller goes on before the agent has answered, the lines are judged as
-  one: only the last verdict moves the call. A detail given or corrected in an
-  earlier line is kept.
+- When the caller goes on before the agent has answered, only the verdict on the
+  last line moves the call; a detail given or corrected in an earlier line is
+  kept. Once they have said more, an earlier "yes" no longer leads into a step
+  that runs the tool, even if the agent was speaking: it may have to ask again.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts

@@ -57,6 +57,8 @@ class _TurnMark:
     started: float  # time.monotonic() when the turn began
     director: asyncio.Future | None = None
     spoke: bool = False  # any non-filler reply text was handed to the host
+    filler: str = ""  # handed to the host, but in no logged line
+    over: bool = False  # the turn's cleanup is done
 
 
 def _mid_sentence(chunks: list[SpeechChunk]) -> bool:
@@ -328,7 +330,13 @@ class PlaybookAgent:
             # user turn): there is no utterance of THIS turn to correct —
             # correcting an older one would corrupt history.
             return
-        words = (heard_text or "").split()
+        heard = " ".join((heard_text or "").split())
+        filler = " ".join(self._last_turn.filler.split()) if self._last_turn else ""
+        if heard.startswith(filler):
+            heard = heard[len(filler) :]
+        elif filler.startswith(heard):
+            heard = ""  # nothing of a logged line
+        words = heard.split()
         if lines[-1].text.split()[: len(words)] == words:
             lines = lines[-1:]  # the host reports the last line alone
         for line in lines[:-1]:  # heard before the last line, so not part of it
@@ -515,6 +523,8 @@ class PlaybookAgent:
                     )
                 finally:
                     quiescent.set()
+                if mark.over:  # the host cancelled the turn before this landed
+                    await self._save_ended()
 
         async def director_done() -> ConversationState:
             # Event-guarded: idempotent and cancellation-safe, as the
@@ -628,7 +638,9 @@ class PlaybookAgent:
                     # GeneratorExit may be thrown here on barge-in: it unwinds
                     # straight to the finally (no task group to exit), so the
                     # foreign-task abort is clean.
-                    if not chunk.filler:
+                    if chunk.filler:
+                        mark.filler += chunk.text
+                    else:
                         mark.spoke = True
                     yield StreamChunk(text=chunk.text)
             else:
@@ -643,9 +655,13 @@ class PlaybookAgent:
                 self._talker_timer.end_turn()
                 await speech.aclose()  # close the Talker's LLM stream now
                 # Let the Director's decision land. ``wait`` keeps a cancel of this
-                # turn out of it: what the caller said must still be judged.
+                # turn out of it: with a guarded tool at stake, what the caller
+                # said must still be judged. Without one the verdict is dropped.
                 try:
-                    await asyncio.wait({director})
+                    if self.runtime.guarded:
+                        await asyncio.wait({director})
+                    else:
+                        await director
                 except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
                     pass
                 talker_text = "".join(
@@ -710,13 +726,8 @@ class PlaybookAgent:
                 # supervisor — the next completed turn sees the same drop.
                 if completed_normally:
                     await self._compact_dropped_turns()
-                if (
-                    self._traversal_dir
-                    and self.runtime.state.ended
-                    and not self._traversal_saved
-                ):
-                    self._traversal_saved = True
-                    await self._auto_save_traversal()
+                mark.over = True
+                await self._save_ended()
         # Reached only on normal completion — a GeneratorExit raised at the
         # yield above propagates out of the finally, so the host's aclose()
         # stays clean and the pass-through below is skipped on abort.
@@ -757,6 +768,16 @@ class PlaybookAgent:
                 full = (full + " " + "".join(fresh).strip()).strip()
         yield StreamChunk(done=True, turn=Turn(text=full, metadata=self._metadata()))
 
+    async def _save_ended(self) -> None:
+        """Save the traversal, once, when the session has ended."""
+        if (
+            self._traversal_dir
+            and self.runtime.state.ended
+            and not self._traversal_saved
+        ):
+            self._traversal_saved = True
+            await self._auto_save_traversal()
+
     async def _rewind_unanswered_fragment(self) -> None:
         """Undo the previous turn's routing when the caller was still talking.
 
@@ -774,8 +795,9 @@ class PlaybookAgent:
         In a playbook with ``requires`` nothing is awaited here: this line may be
         to stop a booking, so it has to reach the log at once. The move of a
         verdict still pending is dropped (the verdict on this line covers both),
-        and one that landed is rewound. It stands when it sent something or gave
-        a guarded tool a detail, and while such a tool is in flight.
+        and one that landed is rewound. It stands when it sent something, may be
+        sending it, gave a guarded tool a detail or left the step that runs one,
+        and while such a tool is in flight.
         """
         prev, self._last_turn = self._last_turn, None
         if prev is None or prev.spoke:
@@ -783,13 +805,14 @@ class PlaybookAgent:
         if time.monotonic() - prev.started > _FRAGMENT_WINDOW_S:
             return
         live = prev.director is not None and not prev.director.done()
-        if any(t.requires for t in self._playbook.tools):
+        if self.runtime.guarded:
             if self.runtime.guarding():
                 return
-            if live:
-                self.runtime.drop_move(prev.user_version)
+            if live and self.runtime.drop_move(prev.user_version):
                 return
             if self.runtime.must_stand(prev.user_version):
+                return
+            if live and self.runtime.step_acts():
                 return
         elif live and prev.director is not None:
             try:
