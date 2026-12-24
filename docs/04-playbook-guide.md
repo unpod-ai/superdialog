@@ -951,15 +951,21 @@ tool, so it holds wherever the tool runs:
   stays unsent and logged, and the step takes its `expr` rules, then
   `on_failure`, or ends the call with no `outcome`. A tool that must still run
   there (saving a lead) needs `gate: soft` on the slots it `requires`.
-- What the caller says while a look-up runs is judged before the tool is sent
-  (it waits up to 3 seconds for that; a line whose verdict fails or comes later
-  does not stop the tool). This needs a host that passes the new
-  line on at once: one that first waits for the interrupted stream's `aclose()`
-  waits for the booking too.
+- Anything but a plain "yes" that the caller says while the step is running (a
+  look-up, say), or before their previous line has been judged, takes the
+  agreement back: a tool with `requires` that has not been sent yet waits, and
+  its details are read back again, also those with `gate: soft`. So "hello?"
+  costs a question, and "stop" never comes too late because a model is slow. A
+  webhook has nobody to ask: it waits up to 3 seconds for the verdict on what
+  the caller just said, then goes by the details.
+- Pass the caller's next line on as soon as you have it. Closing a reply that was
+  cut off (`aclose()`) no longer waits for the step in a playbook with
+  `requires`: the run goes on in the background, so do not tear down the event
+  loop at once when the caller hangs up after a "yes".
 - When the caller goes on before the agent has answered, only the verdict on the
-  last line moves the call; a detail given or corrected in an earlier line is
-  kept. Once they have said more, an earlier "yes" no longer leads into a step
-  that runs the tool, even if the agent was speaking: it may have to ask again.
+  last line moves the call. A detail given or corrected in an earlier line is
+  kept, unless a later line gave it too, but a request in it ("call me instead")
+  counts only if that last verdict takes it up.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts

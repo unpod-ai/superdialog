@@ -34,6 +34,8 @@ class SlotWriteEvent(_Base):
     # it even as provisional (it is re-confirmed like any hard-slot fill).
     # Without this the fold's never-downgrade rule drops the correction.
     correction: bool = False
+    # The caller said something else before the tool it was agreed for was sent.
+    reopened: bool = False
 
 
 class AdvanceEvent(_Base):

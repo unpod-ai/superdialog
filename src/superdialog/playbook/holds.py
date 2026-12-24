@@ -101,7 +101,9 @@ def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> li
         slot = state.slots.get(key)
         if slot is None or slot.value is None:
             unmet.append(key)
-        elif slot.status != "confirmed" and _must_confirm(pb, tool, key):
+        elif slot.status != "confirmed" and (
+            slot.reopened or _must_confirm(pb, tool, key)
+        ):
             unmet.append(key)
     return unmet
 
@@ -170,7 +172,9 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     )
 
 
-def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
+def with_tool_slots(
+    pb: Playbook, cp: Checkpoint, reopened: frozenset[str] = frozenset()
+) -> Checkpoint:
     """``cp`` plus the slots its tools ``require``, so a step that is held back
     on a detail can also take it (or a correction) from the caller. Unless the
     author gated the slot, it is as strict here as the tool needs it to be.
@@ -182,7 +186,7 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
             spec = cp.slots.get(bare) or pb.slot_spec(bare, cp.entity)
             if spec is None or _ekey(cp.entity, bare) != key:
                 continue
-            if spec.gate is None and _must_confirm(pb, tool, key):
+            if key in reopened or spec.gate is None and _must_confirm(pb, tool, key):
                 spec = spec.model_copy(update={"gate": "hard"})
             if bare not in extra or spec.gate == "hard":
                 extra[bare] = spec

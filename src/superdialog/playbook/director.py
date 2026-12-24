@@ -1135,7 +1135,11 @@ class Director:
         if state.checkpoint_id is None or state.ended:
             return DirectorDecision()
         cp_ref = state.checkpoint_id
-        cp = with_tool_slots(self._pb, self._pb.checkpoint(cp_ref))
+        cp = with_tool_slots(
+            self._pb,
+            self._pb.checkpoint(cp_ref),
+            frozenset(k for k, s in state.slots.items() if s.reopened),
+        )
         hold = find_hold(self._pb, state)
         # The caller is being asked for a tool's details: the LLM-free shortcuts
         # must not leave the step before the answer is read.

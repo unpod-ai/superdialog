@@ -62,6 +62,7 @@ class SlotValue(BaseModel):
     by: str
     version: int
     entity: str = "caller"  # whose slot; "caller" stays backward compatible
+    reopened: bool = False
 
 
 class ToolResult(BaseModel):
@@ -239,6 +240,7 @@ class ConversationState(BaseModel):
                     by=e.by,
                     version=e.version,
                     entity=e.entity,
+                    reopened=e.reopened,
                 )
                 if spec and not unchanged:
                     for dep in spec.invalidates:

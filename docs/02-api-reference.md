@@ -768,7 +768,8 @@ defaults.
 - **Barge-in safety** - aborting the stream (host `aclose()` or
   cancellation) interrupts *speech*, not the state machine: the Director
   runs to completion in a shielded scope, partial Talker speech is logged
-  exactly once, and `check_repairs` still runs.
+  exactly once, and `check_repairs` still runs. In a playbook with a tool that
+  `requires` details, `aclose()` returns without waiting for the Director.
 - **Hard-gate barrier** - at a `gate: hard` checkpoint the Talker waits up
   to `barrier_timeout` for the quiescent state; on timeout it speaks a
   filler line, waits up to `hold_timeout`, then degrades to a hold line

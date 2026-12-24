@@ -1531,11 +1531,7 @@ def test_agreement_check_is_fast_on_a_looping_transcript() -> None:
     assert time.monotonic() - started < 1
 
 
-async def test_late_refusal_does_not_deny_a_booking_a_webhook_made(
-    monkeypatch,
-) -> None:
-    # The webhook does not wait out this very verdict here.
-    monkeypatch.setattr("superdialog.playbook.runtime._JUDGE_WAIT_S", 0.01)
+async def test_booking_a_webhook_sets_off_waits_for_the_refusal_being_judged() -> None:
     rt, http = await _blocked_on_date(DECLINE_YAML, [_DECLINE])
     evaluate = rt._director.evaluate
 
@@ -1547,9 +1543,8 @@ async def test_late_refusal_does_not_deny_a_booking_a_webhook_made(
         return decision
 
     rt._director.evaluate = overtaken  # type: ignore[method-assign]
-    heard = await rt.on_user_text("no, leave it")
-    assert len(http.calls) == 1 and rt.state.outcome == "booked"
-    assert heard == ["Booked for Asha.", "Goodbye."]
+    await rt.on_user_text("no, leave it")
+    assert http.calls == [] and rt.state.outcome == "declined"
 
 
 async def test_goodbye_ends_an_unguarded_call_though_a_webhook_moves_it() -> None:

@@ -294,7 +294,7 @@ async def test_correction_while_the_yes_is_judged_stops_the_booking() -> None:
     assert agent.runtime.state.slots["date"].value == "2027-01-06"
 
 
-async def test_booking_waits_for_a_line_from_the_moment_it_is_logged() -> None:
+async def test_webhook_waits_for_a_line_from_the_moment_it_is_logged() -> None:
     """Its verdict has not even been asked for yet, only the line is there."""
     agent, _ = await _ready()
     rt = agent.runtime
@@ -433,12 +433,17 @@ async def test_refusal_that_took_effect_is_not_rewound(yaml: str) -> None:
 
 async def test_step_entered_again_during_its_look_up_books_once() -> None:
     yaml = _swap(_LOOK_ON_ENTER, "    tier: irreversible\n", _ONCE)
-    said = {"no, stop": _said("b.collect"), "book it then": _said("b.confirm")}
+    go = _said("b.confirm")
+    said = {"no, stop": _said("b.collect"), "book it then": go}
+    said[("b.collect", "yes")] = go
     agent, http = await _agent(_refusable(yaml), said, {}, _Http(delay=0.2))
     await _cut(agent, "yes")
     await _cut(agent, "no, stop")
     with anyio.fail_after(2):  # the two entries used to wait for each other
         await agent.turn("book it then")
+        await _later(agent.runtime)
+        assert [name for name, _ in http.sent] == ["look"]  # "stop" still counts
+        await agent.turn("yes")
         await _later(agent.runtime)
     assert [name for name, _ in http.sent].count("book") == 1
     assert agent.runtime._in_flight == []
@@ -693,11 +698,13 @@ async def test_refusal_during_the_look_up_stops_the_booking(
     assert agent.runtime.state.checkpoint_id == "b.collect"
 
 
-@pytest.mark.parametrize("line, booked", [("wait, the 6th", 0), ("hello?", 1)])
+@pytest.mark.parametrize("line", ["wait, the 6th", "hello?", "yes please"])
 @pytest.mark.parametrize("how", ["pipeline", "on_enter", "webhook"])
-async def test_booking_waits_for_the_line_being_judged(
-    how: str, line: str, booked: int
+async def test_only_a_yes_during_the_look_up_lets_the_booking_go(
+    how: str, line: str
 ) -> None:
+    """A webhook has nobody to ask again: it goes by the verdict."""
+    booked = line == "yes please" or (how == "webhook" and line == "hello?")
     yaml = _LOOK_ON_ENTER if how == "on_enter" else _LOOK_FIRST
     fix = {"wait, the 6th": _said(date="2027-01-06")}
     agent, http = await _agent(yaml, fix, {line: 0.15}, _Http(delay=0.05), held=False)
@@ -715,7 +722,8 @@ async def test_booking_waits_for_the_line_being_judged(
     assert [name for name, _ in http.sent] == ["look"] + ["book"] * booked
 
 
-async def test_booking_does_not_wait_for_a_verdict_for_ever(monkeypatch) -> None:
+@pytest.mark.parametrize("webhook", [True, False])
+async def test_nothing_waits_for_a_verdict_for_ever(monkeypatch, webhook: bool) -> None:
     monkeypatch.setattr(runtime_mod, "_JUDGE_WAIT_S", 0.05)
     agent, http = await _agent(_LOOK_FIRST, {}, {"hello?": 0.5}, held=False)
     rt = agent.runtime
@@ -725,8 +733,138 @@ async def test_booking_does_not_wait_for_a_verdict_for_ever(monkeypatch) -> None
         tg.start_soon(rt.on_user_text, "hello?")
         await anyio.sleep(0.01)
         with anyio.fail_after(0.3):
-            await rt.redirect("b.confirm", "go")
-        assert ("book", "2027-01-05") in http.sent
+            if webhook:
+                await rt.on_external(ExternalEvent(kind="webhook", name="paid"))
+            else:
+                await rt.redirect("b.confirm", "go")
+        assert (("book", "2027-01-05") in http.sent) is webhook
+
+
+_CALL_BACK = _swap(
+    _refusable(_LOOK_FIRST),
+    "      - id: close\n",
+    "      - {id: callback, goal: 'Call back', on_enter: [call_back]}\n"
+    "      - id: close\n",
+)
+_CALL_BACK = _swap(
+    _swap(
+        _CALL_BACK,
+        _REFUSE,
+        _REFUSE + '          - {when: "wants a call", judge: llm, to: b.callback}\n',
+    ),
+    "tools:\n",
+    "tools:\n  - {id: call_back, method: POST, url: 'https://api.test/call_back',"
+    " tier: compensable, requires: [name]}\n",
+)
+
+
+@pytest.mark.parametrize("gap", [0.02, 0.15, 0.25])
+@pytest.mark.parametrize("then", ["Thank you", "okay", "hello?"])
+async def test_refusal_towards_another_guarded_step_is_not_lost(
+    gap: float, then: str
+) -> None:
+    """The verdict on the first line came after the second one was said."""
+    said = {"no, call me instead": _said("b.callback")}
+    slow = {"no, call me instead": 0.1}
+    agent, http = await _agent(_CALL_BACK, said, slow, _Http(delay=0.3))
+    await _cut(agent, "yes")
+    await _cut(agent, "no, call me instead", gap)
+    await agent.turn(then)
+    await _later(agent.runtime)
+    assert "book" not in [name for name, _ in http.sent]
+
+
+async def test_quick_stop_is_not_held_up_by_a_stalled_line() -> None:
+    stop = {"no, stop": _said("b.collect")}
+    agent, http = await _agent(
+        _refusable(_LOOK_FIRST), stop, {"um, so": 5.0}, _Http(delay=0.1)
+    )
+    await _cut(agent, "yes")
+    await _cut(agent, "um, so", 0.01)
+    with anyio.fail_after(1):
+        await agent.turn("no, stop")
+    assert [name for name, _ in http.sent] == ["look"]
+    assert agent.runtime.state.checkpoint_id == "b.collect"
+
+
+async def test_yes_to_the_new_read_back_books_despite_a_stalled_line() -> None:
+    """The stalled line takes the first yes back, not every later one."""
+    agent, http = await _agent(_LOOK_FIRST, {}, {"um, so": 5.0}, _Http(delay=0.1))
+    await _cut(agent, "yes")
+    await _cut(agent, "um, so", 0.01)
+    await asyncio.sleep(0.15)
+    assert [name for name, _ in http.sent] == ["look"]
+    _speak(agent.runtime, "5 January, right?")
+    with anyio.fail_after(1):
+        await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["look", "look", "book"]
+
+
+async def test_agent_may_ask_again_for_what_was_taken_back() -> None:
+    """A note told it not to: it had the detail when the caller said "yes"."""
+    agent, _ = await _agent(_refusable(_LOOK_FIRST), http=_Http(delay=0.1))
+    await _cut(agent, "yes")
+    await _cut(agent, "no, stop")
+    await agent.runtime.check_repairs()
+    assert "instead of re-asking" not in (agent.runtime.state.steering_note or "")
+    await _later(agent.runtime)
+
+
+@pytest.mark.parametrize("soft", [True, False])
+async def test_older_correction_is_read_back_and_does_not_pass_as_agreed(
+    soft: bool,
+) -> None:
+    said = {"no, the 7th": _said(date="2027-01-07"), "book it": _said("b.confirm")}
+    yaml = _soft(YAML) if soft else YAML
+    agent, http = await _agent(yaml, said, {"no, the 7th": 0.1}, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    _speak(rt, "Asha, on 5 January. Shall I book it?")
+    await _cut(agent, "no, the 7th", 0.01)
+    await agent.turn("book it")
+    await _later(rt)
+    slot = rt.state.slots["date"]
+    assert (slot.value, slot.status) == ("2027-01-07", "provisional")
+    assert http.sent == []
+
+
+async def test_older_line_does_not_undo_what_a_webhook_wrote_since() -> None:
+    fix = {"no, the 7th": _said(date="2027-01-07")}
+    agent, _ = await _agent(YAML, fix, {"no, the 7th": 0.1}, held=False)
+    _write(agent.runtime, "date", "2027-01-05")
+    await _cut(agent, "no, the 7th", 0.01)
+    await _cut(agent, "hm", 0.01)
+    _write(agent.runtime, "date", "2027-01-08")
+    await _later(agent.runtime)
+    assert agent.runtime.state.slots["date"].value == "2027-01-08"
+
+
+@pytest.mark.parametrize("yaml", [_LOOK_FIRST, _LOOK_ON_ENTER])
+async def test_host_that_waits_for_the_cut_off_reply_can_still_stop(yaml: str) -> None:
+    """``aclose()`` used to return only once the booking was made."""
+    stop = {"no, stop": _said("b.collect")}
+    agent, http = await _agent(_refusable(yaml), stop, {}, _Http(delay=0.3))
+    agent._talker._barrier_timeout = 0.01
+    stream = agent.stream_turn("yes")
+    assert (await anext(stream)).text  # the filler; the look-up is running
+    with anyio.fail_after(0.1):
+        await stream.aclose()
+    await agent.turn("no, stop")
+    await _later(agent.runtime)
+    assert [name for name, _ in http.sent] == ["look"]
+
+
+async def test_booking_goes_out_after_the_reply_was_cut_off() -> None:
+    """Interrupting the agent is not refusing."""
+    agent, http = await _agent(_LOOK_FIRST, http=_Http(delay=0.1))
+    agent._talker._barrier_timeout = 0.01
+    stream = agent.stream_turn("yes")
+    await anext(stream)
+    await stream.aclose()
+    await _later(agent.runtime)
+    assert [name for name, _ in http.sent] == ["look", "book"]
+    assert agent.runtime.state.outcome == "booked"
 
 
 async def test_changed_detail_is_not_replayed_after_a_token_refresh() -> None:

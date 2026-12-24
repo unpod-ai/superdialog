@@ -657,9 +657,13 @@ class PlaybookAgent:
                 # Let the Director's decision land. ``wait`` keeps a cancel of this
                 # turn out of it: with a guarded tool at stake, what the caller
                 # said must still be judged. Without one the verdict is dropped.
+                # A reply that was cut off does not wait: the host may hold back
+                # the caller's next line until this returns, and "stop" has to
+                # arrive before the tool is sent.
                 try:
                     if self.runtime.guarded:
-                        await asyncio.wait({director})
+                        if completed_normally or stale_cut:
+                            await asyncio.wait({director})
                     else:
                         await director
                 except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
@@ -793,9 +797,9 @@ class PlaybookAgent:
         previous routing in place.
 
         In a playbook with ``requires`` nothing is awaited here: this line may be
-        to stop a booking, so it has to reach the log at once. The move of a
-        verdict still pending is dropped (the verdict on this line covers both),
-        and one that landed is rewound. It stands when it sent something, may be
+        to stop a booking, so it has to reach the log at once. A verdict still
+        pending moves nothing any more (the one on this line covers both), and
+        one that landed is rewound. It stands when it sent something, may be
         sending it, gave a guarded tool a detail or left the step that runs one,
         and while such a tool is in flight.
         """
@@ -808,7 +812,7 @@ class PlaybookAgent:
         if self.runtime.guarded:
             if self.runtime.guarding():
                 return
-            if live and self.runtime.drop_move(prev.user_version):
+            if live and self.runtime.judging(prev.user_version):
                 return
             if self.runtime.must_stand(prev.user_version):
                 return
