@@ -906,24 +906,30 @@ uses to advance; an `irreversible` one needs every required slot
 *confirmed* and the caller's go-ahead for it.
 
 **The go-ahead.** A caller who agrees to a date has not asked to book. Right
-before an `irreversible` tool is sent, a model judges three things: does the
-caller's last turn answer a request for permission to do this, do they agree,
-and do they change anything or ask to wait? Anything but yes, yes, no sends
-nothing, and so does an error. It is the Director's model unless the host
+before an `irreversible` tool is sent, a model judges whether the caller's last
+turn answers a request for permission to do this, whether they agree, whether
+they change anything or ask to wait, and whether they decline. Anything but a
+clear go-ahead sends nothing, and so does an error. It is the Director's model unless the host
 passes a faster one as `PlaybookAgent(intercept_llm=...)`; expect one more model
 call on the turn that books.
 
 - The Talker is told to read the details back and end with a question such as
   "Shall I book it?". A "yes" to anything else neither books nor confirms.
-- One go-ahead covers one attempt with exactly those details. A changed detail,
-  or a retry after a refusal by the API, needs a new one. Retries inside one
-  pipeline run do not.
-- After two answers that were not a go-ahead the step takes `on_failure`.
-  Side questions and corrections do not count.
+- One go-ahead covers one attempt with exactly those details, and ends when the
+  caller speaks again. A changed detail, or a retry after a refusal by the API,
+  needs a new one. Retries inside one pipeline run do not.
+- After two refusals the step takes `on_failure`. Questions, corrections and
+  "hold on" do not count; give the step a `turn_budget` to limit those.
+- "Yes, book it, bye!" books first. A plain goodbye ends the call as usual.
+- If a step runs several `irreversible` tools, one go-ahead covers them all, and
+  the Talker is told to name each. A tool its `when` skips is left out.
+- A "no, wait" said while an earlier tool of the same pipeline runs comes too
+  late to stop the rest. Put a tool that cannot be undone first.
 - A webhook, a silence or a supervisor cannot ask: they need a go-ahead given
   earlier in the call.
 - Loading fails if an `irreversible` tool has no `requires`, or a step that runs
-  one has no `on_failure`. That step also has to cover "nothing was booked":
+  one has no `on_failure`, is `strict` (it could not ask), or lists the tool in
+  both `on_enter` and its pipeline. The `on_failure` step also has to cover "nothing was booked":
   `slots.error_context` contains `result unknown` only when a pipeline's request
   may have gone through (see `examples/playbooks/booking.yaml`).
 

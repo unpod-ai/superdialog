@@ -807,7 +807,12 @@ async def test_blocked_step_never_speaks_its_success_line(strict: bool) -> None:
             assert "still need confirmation of: date" in messages[0]["content"]
             yield "Is that 5 January?"
 
-    yaml = _swap(YAML, "gate: hard", f"gate: hard\n        strict: {strict}")
+    # A strict step may not run an irreversible tool at all.
+    yaml = _swap(
+        COMPENSABLE_YAML if strict else YAML,
+        "gate: hard",
+        f"gate: hard\n        strict: {strict}",
+    )
     rt, _ = await _blocked_on_date(yaml)
     said = "".join([c.text async for c in Talker(rt._pb, Talk()).speak(rt.state)])
     assert "Booked" not in said

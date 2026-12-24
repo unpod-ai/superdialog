@@ -256,6 +256,9 @@ class ConversationState(BaseModel):
             if isinstance(e, ToolCallEvent):
                 calls.append(e)
                 s.called_at[e.tool] = e.version
+                if s.permission is not None:  # one go-ahead, one attempt
+                    left = [t for t in s.permission.tools if t != e.tool]
+                    s.permission = s.permission.model_copy(update={"tools": left})
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
             # Before the revert check: a revert does not un-send a request.
@@ -299,6 +302,7 @@ class ConversationState(BaseModel):
                 )
                 if e.role == "user":
                     s.user_turns_in_checkpoint += 1
+                    s.permission = None  # they may have changed their mind
                     if e.language:
                         # Adhere to the bridge's per-turn detection; sticky
                         # against a missing signal so an undetected turn never

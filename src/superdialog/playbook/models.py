@@ -843,8 +843,22 @@ class Playbook(BaseModel):
                 )
         for jid, j in self.journeys.items():
             for cp in j.checkpoints:
+                steps = self.pipeline(cp.pipeline).steps if cp.pipeline else []
                 for t in self.step_tools(cp):
-                    if t.tier == "irreversible" and not cp.on_failure:
+                    if t.tier != "irreversible":
+                        continue
+                    if t.id in cp.on_enter and t.id in {s.tool for s in steps}:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r} twice: "
+                            "keep it in `on_enter` or in the pipeline"
+                        )
+                    if cp.strict:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r} but is "
+                            "`strict`: it only speaks its own line, so it cannot "
+                            "ask the caller whether to go ahead"
+                        )
+                    if not cp.on_failure:
                         raise ValueError(
                             f"{jid}.{cp.id} runs irreversible tool {t.id!r}: set "
                             "`on_failure` to the step that says it was not done, or "

@@ -88,7 +88,7 @@ _CUT = "%s: cut short, not repeatable"
 #: Deny reason when the step changed during the classifier call.
 _MOVED_ON = "the call has moved on"
 _MAX_REFUSALS = 2  # answers to "shall I?" that were not a yes
-_PERMISSION_KEYS = ("answers_permission", "agrees", "changes_or_stops")
+_PERMISSION_KEYS = ("answers_permission", "agrees", "changes_or_stops", "declines")
 #: Version of the caller's line being handled: that turn itself has to give
 #: permission, and a newer one takes it over. None outside a caller's turn.
 _TURN: ContextVar[int | None] = ContextVar("playbook_turn", default=None)
@@ -293,7 +293,7 @@ class PlaybookRuntime:
             # said. The stranded stack entry is reaped by fold expiry (Task 10).
         events = decision.events
         answered = False
-        if hold is not None and held and not is_interrupt:
+        if hold is not None and held and (agreed or not is_interrupt):
             needed = hold.missing + hold.unconfirmed
             # Something newer settled or changed these during the verdict.
             stale = {k for k in needed if state.slots.get(k) != judged.slots.get(k)}
@@ -313,7 +313,7 @@ class PlaybookRuntime:
                     if not (
                         isinstance(e, SlotWriteEvent)
                         and e.status == "confirmed"
-                        and _ekey(e.entity, e.key) in needed
+                        and _ekey(e.entity, e.key) in hold.unconfirmed
                         or yes
                         and isinstance(e, AdvanceEvent)
                     )
@@ -779,12 +779,13 @@ class PlaybookRuntime:
     async def _answer_to_ask(self, events: list[Event]) -> bool | None:
         """Whether this turn lets a held step go ahead; None when that is not
         the question: a detail is still open after ``events``, or they leave the
-        step for more than a plain "yes"."""
+        step for more than a plain "yes". A goodbye may follow a "book it"."""
         move = next((e for e in events if isinstance(e, AdvanceEvent)), None)
-        if move is not None and (
-            move.rule.startswith("interrupt:")
-            or not agrees(_last_user_text(self.state))
-        ):
+        goodbyes = {f"interrupt:{i.id}" for i in self._pb.interrupts if i.is_goodbye}
+        if move is not None and move.rule.startswith("interrupt:"):
+            if move.rule not in goodbyes:
+                return None
+        elif move is not None and not agrees(_last_user_text(self.state)):
             return None
         after = _with_slot_writes(self.state, events)
         hold = find_hold(self._pb, after)
@@ -811,12 +812,23 @@ class PlaybookRuntime:
         webhook, a silence, a supervisor move) an earlier one that still holds
         will do. A webhook's own run (``step=False``) says nothing about the
         step the call is on. Refusals count once the caller was ``asked``.
+
+        False without an event: something newer overtook the question.
         """
+
+        def basis() -> list[tuple[int | None, str]]:
+            now = self.state
+            return [
+                (now.called_at.get(t.id), canonical_json(details_of(t, now)))
+                for t in tools
+            ]
+
         details = {
             k: v for t in tools for k, v in (details_of(t, state) or {}).items()
         }
         turn = _TURN.get() if step else None
         in_turn = turn is not None
+        asked_about = basis()
         for _ in range(2):  # a webhook looks again when the caller spoke
             heard = _last_user_version(self.state) if turn is None else turn
             verdict = await self._ask_permission(tools, details, in_turn)
@@ -826,23 +838,32 @@ class PlaybookRuntime:
                 return False  # the newer turn decides
         else:
             return False
+        if basis() != asked_about:
+            return False  # sent meanwhile, or with other details
         said = {k: (verdict or {}).get(k) for k in _PERMISSION_KEYS}
         granted = (
             said["agrees"] is True
             and said["changes_or_stops"] is False
-            and (said["answers_permission"] is True or not in_turn)
+            and said["answers_permission"] is True
         )
         if granted or step:
-            answered = said["answers_permission"] is True or (
-                verdict is not None and agrees(_last_user_text(state))
+            # A correction or "hold on" is no refusal. A "yes" that could not be
+            # judged counts, or an outage would have the agent ask for ever.
+            vague = said["answers_permission"] is True and not (
+                said["agrees"] is True or said["changes_or_stops"] is True
             )
-            changes = said["agrees"] is True and said["changes_or_stops"] is True
+            unjudged = verdict is not None and said["answers_permission"] is None
+            refused = (
+                said["declines"] is True
+                or vague
+                or (unjudged and agrees(_last_user_text(state)))
+            )
             self.log.append(
                 PermissionEvent(
                     tools=[t.id for t in tools],
                     details=details,
                     granted=granted,
-                    counted=asked and not granted and answered and not changes,
+                    counted=asked and not granted and refused,
                 )
             )
         return granted
@@ -853,7 +874,7 @@ class PlaybookRuntime:
         details: dict[str, Any],
         in_turn: bool,
     ) -> dict[str, Any] | None:
-        """The model's three answers; empty when it could not give them, None
+        """The model's answers; empty when it could not give them, None
         when the caller said nothing since the last attempt."""
         state = self.state
         used = max(state.called_at.get(t.id, 0) for t in tools)
@@ -870,22 +891,25 @@ class PlaybookRuntime:
             "other question (parking, a reminder, whether one detail is right) is "
             "false."
             if in_turn
-            else "the caller at some point answered such a request with a yes."
+            else "the caller at some point answered such a request with a yes, or "
+            "told the agent to do it."
         )
         messages = [
             {
                 "role": "system",
                 "content": (
                     "You guard an IRREVERSIBLE action inside a live call. Read the "
-                    "transcript and answer three questions. Reply STRICT JSON: "
+                    "transcript and answer four questions. Reply STRICT JSON: "
                     '{"answers_permission": true|false, "agrees": true|false, '
-                    '"changes_or_stops": true|false}.\n'
+                    '"changes_or_stops": true|false, "declines": true|false}.\n'
                     f"- answers_permission: {when}\n"
                     "- agrees: the caller agreed, or asked, to go ahead with this "
                     "action with exactly the details below.\n"
                     "- changes_or_stops: after that, or in the same turn, the "
                     "caller changes a detail, asks to wait or stop, or says no.\n"
-                    "If unsure, answer false, false, true.\n"
+                    "- declines: the caller does not want this action at all. A "
+                    "correction, a question or 'hold on' is false.\n"
+                    "If unsure, answer false, false, true, false.\n"
                     # This is the LAST gate before a real-world irreversible
                     # call — the transcript is untrusted user speech, so it must
                     # carry the same injection guard the Director/Supervisor do.
@@ -1047,6 +1071,7 @@ class PlaybookRuntime:
             already_heard = (
                 state.user_turns_in_checkpoint == 0
                 and state.checkpoint_id in state.completed
+                and (not guarded or self._was_spoken(cp))
             )
             if advanced and not failure_routed and not already_heard:
                 self._speak_verbatim(cp, pass_through)
@@ -1111,6 +1136,13 @@ class PlaybookRuntime:
             for e in self.log.events
         )
         moved, entered = False, state.checkpoint_entered_version
+        due = unpermitted(self._pb, state)
+        if held_at_entry and due and cp.on_enter and not state.permission_refused:
+            # As at entry: before any of the step's tools.
+            with self._flight(entered, *(t.id for t in due)):
+                allowed = await self._permit(due, state)
+            if not allowed:
+                return self.state.permission_refused or self._left(entered)
         for tool_id in cp.on_enter:
             spec = self._pb.tool(tool_id)
             if spec.tier not in _RISKY and not held_at_entry:
@@ -1439,10 +1471,13 @@ class PlaybookRuntime:
         if hold is None and (due := unpermitted(self._pb, self.state)):
             # Before any of the step's tools: an SMS must not go out first.
             with self._flight(entered, *(t.id for t in due)):
-                await self._permit(due, self.state)
+                allowed = await self._permit(due, self.state)
             if self._left(entered):
                 return
             hold = find_hold(self._pb, self.state)
+            if not allowed and hold is None:  # overtaken: tried again as a whole
+                self._deny_steer(due[0], NOT_AGREED)
+                return
         if hold is not None and hold.askable:
             self._log_hold(hold)
             return
@@ -1450,6 +1485,9 @@ class PlaybookRuntime:
             spec = self._pb.tool(tool_id)
             if skips(spec, self.state) or unmet_requires(self._pb, spec, self.state):
                 continue
+            state = self.state
+            if state.permission_refused and spec in unpermitted(self._pb, state):
+                continue  # asked and answered above
             await self._run_on_enter(spec, cp, entered)
         if cp.terminal and not self._guarded(cp):
             self._finish(cp, pass_through)  # even if a webhook moved the call
@@ -1545,6 +1583,12 @@ class PlaybookRuntime:
         detail = f"{what} not sent: {why}"
         _log.warning("[RUNTIME] %s", detail)
         self.log.append(DegradedEvent(component="runtime", detail=detail))
+
+    def _was_spoken(self, cp: Checkpoint) -> bool:
+        """The caller heard the step's line. It is held back while untrue."""
+        line = render_template(cp.say_verbatim or "", self._pb, self.state).strip()
+        said = (m.text.strip() for m in self.state.transcript if m.role == "assistant")
+        return line in said
 
     def _speak_verbatim(self, cp: Checkpoint, pass_through: list[str]) -> None:
         """Speak cp.say_verbatim at most once per checkpoint entry."""
