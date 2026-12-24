@@ -921,7 +921,7 @@ Judge semantics:
 - **`expr`** - evaluated LLM-free at every quiescence hop and before any
   LLM verdict; first matching expr rule in author order wins. Inside a
   pipeline-owned checkpoint the namespace also exposes `pipeline.ok` /
-  `pipeline.failed`.
+  `pipeline.failed`, for the run of the current visit only.
 - **`llm`** - the Director makes ONE structured call per user utterance
   (extract slots + pick an advance target + steer). The first `llm` rule
   whose `to` matches the verdict's target wins, in author order. When

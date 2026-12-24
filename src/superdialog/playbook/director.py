@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -27,10 +27,11 @@ from .holds import (
     agrees,
     find_hold,
     needs_text,
+    tool_waits,
     unsent_tools,
     with_tool_slots,
 )
-from .models import Checkpoint, Playbook, SlotSpec
+from .models import AdvanceRule, Checkpoint, Playbook, SlotSpec
 from .state import ConversationState, SlotValue, _ekey
 
 if TYPE_CHECKING:
@@ -67,6 +68,10 @@ class DirectorDecision(BaseModel):
     # detour we are already inside): the runtime must hold the detour open
     # this turn instead of forcing the resume return.
     detour_continues: bool = False
+    # An expr rule of this detour step held before the caller spoke. The verdict
+    # ran so that they are heard; if nothing routed, the runtime leaves through
+    # that rule: no forced return to the step it left.
+    exit_open: bool = False
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -272,6 +277,22 @@ def _confirmed_goodbye(text: str) -> bool:
     return bool(_clear_goodbye(t) or _EXPLICIT_CLOSE_RE.search(t))
 
 
+#: The caller wants no further contact. One more question is wrong then, even
+#: when a goodbye interrupt is what closes the call. A false match only skips
+#: that question.
+_OPT_OUT_RE = re.compile(
+    # "don't ever call", "no more calls", "not at all interested"
+    r"\b(?:no|not|never|dont|\w+n['’]t)[\s-]+(?:\w+\s+){0,4}?"
+    r"(?:call(?:s|ing)?|ring(?:ing)?|phon(?:e|ing)|contact(?:ing)?|interested)\b"
+    r"|\b(?:stop|quit)\s+(?:call|ring|phon|contact)ing\b"
+    r"|\b(?:remove|delete)\s+(?:me|my)\b|\btake\s+(?:me|my\s+\w+)\s+off\b"
+    r"|\bunsubscribe\b"
+    r"|\b(?:call|phone)\s+(?:mat|na)\b|\binterest(?:ed)?\s+nahin?\b"
+    r"|(?:कॉल|फोन|फ़ोन)\s*(?:मत|नहीं|न\s)|(?:इंटरेस्ट|रुचि)\s*नहीं",
+    re.IGNORECASE,
+)
+
+
 #: G37 anchor modes: shadow audits mismatches, enforce rejects them, off skips.
 AnchorMode = Literal["off", "shadow", "enforce"]
 
@@ -287,19 +308,37 @@ def _norm(text: Any) -> str:
 
 
 def _with_slot_writes(
-    state: ConversationState, writes: list[Event]
+    pb: Playbook, state: ConversationState, writes: list[Event]
 ) -> ConversationState:
-    """A copy of ``state`` with ``writes`` applied (fold semantics for slots)."""
+    """A copy of ``state`` with ``writes`` applied (fold semantics for slots): a
+    provisional write never downgrades a confirmed slot, and a new value drops
+    what it ``invalidates``."""
     out = state.model_copy(deep=True)
     for e in writes:
-        if isinstance(e, SlotWriteEvent):
-            out.slots[_ekey(e.entity, e.key)] = SlotValue(
-                value=e.value,
-                status=e.status,
-                by=e.by,
-                version=out.version,
-                entity=e.entity,
-            )
+        if not isinstance(e, SlotWriteEvent):
+            continue
+        skey = _ekey(e.entity, e.key)
+        existing = out.slots.get(skey)
+        if (
+            existing
+            and existing.status == "confirmed"
+            and e.status == "provisional"
+            and not e.correction
+        ):
+            continue
+        out.slots[skey] = SlotValue(
+            value=e.value,
+            status=e.status,
+            by=e.by,
+            version=out.version,
+            entity=e.entity,
+        )
+        spec = pb.slot_spec(e.key)
+        if spec and not (existing and existing.value == e.value):
+            for dep in spec.invalidates:
+                if dep != e.key:
+                    out.slots.pop(_ekey(e.entity, dep), None)
+                    out.tool_results.pop(dep, None)
     return out
 
 
@@ -698,11 +737,17 @@ def _goodbye_classifier_prompt(
 class _PipelineNs:
     """expr namespace: pipeline.ok / pipeline.failed over the 'pipeline' result key.
 
+    Only a result of this visit to the step counts: the key is shared, so an
+    earlier step's success would otherwise pass for one that never ran. A step
+    without a pipeline (``own`` False) has none to run and reads the last result.
+
     Holds only two booleans — no state reference — as sandbox defense in depth.
     """
 
-    def __init__(self, state: ConversationState) -> None:
+    def __init__(self, state: ConversationState, own: bool) -> None:
         result = state.tool_results.get("pipeline")
+        if own and result and result.version <= state.checkpoint_entered_version:
+            result = None
         self.ok = bool(result and result.ok)
         self.failed = bool(result and not result.ok)
 
@@ -868,8 +913,12 @@ class Director:
 
     def _goodbye_interrupt(self):
         """The interrupt that ends the call on a caller goodbye, if the playbook
-        declares one (a bye-ish trigger routing to a terminal checkpoint)."""
-        for i in self._pb.interrupts:
+        declares one (a bye-ish trigger routing to a terminal checkpoint).
+
+        One that says so in its id comes first: an opt-out's ``when`` may mention
+        goodbyes only to exclude them.
+        """
+        for i in sorted(self._pb.interrupts, key=lambda i: "bye" not in i.id.lower()):
             if not i.is_goodbye:
                 continue
             try:
@@ -921,20 +970,30 @@ class Director:
                 return False
         return True
 
+    @staticmethod
+    def _holds(rule: AdvanceRule, cp: Checkpoint, state: ConversationState) -> bool:
+        """Whether an expr rule's ``when`` is true on ``state``."""
+        pipeline = _PipelineNs(state, own=bool(cp.pipeline))
+        try:
+            return bool(evaluate(rule.when, state, extra={"pipeline": pipeline}))
+        except ExprError:
+            return False
+
     def _expr_advance(
-        self, cp: Checkpoint, state: ConversationState, cp_ref: str
+        self,
+        cp: Checkpoint,
+        state: ConversationState,
+        cp_ref: str,
+        unless: Sequence[ConversationState] = (),
     ) -> list[Event]:
-        """Evaluate expr rules; first matching rule in author order wins."""
+        """Evaluate expr rules; first matching rule in author order wins. Rules
+        that also hold on one of the ``unless`` states are passed over."""
         for rule in cp.advance_when:
-            if rule.judge != "expr":
+            if rule.judge != "expr" or any(self._holds(rule, cp, s) for s in unless):
                 continue
-            try:
-                fired = bool(
-                    evaluate(rule.when, state, extra={"pipeline": _PipelineNs(state)})
-                )
-            except ExprError:
-                fired = False
-            if fired and self._requires_met(rule.requires, cp, state):
+            if self._holds(rule, cp, state) and self._requires_met(
+                rule.requires, cp, state
+            ):
                 events: list[Event] = [
                     SlotWriteEvent(
                         key=k,
@@ -956,6 +1015,33 @@ class Director:
                 )
                 return events
         return []
+
+    def _answer_advance(
+        self,
+        cp: Checkpoint,
+        state: ConversationState,
+        cp_ref: str,
+        said: list[Event],
+        after: ConversationState,
+    ) -> list[Event]:
+        """The expr rule that the caller's own answer made true, if any.
+
+        ``said`` are the slot writes of this turn that came from their words,
+        ``state`` is without them and ``after`` with them. Passed over are rules
+        that held before, and rules that any other value would satisfy too
+        ("phone is not None"): neither says which way the caller answered.
+        """
+        if tool_waits(self._pb, after):
+            return []
+        other = [
+            e.model_copy(
+                update={"value": not e.value if isinstance(e.value, bool) else "?"}
+            )
+            for e in said
+            if isinstance(e, SlotWriteEvent)
+        ]
+        any_answer = _with_slot_writes(self._pb, state, other)
+        return self._expr_advance(cp, after, cp_ref, unless=(state, any_answer))
 
     def _bare_affirmation_advance(
         self, cp: Checkpoint, state: ConversationState, cp_ref: str
@@ -1081,9 +1167,24 @@ class Director:
         else:
             promoted = self._readback_promotions(cp, state)
         if not promoted:
-            return await self._evaluate(cp, cp_ref, state, expr_only, held)
+            # On a detour the rule may have held before the caller got a word in:
+            # hear them before the runtime leaves through it.
+            exit_open = (
+                not (expr_only or held)
+                and state.entered_via_resume
+                and bool(state.resume_stack)
+                and bool(self._expr_advance(cp, state, cp_ref))
+            )
+            decision = await self._evaluate(
+                cp, cp_ref, state, expr_only, held or exit_open
+            )
+            return decision.model_copy(update={"exit_open": exit_open})
         decision = await self._evaluate(
-            cp, cp_ref, _with_slot_writes(state, promoted), expr_only, held
+            cp,
+            cp_ref,
+            _with_slot_writes(self._pb, state, promoted),
+            expr_only,
+            held,
         )
         if decision.degraded:
             return decision
@@ -1210,6 +1311,8 @@ class Director:
         expr_only: bool,
         held: bool = False,
     ) -> DirectorDecision:
+        """One evaluation; ``held``: the caller is heard before the step is left,
+        so the LLM-free shortcuts do not apply."""
         expr_events = [] if held else self._expr_advance(cp, state, cp_ref)
         if expr_events:
             return DirectorDecision(events=expr_events)
@@ -1357,6 +1460,7 @@ class Director:
                     correction=correction,
                 )
             )
+        said = list(events)  # what follows is not the caller's answer
         # F2: behavior-derived language slots. The SLOT RULE forbids inferring
         # 'Hindi' from the caller merely speaking Hindi, so language slots
         # structurally miss unless the caller names one (six eval cases lost
@@ -1389,27 +1493,8 @@ class Director:
                         entity=cp.entity,
                     )
                 )
-        # apply slot writes to a copy so requires sees them (fold semantics:
-        # a provisional write never downgrades an existing confirmed slot)
-        peek = state.model_copy(deep=True)
-        for e in events:
-            if isinstance(e, SlotWriteEvent):
-                skey = _ekey(e.entity, e.key)
-                existing = peek.slots.get(skey)
-                if (
-                    existing
-                    and existing.status == "confirmed"
-                    and e.status == "provisional"
-                    and not e.correction
-                ):
-                    continue
-                peek.slots[skey] = SlotValue(
-                    value=e.value,
-                    status=e.status,
-                    by="director",
-                    version=peek.version,
-                    entity=e.entity,
-                )
+        # apply slot writes to a copy so requires and expr rules see them
+        peek = _with_slot_writes(self._pb, state, events)
 
         interrupt_id = verdict.get("interrupt")
         gb = self._goodbye_interrupt()
@@ -1484,6 +1569,9 @@ class Director:
                 # QA calls and in the disconnect eval suite), and a wrap
                 # aimed at slots this step can't ask for finishes nothing.
                 # The one-shot marker lets the next goodbye through.
+                # Only a plain goodbye waits: an opt-out or any other interrupt
+                # is honored at once, whatever its `when` text mentions. Nor
+                # does one wait on a step that a rule is about to leave.
                 missing = [
                     k
                     for k, s in cp.slots.items()
@@ -1492,6 +1580,10 @@ class Director:
                 wrap_pending = (state.steering_note or "").startswith(_WRAP_MARKER)
                 if (
                     missing
+                    and gb is not None
+                    and spec.id == gb.id
+                    and not _OPT_OUT_RE.search(_last_user_text(state))
+                    and not self._expr_advance(cp, peek, cp_ref)
                     and not held  # already asked for; the caller still leaves
                     and not wrap_pending
                     and self._pb.checkpoint(spec.to).terminal
@@ -1576,6 +1668,16 @@ class Director:
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
                         return DirectorDecision(events=events)
+                    # What the caller just said made an authored rule true: it is
+                    # the deterministic reading of their answer, the target only
+                    # a guess.
+                    unspoken = _with_slot_writes(self._pb, state, events[len(said) :])
+                    answer = self._answer_advance(cp, unspoken, cp_ref, said, peek)
+                    if any(
+                        isinstance(e, AdvanceEvent) and e.to_checkpoint != rule.to
+                        for e in answer
+                    ):
+                        return DirectorDecision(events=[*events, *answer])
                     # Computed before rule.set writes — a rule's own set:
                     # stamp must not vouch for its advance; clause (c)
                     # evidence is caller-derived verdict extraction only.
