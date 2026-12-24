@@ -8,6 +8,7 @@ them), so the guard had nothing to check and the POST went out unconfirmed.
 import logging
 import textwrap
 
+import anyio
 import pytest
 
 from superdialog.playbook.agent import PlaybookAgent
@@ -22,6 +23,7 @@ from superdialog.playbook.events import (
 )
 from superdialog.playbook.holds import agrees
 from superdialog.playbook.models import Playbook
+from superdialog.playbook.render import render_view
 from superdialog.playbook.runtime import PlaybookRuntime
 from superdialog.playbook.talker import RECOVERY_LINE, Talker
 from tests.playbook.test_intercept import _AllowLLM
@@ -508,7 +510,11 @@ async def test_a_note_every_turn_does_not_cost_the_yes() -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["Yes, that's right.", "correct", "haan ji", "हाँ जी", "ठीक है", "जी हाँ।"]
+    "text",
+    ["Yes, that's right.", "correct", "haan ji", "हाँ जी", "ठीक है", "जी हाँ।"]
+    + ["yes it is", "yes, thank you", "Yes please, go ahead and book it", "confirmed"]
+    + ["yes sir", "I confirm", "absolutely", "haan kar dijiye", "jee haan"]
+    + ["हाँ, कर दीजिए", "जी हाँ, बुक कर दीजिए", "हाँ बिलकुल", "ji haan, book kar do"],
 )
 def test_plain_agreement(text: str) -> None:
     assert agrees(text)
@@ -517,7 +523,7 @@ def test_plain_agreement(text: str) -> None:
 @pytest.mark.parametrize(
     "text",
     ["", "yes, make it the 6th", "no", "not right", "yes but wait", "yesterday"]
-    + ["right?", "ha ha", "it's fine", "जी?"],
+    + ["right?", "ha ha", "it's fine", "जी?", "thank you", "and", "yes and a taxi"],
 )
 def test_not_plain_agreement(text: str) -> None:
     assert not agrees(text)
@@ -925,3 +931,374 @@ async def test_example_booking_is_not_sent_unconfirmed(status: str | None) -> No
     await rt.redirect("booking.confirm", "skipped ahead")
     assert http.calls == []
     assert rt.state.outcome is None
+
+
+# -- races and unseen corrections -------------------------------------------
+
+
+async def test_step_left_during_a_request_runs_no_more_of_its_tools() -> None:
+    yaml = _swap(ON_ENTER_YAML, "[create_booking]", "[first, create_booking]")
+    yaml = _swap(
+        yaml, "tools:\n", "tools:\n  - {id: first, url: 'https://api.test/first'}\n"
+    )
+    sent: list[str] = []
+
+    async def http(*, url: str, **kwargs):
+        sent.append(url.rsplit("/", 1)[1])
+        if sent[-1] == "first":  # a webhook moves the call meanwhile
+            await rt.redirect("b.collect", "caller changed course")
+        return 200, {}
+
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert sent == ["first"] and rt.state.checkpoint_id == "b.collect"
+
+
+async def test_yes_does_not_wave_through_a_correction_nobody_mentioned() -> None:
+    rt, http = await _blocked_on_date()
+    _speak(rt, "That's 5 January, right?")
+    note = "They asked for the 6th, not the 5th."
+    rt.log.append(SteeringNoteEvent(text=note, kind="repair"))
+    await rt.on_user_text("yes")
+    assert http.calls == []
+
+
+async def test_hold_does_not_erase_a_correction_before_the_talker_sees_it() -> None:
+    rt, _ = await _blocked_on_date()
+    note = "They asked for the 6th, not the 5th."
+    rt.log.append(SteeringNoteEvent(text=note, kind="repair"))
+    await rt.on_user_text("hello?")
+    prompt = render_view(rt._pb, rt.state).messages[0]["content"]
+    assert note in prompt and "still need confirmation of: date" in prompt
+
+
+async def test_webhook_does_not_send_what_the_step_is_sending() -> None:
+    calls: list[str] = []
+
+    async def http(*, url: str, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            await rt.on_external(ExternalEvent(kind="webhook", name="paid", payload={}))
+        return 200, {}
+
+    rt, _ = _rt(YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert len(calls) == 1 and rt.state.outcome == "booked"
+
+
+async def test_yes_after_an_aborted_line_confirms_nothing() -> None:
+    """Barge-in without a host correction: only the words so far were logged."""
+
+    class Talk:
+        async def stream(self, messages, **kwargs):
+            yield "Okay? So, "
+            yield "is 5 January right?"
+
+    http = FakeHttp([(200, {})])
+    agent = PlaybookAgent(
+        Playbook.from_yaml(YAML),
+        talker_llm=Talk(),
+        director_llm=SequencedLLM([_IDLE]),
+        http=http,
+    )
+    await agent.runtime.start()
+    _write(agent.runtime, "name", "Asha")
+    _write(agent.runtime, "date", "2027-01-05", "provisional")
+    await agent.runtime.redirect("b.confirm", "supervisor")
+    stream = agent.stream_turn("hello")
+    assert (await anext(stream)).text == "Okay? So, "
+    await stream.aclose()
+    assert agent.runtime.state.steering_kind == "steer"  # not taken for a re-ask
+    await agent.turn("yes")
+    assert http.calls == []
+
+
+# -- a call that moves, or a caller who talks, while something is in flight ---
+
+
+class _SlowHttp:
+    """Each request takes ``delay``; ``during`` runs once, inside the first."""
+
+    def __init__(self, delay: float = 0.0, during=None) -> None:
+        self.sent: list[str] = []
+        self.delay, self.during = delay, during
+
+    async def __call__(self, *, url: str, **kwargs):
+        self.sent.append(url.rsplit("/", 1)[1])
+        if self.during is not None:
+            during, self.during = self.during, None
+            await during()
+        await anyio.sleep(self.delay)
+        return 200, {"id": "x"}
+
+
+_MOVE_YAML = _swap(
+    _swap(
+        _swap(
+            YAML, "tools:\n", "tools:\n  - {id: look, url: 'https://api.test/look'}\n"
+        ),
+        "pipelines:\n",
+        "pipelines:\n  - {id: lookup, steps: [{tool: look}]}\n"
+        "  - {id: go, steps: [{tool: look, on: {ok: b.confirm}}]}\n",
+    ),
+    "handlers:\n",
+    "handlers:\n  - {id: go, on: webhook.go, pipeline: go}\n",
+)
+
+
+@pytest.mark.parametrize("status", ["confirmed", "provisional"])
+async def test_lookup_of_the_step_left_is_not_the_new_steps_booking(
+    status: str,
+) -> None:
+    yaml = _swap(
+        _MOVE_YAML,
+        "      - id: confirm\n",
+        "      - {id: quote, goal: Quote, pipeline: lookup}\n      - id: confirm\n",
+    )
+    http = _SlowHttp(during=lambda: rt.redirect("b.confirm", "moved meanwhile"))
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", status)
+    await rt.redirect("b.quote", "go")
+    booked = status == "confirmed"
+    assert http.sent == (["look", "book"] if booked else ["look"])
+    assert rt.state.outcome == ("booked" if booked else None)
+
+
+async def test_caller_hears_the_result_of_a_request_a_webhook_started() -> None:
+    http = _SlowHttp(delay=0.05)
+    rt, _ = _rt(_MOVE_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    heard: list[str] = []
+
+    async def webhook() -> None:
+        await rt.on_external(ExternalEvent(kind="webhook", name="go", payload={}))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(webhook)
+        await anyio.sleep(0.07)  # the look-up is back, the booking is on its way
+        heard = await rt.on_user_text("hello?")
+    assert http.sent == ["look", "book"]
+    assert heard == ["Booked for Asha.", "Goodbye."]
+
+
+@pytest.mark.parametrize("yaml", [YAML, ON_ENTER_YAML])
+async def test_webhook_during_the_model_check_does_not_send_twice(yaml: str) -> None:
+    class Slow:
+        async def complete(self, messages, **kwargs):
+            await rt.on_external(ExternalEvent(kind="webhook", name="x", payload={}))
+            return '{"allow": true}'
+
+    yaml = _swap(
+        _swap(yaml, "tools:\n", "tools:\n  - {id: n, url: 'https://api.test/n'}\n"),
+        "handlers:\n",
+        "handlers:\n  - {id: x, on: webhook.x, pipeline: note}\n",
+    )
+    yaml = _swap(
+        yaml, "pipelines:\n", "pipelines:\n  - {id: note, steps: [{tool: n}]}\n"
+    )
+    http = _SlowHttp()
+    rt, _ = _rt(yaml, http=http, intercept_llm=Slow())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["n", "book"] and rt.state.outcome == "booked"
+
+
+async def test_yes_overtaken_by_a_correction_books_nothing() -> None:
+    rt, http = await _blocked_on_date()
+    _speak(rt, "That's 5 January, right?")
+    evaluate = rt._director.evaluate
+
+    async def overtaken(state, **kwargs):
+        decision = await evaluate(state, **kwargs)
+        if kwargs:
+            return decision
+        rt.log.append(
+            SlotWriteEvent(
+                key="date", value="2027-01-06", status="provisional", by="director"
+            )
+        )
+        return decision
+
+    rt._director.evaluate = overtaken  # type: ignore[method-assign]
+    await rt.on_user_text("yes")
+    assert http.calls == []
+    assert rt.state.slots["date"].value == "2027-01-06"
+
+
+async def test_refusal_during_a_pipelines_look_up_stops_the_booking() -> None:
+    yaml = _swap(
+        _MOVE_YAML,
+        "steps: [{tool: create_booking}]",
+        "steps: [{tool: look}, {tool: create_booking}]",
+    )
+    http = _SlowHttp(during=lambda: rt.redirect("b.collect", "do not book"))
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["look"] and rt.state.checkpoint_id == "b.collect"
+    assert _logged_unsent(rt)
+
+
+# -- what the caller heard ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("line", "heard", "booked"),
+    [
+        ("5 January for Asha. Please confirm.", "5 January", False),
+        ("Okay? So that's 5 January, right?", "Okay? So", False),
+        ("Okay, so that's 5 January, right?", None, False),  # nobody knows
+        ("Okay, so that's 5 January, right?", "Okay, so that's 5 January, righ", True),
+        ("That's 5 January, right? Take your time.", "That's 5 January, right?", True),
+    ],
+)
+async def test_yes_counts_only_if_the_question_was_heard(
+    line: str, heard: str | None, booked: bool
+) -> None:
+    http = FakeHttp([(200, {})])
+    agent = PlaybookAgent(
+        Playbook.from_yaml(YAML),
+        talker_llm=SequencedLLM([]),
+        director_llm=SequencedLLM([_IDLE]),
+        http=http,
+    )
+    rt = agent.runtime
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", "provisional")
+    await rt.redirect("b.confirm", "supervisor")
+    _speak(rt, line)
+    agent.mark_interrupted(heard)
+    await rt.on_user_text("yes")
+    assert len(http.calls) == booked
+
+
+async def test_a_host_note_after_the_read_back_does_not_cost_the_yes() -> None:
+    rt, http = await _blocked_on_date()
+    _speak(rt, "That's 5 January, right?")
+    rt.log.append(UtteranceEvent(role="system", text="[3 minutes left]"))
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+async def test_yes_to_a_question_about_another_detail_confirms_nothing() -> None:
+    rt, http = _rt()
+    await rt.start()
+    _write(rt, "date", "2027-01-05", "provisional")
+    await rt.redirect("b.confirm", "skipped ahead")
+    _speak(rt, "May I have your name?")
+    _write(rt, "name", "Asha")  # landed after that line was spoken
+    await rt.on_user_text("yes")
+    assert http.calls == []
+
+
+async def test_yes_to_are_you_there_does_not_confirm_a_risky_tools_detail() -> None:
+    yaml = _swap(
+        YAML, 'goal: "Get name and date"', "goal: Get both\n        gate: hard"
+    )
+    said = {
+        **_IDLE,
+        "slots": {"name": "Asha", "date": "2027-01-05"},
+        "advance": "b.confirm",
+    }
+    rt, http = _rt(yaml, [said, {**_IDLE, "advance": "b.confirm"}])
+    await rt.start()
+    await rt.on_user_text("Asha, 2027-01-05, book it")
+    assert "still need confirmation" in (rt.state.steering_note or "")
+    rt.log.append(UtteranceEvent(role="assistant", text="Are you still there?"))
+    await rt.on_user_text("yes")
+    assert http.calls == []
+
+
+# -- nobody is stranded ------------------------------------------------------
+
+
+async def test_budget_ends_a_held_step_though_the_model_repeats_the_detail() -> None:
+    yaml = _swap(
+        YAML,
+        "        pipeline: book\n",
+        "        pipeline: book\n        turn_budget: 1\n        on_failure: b.no\n",
+    )
+    yaml = _swap(
+        yaml,
+        "tools:\n",
+        "      - {id: no, say_verbatim: Not booked., terminal: true}\ntools:\n",
+    )
+    rt, http = await _blocked_on_date(
+        yaml, [{**_IDLE, "slots": {"date": "2027-01-05"}}] * 6
+    )
+    for _ in range(6):
+        if not rt.state.ended:
+            await rt.on_user_text("who is this?")
+    assert rt.state.checkpoint_id == "b.no" and http.calls == []
+
+
+@pytest.mark.parametrize("how", ["goodbye", "silence"])
+@pytest.mark.parametrize("route", ["on_failure: b.other", "turn_budget: 9"])
+async def test_wrap_up_step_does_not_hold_a_caller_who_left(
+    how: str, route: str
+) -> None:
+    yaml = _swap(
+        YAML,
+        "tools:\n",
+        "      - {id: other, terminal: true, outcome: no_deal}\ntools:\n",
+    )
+    yaml = _swap(
+        yaml, "        pipeline: book\n", f"        pipeline: book\n        {route}\n"
+    )
+    yaml += (
+        "interrupts:\n  - {id: goodbye, when: caller says goodbye, to: b.confirm}\n"
+        "policies:\n  silence: {max_prompts: 0, then: b.confirm}\n"
+    )
+    rt, http = _rt(yaml, [{**_IDLE, "interrupt": "goodbye"}])
+    await rt.start()
+    if how == "goodbye":
+        await rt._advance("b.confirm", "interrupt:goodbye", [])
+        await rt._quiesce()
+    else:
+        await rt.on_external(ExternalEvent(kind="silence", name="silence", payload={}))
+    assert rt.state.ended and http.calls == [] and _logged_unsent(rt)
+    assert rt.state.outcome == ("no_deal" if "on_failure" in route else None)
+
+
+async def test_changed_day_goes_back_to_search_for_a_new_time() -> None:
+    yaml = _swap(
+        YAML,
+        "date: {type: date, required: true}",
+        "date: {type: date, required: true, invalidates: [slot_id]}\n"
+        "          slot_id: {type: str, resolve_from: {result: found}}",
+    )
+    yaml = _swap(
+        yaml,
+        "requires: [name, date]\npipelines",
+        "requires: [name, date, slot_id]\npipelines",
+    )
+    yaml = _swap(
+        yaml,
+        '          - {when: "pipeline.ok", judge: expr, to: b.close}\n',
+        '          - {when: "pipeline.ok", judge: expr, to: b.close}\n'
+        '          - {when: "slots.slot_id is None", judge: expr, to: b.collect}\n',
+    )
+    rt, http = _rt(yaml, [{**_IDLE, "slots": {"date": "2027-01-06"}}])
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", "provisional")
+    _write(rt, "slot_id", "s1")
+    await rt.redirect("b.confirm", "go")
+    _speak(rt, "5 January, right?")
+    await rt.on_user_text("make it 2027-01-06")
+    assert rt.state.checkpoint_id == "b.collect" and http.calls == []

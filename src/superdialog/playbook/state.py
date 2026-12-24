@@ -83,6 +83,16 @@ class TranscriptEntry(BaseModel):
     version: int
 
 
+def _heard_question(line: str, cut: SpeechCorrectionEvent) -> bool:
+    """The caller heard ``line`` up to its last question (else to its end).
+
+    Counted in words, so answering over the last syllable still counts.
+    """
+    question = line[: line.rfind("?") + 1] or line
+    heard = cut.heard_text.removesuffix("[interrupted by caller]")
+    return cut.prefix_known and len(heard.split()) >= len(question.split())
+
+
 class ConversationState(BaseModel):
     """Derived snapshot of a conversation, computed by folding the event log."""
 
@@ -112,6 +122,8 @@ class ConversationState(BaseModel):
     scratchpad: list[str] = Field(default_factory=list)
     steering_note: str | None = None
     steering_kind: str = "steer"
+    steering_version: int = 0
+    entered_rule: str = ""  # the advance rule that led to this checkpoint
     # State version behind the last assistant line; 0 for canned prompts.
     spoke_from_version: int = 0
     summary: str = ""
@@ -160,12 +172,10 @@ class ConversationState(BaseModel):
                 # caller heard, so this runs BEFORE the dead-version check.
                 for i in range(len(s.transcript) - 1, -1, -1):
                     if s.transcript[i].version == e.utterance_version:
-                        if (
-                            "?" in s.transcript[i].text
-                            and "?" not in e.heard_text
-                            and all(m.role == "user" for m in s.transcript[i + 1 :])
+                        if not _heard_question(s.transcript[i].text, e) and all(
+                            m.role != "assistant" for m in s.transcript[i + 1 :]
                         ):
-                            s.spoke_from_version = 0  # cut off before the question
+                            s.spoke_from_version = 0  # a "yes" is not to that line
                         s.transcript[i] = TranscriptEntry(
                             role=s.transcript[i].role,
                             text=e.heard_text,
@@ -201,8 +211,10 @@ class ConversationState(BaseModel):
                         # N-turn hysteresis only if [turn-trace] shows
                         # oscillation.
                         s.language = e.language
-                else:
-                    s.spoke_from_version = e.spoke_from_version or 0
+                elif e.role == "assistant":
+                    s.spoke_from_version = (
+                        (e.spoke_from_version or 0) if e.complete else 0
+                    )
             elif isinstance(e, SlotWriteEvent):
                 spec = specs.get(e.key)
                 if spec and spec.authoritative and e.by == "talker":
@@ -264,6 +276,7 @@ class ConversationState(BaseModel):
                     s.resume_stack_seq = s.resume_stack_seq[1:]
                 s.checkpoint_id = e.to_checkpoint
                 s.checkpoint_entered_version = e.version
+                s.entered_rule = e.rule
                 s.user_turns_in_checkpoint = 0
                 s.silence_count = 0
                 # A steer note is advice for the current step; it must not
@@ -272,6 +285,7 @@ class ConversationState(BaseModel):
                 s.steering_kind = "steer"
             elif isinstance(e, SteeringNoteEvent):
                 s.steering_note, s.steering_kind = e.text, e.kind
+                s.steering_version = e.version
             elif isinstance(e, ToolCallEvent):
                 s.tool_call_counts[e.tool] = s.tool_call_counts.get(e.tool, 0) + 1
             elif isinstance(e, ToolResultEvent):

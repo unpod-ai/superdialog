@@ -22,7 +22,14 @@ from .events import (
     SteeringNoteEvent,
 )
 from .expr import ExprError, evaluate
-from .holds import Hold, agrees, find_hold, needs_text, with_tool_slots
+from .holds import (
+    Hold,
+    agrees,
+    find_hold,
+    needs_text,
+    unsent_tools,
+    with_tool_slots,
+)
 from .models import Checkpoint, Playbook, SlotSpec
 from .state import ConversationState, SlotValue, _ekey
 
@@ -856,8 +863,7 @@ class Director:
         """The interrupt that ends the call on a caller goodbye, if the playbook
         declares one (a bye-ish trigger routing to a terminal checkpoint)."""
         for i in self._pb.interrupts:
-            hay = f"{i.id} {i.when}".lower()
-            if "goodbye" not in hay and "bye" not in hay:
+            if not i.is_goodbye:
                 continue
             try:
                 if self._pb.checkpoint(i.to).terminal:
@@ -1087,13 +1093,15 @@ class Director:
         """The caller's "yes" confirms the details a held step read back.
 
         Only when the last thing they heard was the Talker speaking on this
-        step with the current values in view, and nothing is missing (then the
-        open question is the missing one). A strict step reads nothing back.
+        step with every detail, and any correction, in view, and nothing is
+        missing (then the open question is the missing one). A strict step
+        reads nothing back.
         """
+        details = {k for t in unsent_tools(self._pb, state) for k in t.requires}
         seen = max(
             state.checkpoint_entered_version,
-            *(state.slots[k].version for k in hold.unconfirmed),
-            0,
+            *(state.slots[k].version for k in details if k in state.slots),
+            state.steering_version if state.steering_kind == "repair" else 0,
         )
         if (
             cp.strict
@@ -1128,7 +1136,9 @@ class Director:
 
         Deterministic and narrow: only the keys the steer named, only slots
         still provisional with an unchanged value, never authoritative slots,
-        and only when the caller's turn is nothing but an affirmation.
+        and only when the caller's turn is nothing but an affirmation. A detail
+        some tool ``requires`` also needs the Talker to have spoken since the
+        steer: "yes" to a canned "Are you still there?" is not a confirmation.
         """
         note = state.steering_note or ""
         if state.steering_kind != "steer" or not note.startswith(_STEER_PREFIX):
@@ -1139,12 +1149,16 @@ class Director:
         if not _BARE_AFFIRMATION_RE.fullmatch(_last_user_text(state).strip()):
             return []
         events: list[Event] = []
+        asked = state.spoke_from_version >= state.steering_version
+        guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
             spec = cp.slots.get(key) or self._pb.slot_spec(key)
             if spec is None or spec.authoritative:
                 continue
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
+                continue
+            if not asked and _ekey(cp.entity, key) in guarded:
                 continue
             events.append(
                 SlotWriteEvent(
@@ -1274,6 +1288,14 @@ class Director:
                 if self._anchor_mode(slot_spec) == "enforce":
                     continue
             status = self._write_status(key, cp, confidence)
+            if (
+                held
+                and existing is not None
+                and (existing.value, existing.status) == (coerced, status)
+            ):
+                # Verdicts repeat known values on most turns. On a held step
+                # that is neither an answer nor a new value to read back.
+                continue
             # Caller changed their mind about a confirmed slot ("yes" ... then
             # "actually make it the 12th"). A provisional write would be
             # dropped by never-downgrade and the old value kept silently;

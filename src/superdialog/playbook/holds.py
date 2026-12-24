@@ -21,11 +21,18 @@ DENY_PREFIX = "Do not perform or promise"
 #: The whole turn agrees and says nothing else. Wider than the Director's
 #: routing regex (on a held step this is the only way to say yes), but it can
 #: send something irreversible: no questions ("right?"), no "it's fine".
+_YES = (
+    r"yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|do it|book it|"
+    r"correct|right|exactly|perfect|absolutely|definitely|(?:i )?confirm(?:ed)?|"
+    r"(?:that|it)(?:['’]s| is) (?:right|correct)|"
+    r"ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
+    r"(?:book )?kar (?:do|dijiye|dijie)|"
+    r"हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
+)
+_FILLER = r"it is|and|thanks|thank you|sir|ma['’]?am|madam"  # no yes on its own
+_GAP = r"(?:[\s,.!:।-]+|$)"
 _AGREES_RE = re.compile(
-    r"(?:(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|do it|book it|"
-    r"correct|right|exactly|perfect|(?:that|it)(?:['’]s| is) (?:right|correct)|"
-    r"ha+n|haa+|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|kar do|"
-    r"हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|कर दो)(?:[\s,.!:।-]+|$))+",
+    rf"(?:(?:{_FILLER}){_GAP})*(?:{_YES}){_GAP}(?:(?:{_YES}|{_FILLER}){_GAP})*",
     re.IGNORECASE,
 )
 
@@ -94,6 +101,16 @@ def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> li
     return unmet
 
 
+def caller_left(pb: Playbook, state: ConversationState) -> bool:
+    """The current step was entered on a goodbye or a silent line: asking for
+    details now would keep a finished call open."""
+    rule = state.entered_rule
+    return rule == "policy:silence" or any(
+        i.is_goodbye and not i.resume and rule == f"interrupt:{i.id}"
+        for i in pb.interrupts
+    )
+
+
 def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Tools with ``requires`` that the current step has yet to run."""
     return [t for t in _to_run(pb, state) if t.requires]
@@ -123,7 +140,8 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
         tool=next(iter(needs.values())),
         missing=[k for k in needs if k not in filled],
         unconfirmed=filled,
-        askable=all(_askable(pb, cp, k, k in filled) for k in needs),
+        askable=not caller_left(pb, state)
+        and all(_askable(pb, cp, k, k in filled) for k in needs),
     )
 
 
@@ -182,7 +200,8 @@ def _must_confirm(pb: Playbook, tool: ToolSpec, key: str) -> bool:
 
 def _askable(pb: Playbook, cp: Checkpoint, key: str, filled: bool) -> bool:
     """A value can be agreed to on any step; a missing one can only be given on
-    a step of the same entity.
+    a step of the same entity, and one picked from a look-up only where the
+    look-up runs (elsewhere its list may be for the old day).
 
     ponytail: in a multi_entity playbook a missing detail of someone else is
     not collected here; guard the advance rule that leads here as well.
@@ -191,4 +210,10 @@ def _askable(pb: Playbook, cp: Checkpoint, key: str, filled: bool) -> bool:
     spec = cp.slots.get(bare) or pb.slot_spec(bare)
     if spec is None or spec.authoritative:
         return False
-    return filled or _ekey(cp.entity, bare) == key
+    if filled:
+        return True
+    if (source := spec.resolve_from) is not None and not any(
+        source.result == (t.store_response_as or t.id) for t in pb.step_tools(cp)
+    ):
+        return False
+    return _ekey(cp.entity, bare) == key

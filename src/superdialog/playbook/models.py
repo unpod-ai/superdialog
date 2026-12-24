@@ -351,6 +351,11 @@ class InterruptSpec(BaseModel):
     to: str
     resume: bool = False  # resume=True restoration is deferred; golf needs False only
 
+    @property
+    def is_goodbye(self) -> bool:
+        """The caller is ending the call."""
+        return "bye" in f"{self.id} {self.when}".lower()
+
 
 class SilencePolicy(BaseModel):
     max_prompts: int = 2

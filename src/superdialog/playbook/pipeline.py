@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from pydantic import BaseModel, Field
 
 from .events import Event, EventLog, ToolResultEvent
-from .models import Playbook, RetrySpec
+from .models import Playbook, RetrySpec, ToolSpec
 from .state import ConversationState
 from .toolexec import ToolExecutor
 
@@ -61,8 +63,15 @@ class PipelineRunner:
             return [*events, *refresh_events, *replay_events]
         return events
 
-    async def run(self, pipeline_id: str, state: ConversationState) -> PipelineResult:
+    async def run(
+        self,
+        pipeline_id: str,
+        state: ConversationState,
+        stop_before: Callable[[ToolSpec], bool] = lambda tool: False,
+    ) -> PipelineResult:
         """Run a pipeline's steps in order and report the outcome.
+
+        ``stop_before`` is asked before every request; True abandons the run.
 
         The returned ``result.events`` are NOT yet in any log: the caller
         must append them to the real event log (including middleware refresh
@@ -78,6 +87,9 @@ class PipelineRunner:
             outcome: str | None = None
             last: ToolResultEvent | None = None
             while True:
+                if stop_before(self._pb.tool(step.tool)):
+                    result.ok = False
+                    return result
                 events = await self._execute_with_middleware(step.tool, state)
                 result.events.extend(events)
                 state = _refold(state, events)

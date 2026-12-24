@@ -19,6 +19,7 @@ class UtteranceEvent(_Base):
     role: Literal["user", "assistant", "system"]
     text: str
     spoke_from_version: int | None = None  # Talker: state version it rendered
+    complete: bool = True  # False: the stream was aborted mid-line
     language: str | None = None  # bridge-detected language of this turn (user turns)
 
 
@@ -139,6 +140,7 @@ class SpeechCorrectionEvent(_Base):
     type: Literal["speech_correction"] = "speech_correction"
     utterance_version: int
     heard_text: str
+    prefix_known: bool = True  # False: cut off, but the host cannot say where
 
 
 class SessionEndEvent(_Base):

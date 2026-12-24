@@ -209,7 +209,8 @@ Per step:
   `policy:turn_budget_forced`. Two consequences to author around: a step
   routed with `then:` can be pushed to its *list neighbour*, which is not
   where its happy path goes; and only the journey's last step is exempt,
-  having no successor. Graduate to the full format and declare
+  having no successor (reached by a `resume: true` interrupt, it returns to
+  the interrupted step instead, with rule `resume`). Graduate to the full format and declare
   `on_failure` when the list neighbour is the wrong place to land.
 - `kb` (optional) - whether this step's Talker prompt carries the (large)
   `facts.knowledge_base`. Unset = legacy heuristic (the step's `say`
@@ -849,7 +850,8 @@ advance with rule `policy:turn_budget_forced`. The design intent is that a
 call can never livelock on a gate the Director cannot satisfy; the price
 is that the forced target is list order, not the step's own `then:`
 routing. Only the journey's last checkpoint is exempt, having no
-successor. Declare `on_failure` wherever the successor is the wrong place
+successor; if a `resume: true` interrupt led there, the call returns to the
+interrupted step instead, with rule `resume`. Declare `on_failure` wherever the successor is the wrong place
 to land.
 
 ### Reversibility: tool tiers, rewind, compensation
@@ -908,21 +910,35 @@ tool, so it holds wherever the tool runs:
 - `irreversible`: every key confirmed. `compensable`: every key filled, and
   confirmed if any step gates it `hard`. Keys are what the tool's templates
   read: `dob`, or `partner:dob` for another entity.
+- `requires` does not add a read-back to a detail that is already confirmed.
+  On an earlier step only dates and slots (or steps) with `gate: hard` are
+  read back; anything else is confirmed as soon as it is heard. Set
+  `gate: hard` on every slot a mishearing must not get past.
 - While a detail is unsettled the step is held: none of its tools run, its
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
   it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
-  confirms it. Then the tools run. A terminal step ends only after that.
+  confirms it, to a line they heard up to its question. The engine does not
+  check that the line named the value. Then the tools run. A terminal step
+  ends only after that.
 - The caller can still decline, say goodbye or ask something else: `llm`
   rules and interrupts work on a held step. Leaving it logs what was not sent
   as a `DegradedEvent` and tells the Talker not to claim it. A terminal step
   left this way ends without its `say_verbatim` and with no `outcome`. The
   *next* step's scripted line and outcome are yours to get right, so reach a
   success step through `pipeline.ok` or `results.X.ok`, never an `llm` rule.
+  Leaving through a `resume: true` question is not logged until it returns.
+- A step entered on a goodbye or by the silence policy never asks: the tool
+  stays unsent and logged, and the step takes its `expr` rules, then
+  `on_failure`, or ends the call with no `outcome`.
+- If the call leaves the step while its pipeline runs, a tool with `requires`
+  that has not been sent yet is not sent. What already ran is not undone.
+- Only an *unsent* tool holds the script back. One that was sent and failed
+  does not, so route on its result and keep it off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open.
-- If the caller cannot supply the key (only a tool or rule sets it, and it
-  did not), nobody is asked: the tool stays unsent and the step's `expr`
+- If the caller cannot supply the key (only a tool or rule sets it, or it is
+  picked from a look-up that another step runs), nobody is asked: the tool stays unsent and the step's `expr`
   rules run, so give it a failure route such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
   the event is not replayed.
