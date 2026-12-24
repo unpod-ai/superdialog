@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ._canon import canonical_json
 from .events import (
     AdvanceEvent,
     EnvWriteEvent,
@@ -54,6 +55,16 @@ def _ekey(entity: str, key: str) -> str:
     return key if entity == "caller" else f"{entity}:{key}"
 
 
+def sent_key(tool: str, details: dict[str, Any]) -> str:
+    """Identifies a request by what was agreed to. Text is compared loosely: a
+    detail heard again as "asha" is not a second booking."""
+    same = {
+        k: v.strip().casefold() if isinstance(v, str) else v
+        for k, v in details.items()
+    }
+    return canonical_json([tool, same])
+
+
 class SlotValue(BaseModel):
     """A slot's current value plus its provenance and confirmation status."""
 
@@ -72,7 +83,20 @@ class ToolResult(BaseModel):
     status: int | None = None
     data: Any = None
     error: str | None = None
+    unknown: bool = False
     version: int
+
+
+def _tool_result(e: ToolResultEvent) -> ToolResult:
+    return ToolResult(
+        tool=e.tool,
+        ok=e.ok,
+        status=e.status,
+        data=copy.deepcopy(e.data),
+        error=e.error,
+        unknown=e.unknown,
+        version=e.version,
+    )
 
 
 class TranscriptEntry(BaseModel):
@@ -119,6 +143,10 @@ class ConversationState(BaseModel):
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
     # tools whose last request failed -> its HTTP status, if any
     failed_tools: dict[str, int | None] = Field(default_factory=dict)
+    unsure_tools: set[str] = Field(default_factory=set)  # last result is unknown
+    # Irreversible requests that were, or may have been, carried out, by
+    # ``sent_key``. Kept across a rewind: that does not un-send them.
+    sent: dict[str, ToolResult] = Field(default_factory=dict)
     tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     scratchpad: list[str] = Field(default_factory=list)
@@ -150,7 +178,11 @@ class ConversationState(BaseModel):
         # Playbook.slot_spec semantics).
         specs: dict[str, SlotSpec] = {}
         interrupt_resume: dict[str, bool] = {}
+        undoes: dict[str, list[str]] = {}  # tool -> the tools it cancels
         if playbook:
+            for tool in playbook.tools:
+                if tool.compensate:
+                    undoes.setdefault(tool.compensate, []).append(tool.id)
             for journey in playbook.journeys.values():
                 for cp in journey.checkpoints:
                     for key, slot_spec in cp.slots.items():
@@ -163,11 +195,25 @@ class ConversationState(BaseModel):
         # advances `continue` above before reaching the AdvanceEvent branch,
         # so they never bump it — dead detours don't age live ones.
         adv_seq = 0
-        calls: list[ToolCallEvent] = []
+        calls: list[ToolCallEvent | ToolResultEvent] = []
+        sending: dict[str, str] = {}  # tool -> key of its request in progress
         for e in log.replay():
             s.version = e.version
             if isinstance(e, ToolCallEvent):
                 calls.append(e)  # a revert does not un-send a request
+                if e.details is not None:
+                    sending[e.tool] = sent_key(e.tool, e.details)
+            elif isinstance(e, ToolResultEvent) and e.reused:
+                calls.append(e)  # the step has its answer without a request
+            elif isinstance(e, ToolResultEvent):
+                key = sending.pop(e.tool, None)
+                if key is not None and (e.ok or e.unknown):
+                    s.sent[key] = _tool_result(e)
+                if e.ok:
+                    for undone in undoes.get(e.tool, ()):
+                        s.sent = {
+                            k: r for k, r in s.sent.items() if r.tool != undone
+                        }
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the
@@ -297,15 +343,9 @@ class ConversationState(BaseModel):
                     s.failed_tools.pop(e.tool, None)
                 elif e.store_as != "pipeline":  # that one names a pipeline
                     s.failed_tools[e.tool] = e.status
+                (s.unsure_tools.add if e.unknown else s.unsure_tools.discard)(e.tool)
                 if e.store_as:
-                    s.tool_results[e.store_as] = ToolResult(
-                        tool=e.tool,
-                        ok=e.ok,
-                        status=e.status,
-                        data=copy.deepcopy(e.data),
-                        error=e.error,
-                        version=e.version,
-                    )
+                    s.tool_results[e.store_as] = _tool_result(e)
             elif isinstance(e, EnvWriteEvent):
                 s.env[e.key] = e.value
             elif isinstance(e, ScratchpadEvent):

@@ -17,6 +17,9 @@ class PipelineResult(BaseModel):
     advance_to: str | None = None
     events: list[Event] = Field(default_factory=list)
     error_slot: dict[str, str] = Field(default_factory=dict)
+    # An irreversible request may have gone through. ``advance_to`` is then the
+    # author's failure route, for a step without ``on_failure``.
+    unknown: bool = False
 
 
 def _refold(state: ConversationState, events: list[Event]) -> ConversationState:
@@ -39,6 +42,8 @@ def _refold(state: ConversationState, events: list[Event]) -> ConversationState:
         merged.tool_call_counts[tool] = merged.tool_call_counts.get(tool, 0) + n
         merged.failed_tools.pop(tool, None)
     merged.failed_tools.update(overlay.failed_tools)
+    merged.unsure_tools |= overlay.unsure_tools
+    merged.sent.update(overlay.sent)
     return merged
 
 
@@ -122,6 +127,15 @@ class PipelineRunner:
                 target = step.on.get(key)
                 if target is None:
                     target = step.on.get("ok" if last.ok else "failed")
+                if last.unknown:
+                    if isinstance(target, RetrySpec):
+                        target = target.on_exhaust
+                    result.ok, result.unknown = False, True
+                    result.advance_to = None if target == "continue" else target
+                    result.error_slot = {
+                        "error_context": f"{pipeline_id}:{step.tool}: result unknown"
+                    }
+                    return result
                 if isinstance(target, RetrySpec):
                     if attempts < target.retry:
                         attempts += 1

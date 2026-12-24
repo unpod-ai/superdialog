@@ -1,0 +1,292 @@
+"""An irreversible tool goes out once per set of details.
+
+Regression: a side question, a second webhook or a retry after a timeout sent
+the same booking again, and a request nobody answered was reported as failed.
+"""
+
+import anyio
+import pytest
+
+from superdialog.playbook import toolexec
+from superdialog.playbook.events import (
+    EventLog,
+    ExternalEvent,
+    RevertEvent,
+    ToolResultEvent,
+)
+from superdialog.playbook.models import Playbook
+from superdialog.playbook.render import render_view
+from superdialog.playbook.state import ConversationState
+from tests.playbook.test_tool_requires import (
+    ON_ENTER_YAML,
+    YAML,
+    _rt,
+    _swap,
+    _write,
+)
+
+PAID = ExternalEvent(kind="webhook", name="paid", payload={})
+SORRY = """          - id: sorry
+            say_verbatim: "I could not confirm that."
+            terminal: true
+            outcome: unconfirmed
+"""
+
+
+def _with_failure_step(yaml: str) -> str:
+    yaml = _swap(
+        yaml,
+        "      - id: close\n",
+        SORRY[4:].replace("\n    ", "\n") + "      - id: close\n",
+    )
+    return _swap(
+        yaml,
+        "        gate: hard\n",
+        "        gate: hard\n        on_failure: b.sorry\n",
+    )
+
+
+RETRY_YAML = _with_failure_step(
+    _swap(
+        YAML,
+        "[{tool: create_booking}]",
+        "[{tool: create_booking, on: {failed: {retry: 2, on_exhaust: b.collect}}}]",
+    )
+)
+
+
+class ConnectError(Exception):
+    """Named as in httpx: the request never left."""
+
+
+class ReadError(Exception):
+    """Named as in httpx: the connection was lost after sending."""
+
+
+class Http:
+    """Answers with a status, or raises, in turn; then 200."""
+
+    def __init__(self, *answers: int | Exception) -> None:
+        self.answers, self.sent = list(answers), []
+
+    async def __call__(self, *, method, url, headers, body, timeout):
+        self.sent.append(url.rsplit("/", 1)[-1])
+        answer = self.answers.pop(0) if self.answers else 200
+        if isinstance(answer, Exception):
+            raise answer
+        return answer, {"id": f"b{len(self.sent)}"}
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch) -> None:
+    monkeypatch.setattr(toolexec, "_backoff", lambda attempt: 0)
+
+
+async def _booking(yaml: str = YAML, http: Http | None = None, **kw):
+    """In the booking step with both details agreed to."""
+    http = http or Http()
+    rt, _ = _rt(yaml, http=http, **kw)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    return rt, http
+
+
+# -- no answer: neither done nor failed -------------------------------------
+
+
+@pytest.mark.parametrize("answer", [TimeoutError(), ReadError(), 504, 500, 0])
+@pytest.mark.parametrize("on_enter", [False, True])
+async def test_no_answer_is_not_sent_again(answer, on_enter: bool) -> None:
+    yaml = _with_failure_step(ON_ENTER_YAML) if on_enter else RETRY_YAML
+    rt, http = await _booking(yaml, Http(answer))
+    assert http.sent == ["book"]
+    assert rt.state.outcome == "unconfirmed"  # not `on_exhaust`, not "booked"
+    assert (
+        "'create_booking' was sent but no answer"
+        in (render_view(rt._pb, rt.state).messages[0]["content"])
+    )
+
+
+async def test_without_on_failure_the_authors_failure_route_is_taken() -> None:
+    yaml = _swap(RETRY_YAML, "        on_failure: b.sorry\n", "")
+    rt, http = await _booking(yaml, Http(504))
+    assert http.sent == ["book"] and rt.state.checkpoint_id == "b.collect"
+    await rt.redirect("b.confirm", "try again")
+    assert http.sent == ["book"] and not rt.state.ended
+
+
+@pytest.mark.parametrize("answer", [ConnectError(), 409, 422])
+async def test_known_failure_may_be_retried(answer) -> None:
+    rt, http = await _booking(RETRY_YAML, Http(answer))
+    assert http.sent == ["book", "book"]
+    assert rt.state.outcome == "booked" and not rt.state.unsure_tools
+
+
+async def test_lost_connection_is_still_retried_for_other_tools() -> None:
+    yaml = _swap(YAML, "tier: irreversible", "tier: compensable")
+    rt, http = await _booking(yaml, Http(ReadError()))
+    assert http.sent == ["book", "book"] and rt.state.outcome == "booked"
+
+
+@pytest.mark.parametrize(
+    "error, unknown",
+    [(TimeoutError(), True), (ConnectionResetError(), True), (ValueError("no"), False)],
+)
+async def test_python_tool_without_an_answer(error, unknown: bool) -> None:
+    yaml = _swap(_with_failure_step(YAML), "method: POST\n", "type: python\n")
+
+    async def book(args, state):
+        raise error
+
+    rt, _ = await _booking(yaml, python_tools={"create_booking": book})
+    assert rt.state.unsure_tools == ({"create_booking"} if unknown else set())
+
+
+async def test_a_run_cut_off_while_sending_is_not_repeated() -> None:
+    """The host gave up on us mid-request: nothing about it reached the log."""
+
+    class Hangs(Http):
+        async def __call__(self, **kw):
+            await super().__call__(**kw)
+            await anyio.sleep_forever()
+
+    http = Hangs()
+    rt, _ = _rt(RETRY_YAML, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.move_on_after(0.05):
+        await rt.redirect("b.confirm", "go")
+    assert not any(isinstance(e, ToolResultEvent) for e in rt.log.events)
+    await rt.redirect("b.confirm", "again")
+    assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
+
+
+async def test_no_rewind_over_a_request_that_may_have_gone_through() -> None:
+    yaml = _swap(RETRY_YAML, "on_failure: b.sorry", "on_failure: b.collect")
+    rt, _ = await _booking(yaml, Http(504))
+    assert (await rt.rewind(1, "undo", confirmed=True)).status == "refused"
+
+
+# -- done: the earlier result stands ----------------------------------------
+
+
+async def test_back_from_a_side_question_does_not_book_twice() -> None:
+    yaml = _swap(YAML, '"pipeline.ok"', '"pipeline.ok and slots.done"')
+    yaml = _swap(yaml, "slots:\n", "slots:\n          done: {type: bool}\n")
+    rt, http = await _booking(yaml)
+    first = rt.state.tool_results["booking"].data
+    await rt._advance("b.collect", "llm:0", [])
+    await rt.redirect("b.confirm", "back")
+    assert http.sent == ["book"]
+    assert rt.state.tool_results["pipeline"].ok  # this visit's, not the old one
+    assert rt.state.tool_results["booking"].data == first
+
+
+async def test_second_webhook_and_a_loosely_repeated_name_do_not_book_twice() -> None:
+    rt, http = _rt(YAML, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    _write(rt, "name", " asha")
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book"]
+
+
+async def test_changed_details_are_a_new_booking() -> None:
+    rt, http = _rt(YAML, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    for date in ("2027-01-05", "2027-01-06", "2027-01-05"):
+        _write(rt, "date", date)
+        await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book", "book"]
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_run_once_does_not_pass_new_details_off_as_booked(same: bool) -> None:
+    yaml = _swap(YAML, "tier: irreversible", "run_once: true\n    tier: irreversible")
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    if not same:
+        _write(rt, "date", "2027-01-06")
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"]
+    assert (rt.state.outcome == "booked") is same and (
+        "Booked for Asha." in said
+    ) is same
+
+
+async def test_a_rewind_does_not_forget_what_was_sent() -> None:
+    rt, http = _rt(YAML, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    before = rt.state.version
+    await rt.on_external(PAID)
+    end = rt.state.version
+    rt.log.append(
+        RevertEvent(superseded_from=before + 1, superseded_to=end, reason="x")
+    )
+    log = EventLog()  # and so does a session restored from its log
+    for e in rt.log.events:
+        data = {**e.model_dump(mode="json"), "version": 0}
+        log.append(type(e).model_validate(data))
+    assert ConversationState.fold(log).sent.keys() == rt.state.sent.keys()
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book"]
+
+
+async def test_after_a_cancellation_the_same_details_can_be_booked_again() -> None:
+    yaml = _swap(
+        YAML, "tier: irreversible", "tier: irreversible\n    compensate: cancel"
+    )
+    yaml = _swap(
+        yaml,
+        "pipelines:\n",
+        "  - {id: cancel, method: POST, url: 'https://api.test/cancel'}\n"
+        "pipelines:\n  - {id: undo, steps: [{tool: cancel}]}\n",
+    )
+    yaml = _swap(
+        yaml,
+        "handlers:\n",
+        "handlers:\n  - {id: off, on: webhook.off, pipeline: undo}\n",
+    )
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    await rt.on_external(ExternalEvent(kind="webhook", name="off", payload={}))
+    await rt.on_external(PAID.model_copy())
+    assert http.sent == ["book", "cancel", "book"]
+
+
+async def test_step_entered_while_a_webhook_is_booking_uses_its_result() -> None:
+    class Slow(Http):
+        async def __call__(self, **kw):
+            await anyio.sleep(0.03)
+            return await super().__call__(**kw)
+
+    rt, http = _rt(ON_ENTER_YAML, http=Slow())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, PAID)
+        await anyio.sleep(0.01)
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+    assert http.sent == ["book"] and rt.state.outcome == "booked"
+
+
+def test_compensate_still_needs_a_risky_tier() -> None:
+    yaml = _swap(YAML, "    tier: irreversible\n    requires: [name, date]\n", "")
+    yaml = _swap(yaml, "store_response_as: booking", "compensate: create_booking")
+    with pytest.raises(ValueError, match="compensate requires tier"):
+        Playbook.from_yaml(yaml)

@@ -1902,6 +1902,7 @@ async def test_run_once_tool_that_worked_still_lets_the_pipeline_go_on() -> None
     _write(rt, "date", "2027-01-05")
     paid = ExternalEvent(kind="webhook", name="paid", payload={})
     await rt.on_external(paid)
+    _write(rt, "date", "2027-01-06")  # the same details would not be sent again
     await rt.on_external(paid.model_copy())
     assert http.sent == ["charge", "book", "book"]
 

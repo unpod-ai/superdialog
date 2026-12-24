@@ -314,7 +314,10 @@ class ToolSpec(BaseModel):
     # and — deliberately — never activates the interception guard, so
     # unannotated playbooks behave exactly as before.
     tier: Literal["reversible", "compensable", "irreversible"] | None = None
-    compensate: str | None = None  # tool id that undoes an ok result on rewind
+    # Tool id that undoes an ok result: on rewind for a compensable tool. An
+    # irreversible one is never undone by the engine, but once the playbook ran
+    # this tool the same details may be sent again (cancel, then book again).
+    compensate: str | None = None
     # Slots this tool must not run without, checked wherever it runs (on_enter,
     # pipeline, webhook handler): the step that runs a tool is rarely the step
     # that collected its details. Keys are storage keys, exactly what the tool's
@@ -688,9 +691,10 @@ class Playbook(BaseModel):
                     f"tool {t.id!r}: store_response_as 'pipeline' is reserved"
                 )
             if t.compensate:
-                if t.tier != "compensable":
+                if t.tier not in ("compensable", "irreversible"):
                     raise ValueError(
-                        f"tool {t.id!r}: compensate requires tier 'compensable'"
+                        f"tool {t.id!r}: compensate requires tier 'compensable' "
+                        "or 'irreversible'"
                     )
                 if t.compensate == t.id:
                     raise ValueError(f"tool {t.id!r}: compensate cannot be itself")

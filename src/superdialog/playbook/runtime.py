@@ -55,7 +55,7 @@ from .models import Checkpoint, Playbook, ToolSpec
 from .pipeline import PipelineRunner
 from .render import render_template
 from .state import ConversationState, _ekey, _superseded_versions
-from .toolexec import HttpFn, PythonToolFn, ToolExecutor, skips
+from .toolexec import HttpFn, PythonToolFn, ToolExecutor, details_of, skips
 
 _log = logging.getLogger(__name__)
 
@@ -409,7 +409,9 @@ class PlaybookRuntime:
         pending: list[tuple[ToolSpec, ToolResultEvent]] = []
         blocked: list[str] = []
         for e in self.log.events[to_version:]:
-            if e.version in dead or not isinstance(e, ToolResultEvent) or not e.ok:
+            if e.version in dead or not isinstance(e, ToolResultEvent) or e.reused:
+                continue
+            if not (e.ok or e.unknown):
                 continue
             try:
                 spec = self._pb.tool(e.tool)
@@ -642,10 +644,11 @@ class PlaybookRuntime:
         self._landed = self._landed or anyio.Event()
         await self._landed.wait()
 
-    async def _run_once_landed(self, *tools: ToolSpec) -> bool:
-        """Wait for ``run_once`` tools being sent elsewhere: they count as sent
-        only once that is logged. True when there was something to wait for."""
-        once, waited = {t.id for t in tools if t.run_once}, False
+    async def _run_once_landed(self, *tools: ToolSpec, always: bool = False) -> bool:
+        """Wait for ``run_once`` (or ``always``: all) tools being sent elsewhere:
+        they count as sent only once that is logged. True when there was
+        something to wait for."""
+        once, waited = {t.id for t in tools if always or t.run_once}, False
         while any(once & set(ids) for _, ids in self._in_flight):
             waited = True
             await self._next_landing()
@@ -657,7 +660,10 @@ class PlaybookRuntime:
 
     async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
-        if await self._run_once_landed(spec) and skips(spec, self.state):
+        # An irreversible tool a webhook is sending: its result is this step's too.
+        always = details_of(spec, self.state) is not None
+        landed = await self._run_once_landed(spec, always=always)
+        if landed and skips(spec, self.state):
             return False
         if spec.requires and self._left(entered):
             return False  # reported when the call left; the others still run
@@ -799,6 +805,12 @@ class PlaybookRuntime:
             if guarded and unsent_tools(self._pb, self.state):
                 return False  # refused: the rules wait for its result
             # pipeline finished without routing: fall through to expr rules
+        if cp.on_failure and any(
+            t in self.state.unsure_tools and t in self.state.tools_called
+            for t in cp.on_enter
+        ):
+            await self._advance(cp.on_failure, "on_failure", pass_through)
+            return True
         # Just jumped onto a resume=True detour target and the caller has not
         # heard the answer yet: hold here even if the target's own expr rule
         # is already satisfied, or the off-flow question goes unanswered and
@@ -967,6 +979,8 @@ class PlaybookRuntime:
             self.log.append(
                 SlotWriteEvent(key=key, value=value, status="confirmed", by="director")
             )
+        if result.unknown and cp.on_failure:
+            result.advance_to = None  # may have gone through: not a retry route
         if result.advance_to:
             if result.ok:  # success routing surfaces the verbatim line;
                 self._speak_verbatim(cp, pass_through)  # retry-exhaust stays silent

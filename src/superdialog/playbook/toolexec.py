@@ -10,6 +10,9 @@ pipeline RetrySpec (<=11 rounds) x middleware replay (<=3 executions/step) x
 transport retries (<=3 attempts) = up to ~99 HTTP attempts. Acceptable without
 an extra cap because transport retries fire only on connection-level exceptions
 (a dead host fails fast) and timeouts are never retried.
+
+An irreversible tool is sent once per set of its ``requires`` values. A request
+that may have gone through is never repeated, by any of the three.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .models import SAFE_HTTP_METHODS, SlotSpec, ToolSpec
-from .state import ConversationState
+from .state import ConversationState, sent_key
 
 HttpFn = Callable[..., Awaitable[tuple[int, Any]]]
 
@@ -79,6 +82,23 @@ def _is_timeout(exc: BaseException) -> bool:
     HTTP callable is injected, so the concrete exception type is host-defined.
     """
     return isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__
+
+
+#: Exceptions raised before a request goes out, by name: see ``_is_timeout``.
+_NOT_SENT = {
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ConnectionRefusedError",
+    "gaierror",
+    "InvalidURL",
+    "UnsupportedProtocol",
+}
+
+
+def _may_have_sent(exc: BaseException) -> bool:
+    """False only when the request certainly never left."""
+    return _NOT_SENT.isdisjoint(c.__name__ for c in type(exc).__mro__)
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -254,9 +274,20 @@ def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def details_of(spec: ToolSpec, state: ConversationState) -> dict[str, Any] | None:
+    """What an irreversible ``spec`` would be sent with now; None for others."""
+    if spec.tier != "irreversible" or not spec.requires:
+        return None
+    return {k: s.value if (s := state.slots.get(k)) else None for k in spec.requires}
+
+
 def skips(spec: ToolSpec, state: ConversationState) -> bool:
     """True when run_once/when policies mean ``spec`` would not run now."""
-    if spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+    if (
+        spec.run_once
+        and state.tool_call_counts.get(spec.id, 0) > 0
+        and details_of(spec, state) is None  # else see ``ToolExecutor._earlier``
+    ):
         return True
     if not spec.when:
         return False
@@ -281,6 +312,39 @@ class ToolExecutor:
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
         self._allow_private_hosts = allow_private_hosts
+        # Irreversible requests being sent. One stays here when its run is
+        # cancelled: nothing about it reached the log.
+        self._sending: set[str] = set()
+
+    def _earlier(self, spec: ToolSpec, state: ConversationState) -> list[Event]:
+        """The outcome of an irreversible ``spec`` that must not be sent now:
+        these details already were, or it may only be sent ``run_once``."""
+        details = details_of(spec, state)
+        if details is None:
+            return []
+        key = sent_key(spec.id, details)
+        ok, unknown, status, data, error = False, False, None, None, None
+        if (was := state.sent.get(key)) is not None:
+            ok, unknown, status = was.ok, was.unknown, was.status
+            data, error = was.data, was.error
+        elif key in self._sending:
+            unknown, error = True, "an earlier request was cut off"
+        elif spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+            status = state.failed_tools.get(spec.id)
+            error = "run_once: already sent"
+        else:
+            return []
+        result = ToolResultEvent(
+            tool=spec.id,
+            store_as=spec.store_response_as,
+            ok=ok,
+            status=status,
+            data=data,
+            error=error,
+            unknown=unknown,
+            reused=True,
+        )
+        return [result, *(_field_update_events(spec, data) if ok else [])]
 
     async def execute(
         self,
@@ -288,9 +352,17 @@ class ToolExecutor:
         state: ConversationState,
         args: dict[str, Any] | None = None,
     ) -> list[Event]:
-        """Execute ``spec``; returns [] when run_once/when policies skip it."""
+        """Execute ``spec``; returns [] when run_once/when policies skip it.
+
+        An irreversible tool that already went out with the same ``requires``
+        values is not sent again: its earlier result is returned.
+        """
         if skips(spec, state):
             return []
+        if earlier := self._earlier(spec, state):
+            return earlier
+        details = details_of(spec, state)
+        key = sent_key(spec.id, details) if details is not None else ""
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)
@@ -349,7 +421,10 @@ class ToolExecutor:
                         error=f"python tool not registered: {spec.id}",
                     ),
                 ]
-            events.append(ToolCallEvent(tool=spec.id, args=args or {}))
+            events.append(
+                ToolCallEvent(tool=spec.id, args=args or {}, details=details)
+            )
+            self._sending |= {key} if key else set()
             try:
                 data = await fn(args or {}, state)
                 events.append(
@@ -368,8 +443,13 @@ class ToolExecutor:
                         store_as=spec.store_response_as,
                         ok=False,
                         error=f"{type(exc).__name__}: {exc}",
+                        # Any other exception is the tool saying it failed.
+                        unknown=spec.tier == "irreversible"
+                        and (_is_timeout(exc) or isinstance(exc, ConnectionError))
+                        and _may_have_sent(exc),
                     )
                 )
+            self._sending.discard(key)
             return events
 
         try:
@@ -436,6 +516,7 @@ class ToolExecutor:
             ToolCallEvent(
                 tool=spec.id,
                 args={"url": redacted_url, "body": redacted_body},
+                details=details,
             )
         )
         # Idempotency: a retried or middleware-replayed side-effecting call is
@@ -462,6 +543,9 @@ class ToolExecutor:
         # single-shot — the author owns it via pipeline `on:` branches. headers
         # (incl. the Idempotency-Key) were computed once above, so every retry
         # sends the byte-identical request and reuses the same key.
+        # An irreversible tool is retried only if the request never left.
+        irreversible = spec.tier == "irreversible"
+        self._sending |= {key} if key else set()
         status, data = 0, None
         last_exc: Exception | None = None
         for attempt in range(_TRANSPORT_RETRIES + 1):
@@ -477,7 +561,11 @@ class ToolExecutor:
                 break
             except Exception as exc:
                 last_exc = exc
-                terminal = _is_timeout(exc) or isinstance(exc, ValueError)
+                terminal = (
+                    _is_timeout(exc)
+                    or isinstance(exc, ValueError)
+                    or (irreversible and _may_have_sent(exc))
+                )
                 if terminal or attempt == _TRANSPORT_RETRIES:
                     break
                 _log.warning(
@@ -487,6 +575,7 @@ class ToolExecutor:
                     type(exc).__name__,
                 )
                 await anyio.sleep(_backoff(attempt))
+        self._sending.discard(key)
         if last_exc is not None:
             # Exception text can embed the full request URL incl. query secrets;
             # log only the type at WARNING, full detail at DEBUG.
@@ -498,6 +587,7 @@ class ToolExecutor:
                     store_as=spec.store_response_as,
                     ok=False,
                     error=f"{type(last_exc).__name__}: {last_exc}",
+                    unknown=irreversible and _may_have_sent(last_exc),
                 )
             )
             return events
@@ -519,6 +609,7 @@ class ToolExecutor:
             status=status,
             data=data,
             error=None if ok else str(data),
+            unknown=irreversible and (status >= 500 or status < 100),
         )
         events.append(result)
         if ok:

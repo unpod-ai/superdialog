@@ -100,6 +100,9 @@ journeys:
         gate: hard
         # The pipeline runs on entry; the expr rule routes on its result.
         pipeline: book_appointment
+        # No answer from the booking system (timeout, 5xx): it may have booked,
+        # so nothing is sent again and the call goes here, not to the retry.
+        on_failure: booking.unconfirmed
         # say_verbatim bypasses the Talker LLM entirely — the caller hears
         # exactly this line (same Jinja namespace as guidance).
         say_verbatim: >-
@@ -118,6 +121,14 @@ journeys:
         say_verbatim: "Thanks for calling Lumina Spa — see you soon!"
         terminal: true
         outcome: booked
+
+      - id: unconfirmed
+        goal: "Say the booking could not be confirmed"
+        say_verbatim: >-
+          I'm sorry, I couldn't confirm that booking with our system. Please
+          check with the front desk before booking again. Goodbye!
+        terminal: true
+        outcome: unconfirmed
 
       - id: abandon
         goal: "End politely without a booking"
@@ -156,7 +167,7 @@ pipelines:
       - tool: create_booking
         on:
           ok: continue # 2xx → next step (none left) → pipeline.ok
-          # Anything else: retry once, then give up and route back to
+          # Refused (4xx): retry once, then give up and route back to
           # collect. Retry-exhaust also writes slots.error_context, which
           # collect's guidance uses to apologise.
           failed: { retry: 1, on_exhaust: booking.collect }

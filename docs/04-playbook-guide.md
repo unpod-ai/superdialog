@@ -871,8 +871,8 @@ Some tool calls change the world. `ToolSpec.tier` classifies how badly:
 `ToolSpec.effective_tier` guesses conservatively at rewind time (safe HTTP
 methods → reversible, everything else → compensable-without-`compensate`,
 so a rewind refuses) and never activates the interception guard. Load-time
-validation: `compensate` requires `tier: compensable`, may not name the
-tool itself, and must reference a declared tool.
+validation: `compensate` requires a risky tier, may not name the tool
+itself, and must reference a declared tool.
 
 ```yaml
 tools:
@@ -968,6 +968,15 @@ tool, so it holds wherever the tool runs:
   such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
   the event is not replayed.
+- An `irreversible` tool goes out **once per set of these details**, whatever
+  runs it again: a side question, a second webhook, a retry. The step gets the
+  earlier result. New details are a new request, except with `run_once`, where
+  the step then fails. If the playbook can cancel it, name the cancelling tool
+  in `compensate`, or the same details cannot be booked again in that call.
+- A timeout, a 5xx or a lost connection means it **may have gone through**. It
+  is not sent again: the call goes to `on_failure`, not to the retry or its
+  `on_exhaust`, and the Talker says it could not be confirmed. Write that
+  step's script to match. A 4xx is a plain failure and may be retried.
 - A pipeline is checked as a whole before its first step, ignoring each
   tool's `when`, so put only always-needed keys on a conditional tool.
 - Two places cannot ask: a `strict` step, and in a `multi_entity` playbook a

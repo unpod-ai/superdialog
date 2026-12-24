@@ -949,13 +949,18 @@ Judge semantics:
 | `args` | `dict[str, SlotSpec] = {}` | Typed call args, coerced before execution |
 | `tier` | `"reversible" \| "compensable" \| "irreversible" \| None` | Reversibility tier governing rewind and interception. `None` (default) infers conservatively at rewind time and never activates the interception guard |
 | `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed by the caller for `irreversible` (unless the slot says `gate: soft`), slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
-| `compensate` | `str \| None` | Tool id that undoes an ok result on rewind (required for a compensable tool to be rewindable) |
+| `compensate` | `str \| None` | Tool id that undoes an ok result: on rewind for `compensable` (required for it to be rewindable). On `irreversible` it only names the tool that cancels it, after which the same details may be sent again |
 
 `ToolSpec.effective_tier` (property) is the tier rewind safety actually
 uses: the explicit `tier` if set, else a conservative guess - safe HTTP
 methods → `"reversible"`, anything else (writes, python tools) →
 `"compensable"`. See [PlaybookRuntime](#playbookruntime) for rewind and
 interception semantics.
+
+An `irreversible` tool goes out once per set of its `requires` values: a
+second run with the same ones logs the earlier result with `reused=True`. A
+timeout, a 5xx or a connection lost after sending is logged as `ok=False,
+unknown=True`: it may have gone through, so it is never sent again.
 
 Tool failures (HTTP error status, exceptions, template errors) are recorded
 as a failed `ToolResultEvent` - data, never a crash. The logged
@@ -987,6 +992,9 @@ pipelines:
   `error_context` slot (`"<pipeline>:<tool>"`).
 - A failing step with no matching branch stops the pipeline, sets
   `error_context`, and lets the checkpoint's `on_failure` route.
+- An `irreversible` tool whose result is unknown stops the pipeline without a
+  retry. The checkpoint's `on_failure` routes, whatever `on` says; without one,
+  the `failed` branch (or its `on_exhaust`) does.
 
 #### `MiddlewareSpec`
 
