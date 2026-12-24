@@ -91,6 +91,7 @@ _NOT_SENT = {
     "ConnectTimeout",
     "PoolTimeout",
     "ConnectionRefusedError",
+    "ClientConnectorError",
     "gaierror",
     "InvalidURL",
     "UnsupportedProtocol",
@@ -110,6 +111,16 @@ _LOST = {
 
 def _names(exc: BaseException) -> set[str]:
     return {c.__name__ for c in type(exc).__mro__}
+
+
+def _status(exc: BaseException) -> int:
+    """The HTTP status an httpx, requests or aiohttp exception carries, or 0."""
+    for source in (getattr(exc, "response", None), exc):
+        for name in ("status_code", "status"):
+            status = getattr(source, name, None)
+            if isinstance(status, int):
+                return status
+    return 0
 
 
 def _may_have_sent(exc: BaseException) -> bool:
@@ -488,7 +499,11 @@ class ToolExecutor:
                         error=f"{type(exc).__name__}: {exc}",
                         # Any other exception is the tool saying it failed.
                         unknown=spec.tier == "irreversible"
-                        and (_is_timeout(exc) or not _LOST.isdisjoint(_names(exc)))
+                        and (
+                            _is_timeout(exc)
+                            or not _LOST.isdisjoint(_names(exc))
+                            or _status(exc) >= 500
+                        )
                         and _may_have_sent(exc),
                     )
                 )

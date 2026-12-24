@@ -144,6 +144,12 @@ async def test_lost_connection_is_still_retried_for_other_tools() -> None:
     assert http.sent == ["book", "book"] and rt.state.outcome == "booked"
 
 
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://api.test/book")
+    response = httpx.Response(status, request=request)
+    return httpx.HTTPStatusError("bad", request=request, response=response)
+
+
 @pytest.mark.parametrize(
     "error, unknown",
     [
@@ -152,6 +158,8 @@ async def test_lost_connection_is_still_retried_for_other_tools() -> None:
         (httpx.ReadError("lost"), True),
         (httpx.ConnectError("refused"), False),
         (ValueError("no"), False),
+        (_http_error(503), True),
+        (_http_error(409), False),
     ],
 )
 async def test_python_tool_without_an_answer(error, unknown: bool) -> None:
