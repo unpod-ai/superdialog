@@ -24,6 +24,7 @@ from .director import (
 )
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     DegradedEvent,
     EnvWriteEvent,
     Event,
@@ -43,6 +44,7 @@ from .holds import (
     DENY_PREFIX,
     Hold,
     agrees,
+    awaits_yes,
     caller_left,
     deny_text,
     find_hold,
@@ -51,6 +53,7 @@ from .holds import (
     script_untrue,
     unmet_requires,
     unsent_tools,
+    unsettled,
 )
 from .models import Checkpoint, Playbook, ToolSpec
 from .pipeline import PipelineRunner
@@ -136,7 +139,7 @@ class PlaybookRuntime:
         self._judging: dict[int, anyio.Event] = {}
         # Those among them that are no plain yes and took nothing back so far.
         self._doubts: set[int] = set()
-        self._told: dict[str, int] = {}  # guarded detail: last line that gave it
+        self._told: dict[str, int] = {}  # detail: last line that gave it
         self._moves = 0  # runs that are taking the call somewhere
         self._landed: anyio.Event | None = None  # set when one of them is done
         self._listening: list[list[str]] = []  # caller turns waiting for that
@@ -190,7 +193,8 @@ class PlaybookRuntime:
         """Process one user utterance: Director verdict, policies, quiescence.
 
         Returning implies the runtime is quiescent: all hops and policies have
-        resolved (Task 11's barrier relies on this as API).
+        resolved (Task 11's barrier relies on this as API). Except in a playbook
+        with ``requires`` when a newer line came meanwhile: that call resolves them.
 
         ``record`` defaults to True so the utterance is appended to the log.
         The streaming agent appends it itself BEFORE snapshotting the Talker's
@@ -220,14 +224,14 @@ class PlaybookRuntime:
                 self._judging.pop(line, anyio.Event()).set()
                 self._doubts.discard(line)
         guarded = self.guarded
-        told = {
-            _ekey(e.entity, e.key): e
-            for e in decision.events
-            if isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in guarded
-        }
-        if guarded and self._spoke_since(line):
+        writes = [e for e in decision.events if isinstance(e, SlotWriteEvent)]
+        told = {_ekey(e.entity, e.key): e for e in writes}
+        if guarded and self.spoke_since(line):
             # The caller went on: the verdict on their last line decides where
-            # the call goes. What they gave or corrected here must not get lost.
+            # the call goes. What they gave or corrected here must not get lost,
+            # but what the rule not taken would ``set`` does not count.
+            for key in self._set_by_rule(judged, decision.events):
+                told.pop(key, None)
             self._fill_from_older_line(line, told, judged)
             return heard
         self._told.update(dict.fromkeys(told, line))
@@ -312,7 +316,9 @@ class PlaybookRuntime:
                 or _ekey(e.entity, e.key) not in stale
             ]
             answered = any(
-                isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in needed
+                isinstance(e, AgreementEvent)
+                or isinstance(e, SlotWriteEvent)
+                and _ekey(e.entity, e.key) in needed
                 for e in events
             )
             if (answered or stale) and agrees(_whole_answer(judged)):
@@ -393,7 +399,7 @@ class PlaybookRuntime:
         if cp_id is None:
             return
         cp = self._pb.checkpoint(cp_id)
-        taken_back = {k for k, s in self.state.slots.items() if s.reopened}
+        taken_back = self.guarded if self.state.taken_back else set()
         for e in self.log.events:
             if (
                 isinstance(e, SlotWriteEvent)
@@ -573,7 +579,7 @@ class PlaybookRuntime:
             and not state.steering_note.startswith(DENY_PREFIX)
         ):
             return "a correction is in flight"
-        if unmet := unmet_requires(self._pb, spec, state):
+        if unmet := unsettled(self._pb, spec, state):
             return self._needs(unmet)
         required = [k for k, s in cp.slots.items() if s.required]
         if spec.tier == "irreversible":
@@ -594,11 +600,9 @@ class PlaybookRuntime:
                 if not allowed:
                     return "the caller has not clearly asked for this yet"
                 # A webhook or correction may have landed during that call.
-                if spec.requires:
-                    self._take_back()
                 if spec.requires and self._left(state.checkpoint_entered_version):
                     return _MOVED_ON
-                if unmet := unmet_requires(self._pb, spec, self.state):
+                if unmet := unsettled(self._pb, spec, self.state):
                     return self._needs(unmet)
         elif not self._director._requires_met(required, cp, state):
             # same per-slot gate basis as advance gating (hard→confirmed)
@@ -610,6 +614,10 @@ class PlaybookRuntime:
             ]
             return f"missing or unconfirmed: {', '.join(missing or required)}"
         return None
+
+    def _why_not(self, tool: ToolSpec) -> str:
+        keys = unsettled(self._pb, tool, self.state)
+        return self._needs(keys) if keys else "refused"
 
     def _needs(self, keys: list[str]) -> str:
         slots = self.state.slots
@@ -687,50 +695,51 @@ class PlaybookRuntime:
         """Take note of the caller's last line, the moment it is logged. Returns
         its version.
 
-        Said while a step runs or an earlier line is still being judged, anything
-        but a plain yes takes back what was agreed for tools not sent yet. That
-        needs no verdict, so nothing waits for one.
+        Said while a step runs, an earlier line is still being judged or a tool
+        was refused with its details agreed to (it is tried again this turn),
+        anything but a plain yes takes back what was agreed for tools not sent
+        yet. That needs no verdict, so nothing waits for one.
         """
         said = [m for m in self.state.transcript if m.role == "user"]
         line = said[-1].version if said else 0
         self._judging.setdefault(line, anyio.Event())
         if said and not agrees(said[-1].text):
             self._doubts.add(line)
-        by_step = any(entered is not None for entered, _ in self._in_flight)
-        if self._moves or by_step or len(self._judging) > 1:
+        if self._moves or self._refused() or len(self._judging) > 1:
             self._take_back()
         return line
 
+    def _refused(self) -> bool:
+        """The step's tool was refused with all details settled, its own too."""
+        state = self.state
+        if find_hold(self._pb, state) or not unsent_tools(self._pb, state):
+            return False
+        cp = self._pb.checkpoint(state.checkpoint_id or "")
+        own = [k for k, s in cp.slots.items() if s.required]
+        return state.filled(own, entity=cp.entity)
+
     def _take_back(self) -> None:
-        """Have the details of guarded tools agreed to again if the caller said
-        something without a verdict yet that is no plain yes. Once per line, or
-        a verdict that never comes would hold the tool back for ever."""
+        """Have the caller agree again before a step sends a guarded tool if they
+        said something without a verdict yet that is no plain yes. Once per line,
+        or a verdict that never comes would hold the tool back for ever."""
         if not self._doubts:
             return
         self._doubts.clear()
-        for k in sorted(self.guarded):
-            slot = self.state.slots.get(k)
-            if slot is not None and slot.value is not None and not slot.reopened:
-                self.log.append(
-                    SlotWriteEvent(
-                        key=k.rpartition(":")[2],
-                        value=slot.value,
-                        status="provisional",
-                        by="director",
-                        entity=slot.entity,
-                        correction=True,
-                        reopened=True,
-                    )
-                )
+        state = self.state
+        at_stake = self._moves or unsent_tools(self._pb, state)
+        if self.guarded and (at_stake or self.guarded & state.slots.keys()):
+            self.log.append(AgreementEvent(given=False))
 
-    def _spoke_since(self, line: int) -> bool:
+    def spoke_since(self, line: int) -> bool:
+        """The caller said something after ``line``."""
         return any(m.role == "user" and m.version > line for m in self.state.transcript)
 
     def _fill_from_older_line(
         self, line: int, told: dict[str, SlotWriteEvent], judged: ConversationState
     ) -> None:
-        """Keep the guarded details given in ``line``, unless a newer line gave
-        them or something else changed them since."""
+        """Keep the details given in ``line``, unless a newer line gave them or
+        something else changed them since. One of a guarded tool that replaces a
+        value is asked about again: a newer "yes" was to the old value."""
         for k, e in told.items():
             was, now = judged.slots.get(k), self.state.slots.get(k)
             if was is not None and was.value == e.value:
@@ -739,10 +748,10 @@ class PlaybookRuntime:
                 continue
             if (was and was.value) != (now and now.value):
                 continue
-            if now is not None and now.value is not None:
-                taken_back = {"status": "provisional", "reopened": True}
-                e = e.model_copy(update={**taken_back, "correction": True})
-            self._apply([e])
+            replaces = now is not None and now.value is not None
+            self._apply([e.model_copy(update={"correction": replaces})])
+            if k in self.guarded and replaces:
+                self.log.append(AgreementEvent(given=False))
             self._told[k] = line
 
     @contextmanager
@@ -753,6 +762,15 @@ class PlaybookRuntime:
             yield
         finally:
             self._moves -= 1
+
+    def _set_by_rule(self, judged: ConversationState, events: list[Event]) -> set[str]:
+        """Details that the rule taken in ``events`` sets."""
+        taken = {e.rule for e in events if isinstance(e, AdvanceEvent)}
+        if not taken or judged.checkpoint_id is None:
+            return set()
+        cp = self._pb.checkpoint(judged.checkpoint_id)
+        rules = [rule for rule in cp.advance_when if rule.rule_id in taken]
+        return {_ekey(cp.entity, key) for rule in rules for key in rule.set}
 
     def judging(self, version: int) -> bool:
         """The caller line logged at ``version`` has no verdict yet."""
@@ -1070,7 +1088,7 @@ class PlaybookRuntime:
                 if (
                     tool_id in state.tools_called
                     or skips(spec, state)
-                    or unmet_requires(self._pb, spec, state)  # its hold says why
+                    or unsettled(self._pb, spec, state)  # its hold says why
                 ):
                     continue
                 moved = await self._run_on_enter(spec, cp, entered) or moved
@@ -1109,7 +1127,8 @@ class PlaybookRuntime:
                     stopped = True
                 elif tool.requires:
                     self._take_back()
-                    stopped = self._outdated(tool, before)
+                    stopped = awaits_yes(self._pb, self.state)
+                    stopped = stopped or self._outdated(tool, before)
                 return stopped
 
             result = await self._pipelines.run(pipeline_id, before, stop_before)
@@ -1385,7 +1404,7 @@ class PlaybookRuntime:
         with self._entry_flight(cp, entered), self._moving():
             for tool_id in cp.on_enter:
                 spec = self._pb.tool(tool_id)
-                unmet = unmet_requires(self._pb, spec, self.state)
+                unmet = unsettled(self._pb, spec, self.state)
                 if not unmet and not skips(spec, self.state):
                     await self._run_on_enter(spec, cp, entered)
         guarded = any(t.requires for t in self._pb.step_tools(cp))
@@ -1415,7 +1434,7 @@ class PlaybookRuntime:
         entered = self.state.checkpoint_entered_version
         on_its_way = {t for e, ids in self._in_flight if e == entered for t in ids}
         return [
-            (t, self._needs(unmet_requires(self._pb, t, self.state)) or "refused")
+            (t, self._why_not(t))
             for t in unsent_tools(self._pb, self.state)
             if t.id not in on_its_way
         ]

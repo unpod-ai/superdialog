@@ -50,10 +50,12 @@ class Hold:
     missing: list[str]  # storage keys without a value
     unconfirmed: list[str]  # storage keys the caller has not agreed to
     askable: bool  # the caller can settle all of it on this step
+    taken_back: bool = False  # they had agreed: ask again, even if strict
 
     @property
     def needs(self) -> str:
-        return needs_text(self.missing, self.unconfirmed)
+        needs = needs_text(self.missing, self.unconfirmed)
+        return needs or "still need the caller's yes"
 
     @property
     def note(self) -> str:
@@ -94,16 +96,29 @@ def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
     return "; ".join(parts)
 
 
+def awaits_yes(pb: Playbook, state: ConversationState) -> bool:
+    """The caller took their agreement back: no step runs a tool with ``requires``
+    before the next yes. A goodbye step cannot ask, so what was said before it
+    does not count there."""
+    since = state.checkpoint_entered_version if caller_left(pb, state) else 0
+    return state.taken_back > since
+
+
+def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    """``tool.requires`` keys that keep a step from running it."""
+    if awaits_yes(pb, state):
+        return list(tool.requires)
+    return unmet_requires(pb, tool, state)
+
+
 def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
-    """``tool.requires`` keys not settled enough for it to run."""
+    """``tool.requires`` keys whose value is missing or not confirmed."""
     unmet = []
     for key in tool.requires:
         slot = state.slots.get(key)
         if slot is None or slot.value is None:
             unmet.append(key)
-        elif slot.status != "confirmed" and (
-            slot.reopened or _must_confirm(pb, tool, key)
-        ):
+        elif slot.status != "confirmed" and _must_confirm(pb, tool, key):
             unmet.append(key)
     return unmet
 
@@ -152,29 +167,34 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     if state.checkpoint_id is None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
+    guarded = unsent_tools(pb, state)
+    taken_back = bool(guarded) and awaits_yes(pb, state)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
     for tool in _to_run(pb, state):
-        for key in unmet_requires(pb, tool, state):
+        for key in unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
-    if not needs:
+    if not needs and not taken_back:
         return None
     filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
     return Hold(
-        tool=next(iter(needs.values())),
+        tool=next(iter(needs.values()), None) or guarded[0],
         missing=[k for k in needs if k not in filled],
         unconfirmed=filled,
         askable=not caller_left(pb, state)
-        and all(_askable(pb, cp, k, k in filled) for k in needs),
+        and all(
+            # "Shall I still?" can be asked about a looked-up id too.
+            taken_back and k in filled or _askable(pb, cp, k, k in filled)
+            for k in needs
+        ),
+        taken_back=taken_back,
     )
 
 
-def with_tool_slots(
-    pb: Playbook, cp: Checkpoint, reopened: frozenset[str] = frozenset()
-) -> Checkpoint:
+def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
     """``cp`` plus the slots its tools ``require``, so a step that is held back
     on a detail can also take it (or a correction) from the caller. Unless the
     author gated the slot, it is as strict here as the tool needs it to be.
@@ -186,7 +206,7 @@ def with_tool_slots(
             spec = cp.slots.get(bare) or pb.slot_spec(bare, cp.entity)
             if spec is None or _ekey(cp.entity, bare) != key:
                 continue
-            if key in reopened or spec.gate is None and _must_confirm(pb, tool, key):
+            if spec.gate is None and _must_confirm(pb, tool, key):
                 spec = spec.model_copy(update={"gate": "hard"})
             if bare not in extra or spec.gate == "hard":
                 extra[bare] = spec

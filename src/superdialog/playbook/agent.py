@@ -523,7 +523,8 @@ class PlaybookAgent:
                     )
                 finally:
                     quiescent.set()
-                if mark.over:  # the host cancelled the turn before this landed
+                if mark.over:  # the turn was cut off before this landed
+                    await self.runtime.check_repairs()
                     await self._save_ended()
 
         async def director_done() -> ConversationState:
@@ -545,8 +546,9 @@ class PlaybookAgent:
         entry_cp = self.runtime.state.checkpoint_id
 
         # Start the Director concurrently so it is (usually) quiescent by the
-        # time the Talker barriers at a hard gate. Nothing cancels this task;
-        # it is shielded and always awaited in the finally below.
+        # time the Talker barriers at a hard gate. Nothing cancels this task:
+        # it is shielded. The finally below awaits it, except after a cut-off
+        # reply in a playbook whose tools have ``requires``.
         director = asyncio.ensure_future(run_director())
         mark.director = director
 
@@ -662,7 +664,7 @@ class PlaybookAgent:
                 # arrive before the tool is sent.
                 try:
                     if self.runtime.guarded:
-                        if completed_normally or stale_cut:
+                        if completed_normally:
                             await asyncio.wait({director})
                     else:
                         await director
@@ -695,14 +697,18 @@ class PlaybookAgent:
                             and not talker_chunks[-1].canned,
                         )
                     )
-                await self.runtime.check_repairs()
+                if director.done() or not self.runtime.guarded:
+                    await self.runtime.check_repairs()  # not amid a running step
                 # Loop 2: trajectory review. Trigger detection is pure (free);
                 # an LLM verdict is spent only when derailed. Skipped on
                 # barge-in abort so cleanup stays fast — the triggers persist
                 # and the next completed turn picks them up.
                 if self._supervisor is not None and completed_normally:
                     try:
+                        seen = self.runtime.log.version
                         decision = await self._supervisor.review(self.runtime)
+                        if self.runtime.guarded and self.runtime.spoke_since(seen):
+                            decision = None  # made without the caller's last line
                         if decision is not None:
                             # Loud like [DIRECTOR] verdict: a supervisor
                             # intervention is visible in eval/run logs (it
@@ -812,11 +818,11 @@ class PlaybookAgent:
         if self.runtime.guarded:
             if self.runtime.guarding():
                 return
-            if live and self.runtime.judging(prev.user_version):
-                return
             if self.runtime.must_stand(prev.user_version):
                 return
             if live and self.runtime.step_acts():
+                return
+            if live and self.runtime.judging(prev.user_version):
                 return
         elif live and prev.director is not None:
             try:

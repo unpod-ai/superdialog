@@ -952,12 +952,18 @@ tool, so it holds wherever the tool runs:
   `on_failure`, or ends the call with no `outcome`. A tool that must still run
   there (saving a lead) needs `gate: soft` on the slots it `requires`.
 - Anything but a plain "yes" that the caller says while the step is running (a
-  look-up, say), or before their previous line has been judged, takes the
-  agreement back: a tool with `requires` that has not been sent yet waits, and
-  its details are read back again, also those with `gate: soft`. So "hello?"
-  costs a question, and "stop" never comes too late because a model is slow. A
-  webhook has nobody to ask: it waits up to 3 seconds for the verdict on what
-  the caller just said, then goes by the details.
+  look-up, say), before their previous line has been judged, or after a tool was
+  refused although its details were settled, takes the agreement back. From then
+  on no step sends a tool with `requires`, wherever the call goes, until a plain
+  "yes" to a new question. Repeating or changing a detail is not a "yes". The
+  caller is asked also about details with `gate: soft`, an id only a tool can
+  write, and on a `strict` step (the one time it speaks in its own words). So
+  "hello?" costs a question, and "stop" never comes too late because a model is
+  slow. An answer to what the step itself still asks for takes nothing back.
+- A goodbye or silence step cannot ask: what was said before it does not count
+  there, but anything but a "yes" said while it runs leaves its tool unsent, even
+  a "thanks". A webhook goes by the details, after waiting up to 3 seconds for
+  the verdict on what the caller just said: "stop" alone does not hold it back.
 - Pass the caller's next line on as soon as you have it. Closing a reply that was
   cut off (`aclose()`) no longer waits for the step in a playbook with
   `requires`: the run goes on in the background, so do not tear down the event

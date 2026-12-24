@@ -237,8 +237,8 @@ grace window.
 
 Every mutation is an event; state is a fold; the log is the audit artifact.
 
-`playbook/events.py` defines fourteen frozen, versioned pydantic events:
-`utterance`, `slot_write`, `advance`, `steering_note`, `tool_call`,
+`playbook/events.py` defines fifteen frozen, versioned pydantic events:
+`utterance`, `slot_write`, `agreement`, `advance`, `steering_note`, `tool_call`,
 `tool_result`, `env_write`, `session_start` (the per-call date/time anchor),
 `scratchpad`, `summary`, `external` (silence/webhook/timer), `degraded`,
 `session_end`, `revert` (rewind: supersede a version range of earlier state

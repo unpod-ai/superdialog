@@ -16,6 +16,7 @@ from ._canon import canonical_json
 from ._guidelines import DATE_DISCIPLINE, datetime_anchor_line, normalize_date
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     DegradedEvent,
     Event,
     SlotWriteEvent,
@@ -1135,11 +1136,7 @@ class Director:
         if state.checkpoint_id is None or state.ended:
             return DirectorDecision()
         cp_ref = state.checkpoint_id
-        cp = with_tool_slots(
-            self._pb,
-            self._pb.checkpoint(cp_ref),
-            frozenset(k for k, s in state.slots.items() if s.reopened),
-        )
+        cp = with_tool_slots(self._pb, self._pb.checkpoint(cp_ref))
         hold = find_hold(self._pb, state)
         # The caller is being asked for a tool's details: the LLM-free shortcuts
         # must not leave the step before the answer is read.
@@ -1172,22 +1169,23 @@ class Director:
         Only when the last thing they heard was the Talker speaking on this
         step with every detail, and any correction, in view, and nothing is
         missing (then the open question is the missing one). A strict step
-        reads nothing back.
+        reads back only what was taken back.
         """
         details = {k for t in unsent_tools(self._pb, state) for k in t.requires}
         seen = max(
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
             state.steering_version if state.steering_kind == "repair" else 0,
+            state.taken_back,
         )
         if (
-            cp.strict
+            (cp.strict and not hold.taken_back)
             or hold.missing
             or state.spoke_from_version < seen
             or not agrees(_whole_answer(state))
         ):
             return []
-        return [
+        confirmed: list[Event] = [
             SlotWriteEvent(
                 key=key.rpartition(":")[2],
                 value=state.slots[key].value,
@@ -1196,7 +1194,9 @@ class Director:
                 entity=state.slots[key].entity,
             )
             for key in hold.unconfirmed
+            if state.slots[key].status != "confirmed"
         ]
+        return confirmed + ([AgreementEvent(given=True)] if hold.taken_back else [])
 
     def _line_can_ask(
         self, key: str, cp: Checkpoint, state: ConversationState
@@ -1245,6 +1245,7 @@ class Director:
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
         agreed = agrees(_whole_answer(state)) and "still need: " not in note
         events: list[Event] = []
+        read_back: set[str] = set()
         guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
             spec = cp.slots.get(key) or self._pb.slot_spec(key)
@@ -1270,6 +1271,13 @@ class Director:
                     entity=cp.entity,
                 )
             )
+            read_back.add(_ekey(cp.entity, key))
+        if (
+            0 < state.taken_back <= state.spoke_from_version
+            and (given := guarded & state.slots.keys())
+            and given <= read_back
+        ):
+            events.append(AgreementEvent(given=True))  # to all of it at once
         return events
 
     async def _evaluate(
@@ -1362,7 +1370,9 @@ class Director:
                 existing is not None
                 and existing.value == coerced
                 and (
+                    # (said again after a "no": it counts as given in this line)
                     existing.status == "confirmed"
+                    and (held or not state.taken_back)
                     # Heard but not agreed to yet: repeating it is no answer,
                     # nothing new to read back, and an event would cut the
                     # Talker's line short.

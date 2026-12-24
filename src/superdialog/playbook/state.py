@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     EnvWriteEvent,
     EventLog,
     ExternalEvent,
@@ -62,7 +63,6 @@ class SlotValue(BaseModel):
     by: str
     version: int
     entity: str = "caller"  # whose slot; "caller" stays backward compatible
-    reopened: bool = False
 
 
 class ToolResult(BaseModel):
@@ -116,6 +116,8 @@ class ConversationState(BaseModel):
     entered_via_resume: bool = False
     transcript: list[TranscriptEntry] = Field(default_factory=list)
     slots: dict[str, SlotValue] = Field(default_factory=dict)
+    # Version at which the caller last took their agreement back; 0: it stands.
+    taken_back: int = 0
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
     # tools whose last request failed -> its HTTP status, if any
@@ -186,6 +188,10 @@ class ConversationState(BaseModel):
                         )
                         break
                 continue
+            if isinstance(e, AgreementEvent) and (not e.given or e.version not in dead):
+                # Rewinding does not undo a refusal, only a yes.
+                s.taken_back = 0 if e.given else e.version
+                continue
             if e.version in dead and not isinstance(e, SessionStartEvent):
                 # Rewound: the event's STATE effect is superseded. Speech is
                 # irreversible — utterances stay in the transcript (and keep
@@ -240,7 +246,6 @@ class ConversationState(BaseModel):
                     by=e.by,
                     version=e.version,
                     entity=e.entity,
-                    reopened=e.reopened,
                 )
                 if spec and not unchanged:
                     for dep in spec.invalidates:

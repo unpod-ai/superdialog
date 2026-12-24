@@ -8,6 +8,7 @@ host drives them.
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import anyio
@@ -16,14 +17,18 @@ import pytest
 from superdialog.playbook import runtime as runtime_mod
 from superdialog.playbook.agent import PlaybookAgent, _TurnMark
 from superdialog.playbook.events import (
+    AgreementEvent,
     DegradedEvent,
     ExternalEvent,
     SlotWriteEvent,
+    SteeringNoteEvent,
     UtteranceEvent,
 )
 from superdialog.playbook.holds import agrees
 from superdialog.playbook.models import Playbook
+from superdialog.playbook.replay import replay
 from superdialog.playbook.runtime import PlaybookRuntime
+from superdialog.playbook.supervisor import SupervisorDecision
 from superdialog.playbook.talker import RECOVERY_LINE
 from tests.playbook.test_tool_requires import (
     ON_ENTER_YAML,
@@ -47,6 +52,7 @@ _LOOK_ON_ENTER = _swap(
     "[create_booking]\n",
     "[look, create_booking]\n",
 )
+_DAY = "2027-01-05"
 _ONCE = "    run_once: true\n    tier: irreversible\n"
 _ROUTED = """
 initial: b.offer
@@ -505,14 +511,22 @@ async def test_on_enter_booking_waits_for_a_line_said_during_its_check() -> None
     assert http.sent == []
 
 
-async def test_run_once_tool_without_requires_is_sent_once_when_left_twice() -> None:
-    yaml = _swap(_LOOK_ON_ENTER, "    requires: [name, date]\n", "")
-    yaml = _swap(yaml, "    tier: irreversible\n", _ONCE)
+@pytest.mark.parametrize("requires", [True, False])
+async def test_run_once_tool_is_sent_once_when_left_twice(requires: bool) -> None:
+    yaml = _swap(_LOOK_ON_ENTER, "    tier: irreversible\n", _ONCE)
+    if not requires:
+        yaml = _swap(yaml, "    requires: [name, date]\n", "")
     agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
+    _write(agent.runtime, "name", "Asha")
+    _write(agent.runtime, "date", "2027-01-05")
     async with anyio.create_task_group() as tg:
         for step in ("confirm", "collect", "confirm", "collect"):
             tg.start_soon(agent.runtime.redirect, f"b.{step}", "go")
             await anyio.sleep(0.04)
+        if requires:  # the entries used to wait for each other
+            tg.start_soon(agent.runtime.redirect, "b.confirm", "go")
+            tg.cancel_scope.deadline = anyio.current_time() + 2
+    assert not tg.cancel_scope.cancelled_caught
     assert [name for name, _ in http.sent].count("book") == 1
 
 
@@ -722,10 +736,13 @@ async def test_only_a_yes_during_the_look_up_lets_the_booking_go(
     assert [name for name, _ in http.sent] == ["look"] + ["book"] * booked
 
 
+@pytest.mark.parametrize("yaml", [_LOOK_FIRST, _LOOK_ON_ENTER])
 @pytest.mark.parametrize("webhook", [True, False])
-async def test_nothing_waits_for_a_verdict_for_ever(monkeypatch, webhook: bool) -> None:
+async def test_nothing_waits_for_a_verdict_for_ever(
+    monkeypatch, webhook: bool, yaml: str
+) -> None:
     monkeypatch.setattr(runtime_mod, "_JUDGE_WAIT_S", 0.05)
-    agent, http = await _agent(_LOOK_FIRST, {}, {"hello?": 0.5}, held=False)
+    agent, http = await _agent(yaml, {}, {"hello?": 0.5}, held=False)
     rt = agent.runtime
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
@@ -802,12 +819,508 @@ async def test_yes_to_the_new_read_back_books_despite_a_stalled_line() -> None:
 
 async def test_agent_may_ask_again_for_what_was_taken_back() -> None:
     """A note told it not to: it had the detail when the caller said "yes"."""
-    agent, _ = await _agent(_refusable(_LOOK_FIRST), http=_Http(delay=0.1))
+    stop = {"no, stop": _said("b.collect")}
+    agent, _ = await _agent(_refusable(_LOOK_FIRST), stop, http=_Http(delay=0.1))
     await _cut(agent, "yes")
     await _cut(agent, "no, stop")
-    await agent.runtime.check_repairs()
-    assert "instead of re-asking" not in (agent.runtime.state.steering_note or "")
     await _later(agent.runtime)
+    await agent.runtime.check_repairs()
+    assert agent.runtime.state.checkpoint_id == "b.collect"
+    assert "instead of re-asking" not in (agent.runtime.state.steering_note or "")
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+async def test_soft_detail_that_was_taken_back_needs_a_yes(tier: str) -> None:
+    """Hearing it is enough for ``gate: soft``, but the model repeats what it
+    already knows with every verdict."""
+    known = _said(name="Asha", date="2027-01-05")
+    yaml = _swap(_soft(_LOOK_FIRST), "tier: irreversible", f"tier: {tier}")
+    agent, http = await _agent(
+        yaml, {"hello?": known, "hm": known}, {}, _Http(delay=0.1), held=False
+    )
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    first = asyncio.ensure_future(rt.redirect("b.confirm", "go"))
+    await asyncio.sleep(0.03)
+    await agent.turn("hello?")
+    await first
+    await agent.turn("hm")
+    assert [name for name, _ in http.sent] == ["look"]
+    _speak(rt, "5 January, right?")
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["look", "look", "book"]
+
+
+@pytest.mark.parametrize("how", ["on_enter", "pipeline"])
+async def test_a_step_on_the_way_to_the_booking_counts_as_running(how: str) -> None:
+    run = "on_enter: [look]" if how == "on_enter" else "pipeline: check"
+    step = f"      - {{id: check, goal: 'Check', {run}, advance_when: ["
+    step += "{when: 'slots.name', judge: expr, to: b.confirm}]}\n"
+    yaml = _swap(YAML, "      - id: close\n", step + "      - id: close\n")
+    yaml = _swap(yaml, "tools:\n", _LOOK_TOOL)
+    yaml = _swap(
+        yaml, "pipelines:\n", "pipelines:\n  - {id: check, steps: [{tool: look}]}\n"
+    )
+    agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.check", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "no, wait")  # judged long before the end
+    assert [name for name, _ in http.sent] == ["look"]
+    assert rt.state.checkpoint_id == "b.confirm"
+
+
+_FIND = (
+    "tools:\n  - {id: find, url: 'https://api.test/find', slot_updates: {ref: id}}\n"
+)
+
+
+def _by_look_up(yaml: str) -> str:
+    """The booking also needs a ``ref`` that only a tool writes."""
+    yaml = _swap(yaml, "requires: [name, date]\npipe", "requires: [ref]\npipe")
+    return _swap(yaml, "tools:\n", _FIND)
+
+
+_FIND_ON_ENTER = _by_look_up(
+    _swap(ON_ENTER_YAML, "[create_booking]\n", "[find, create_booking]\n")
+)
+_FIND_FIRST = _swap(
+    _by_look_up(_LOOK_FIRST.replace(_LOOK_TOOL, "tools:\n")).replace("look", "find"),
+    "date: {type: date, required: true}\n",
+    "date: {type: date, required: true}\n          ref: {type: str}\n",
+)
+
+
+@pytest.mark.parametrize("yaml", [_FIND_ON_ENTER, _FIND_FIRST])
+@pytest.mark.parametrize("line", ["no, stop", "hello?"])
+async def test_what_a_look_up_writes_after_a_stop_is_not_agreed(
+    yaml: str, line: str
+) -> None:
+    """The stop is judged long after the look-up is back."""
+    http = _Http(delay=0.1)
+    agent, _ = await _agent(yaml, {}, {line: 0.5}, http, held=False)
+    rt = agent.runtime
+    if yaml is _FIND_FIRST:  # an earlier step looked it up; this one refreshes it
+        _write(rt, "ref", "x")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, line)
+    assert "book" not in [name for name, _ in http.sent]
+    await agent.turn("hm")  # the agent asks: nobody can give the ref, but agree
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent].count("book") == 1
+
+
+async def test_stop_holds_until_the_next_yes_wherever_the_call_goes() -> None:
+    agent, http = await _agent(_FIND_ON_ENTER, http=_Http(delay=0.1), held=False)
+    rt = agent.runtime
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "no, stop")
+    assert [name for name, _ in http.sent] == ["find"]
+    await rt.redirect("b.collect", "refused")
+    await rt.redirect("b.confirm", "asked for it after all")
+    assert [name for name, _ in http.sent] == ["find"]
+    _speak(rt, "Shall I still book it?")
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["find", "find", "book"]
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+@pytest.mark.parametrize("line", ["no, stop", "yes"])
+async def test_repeating_a_known_detail_is_no_yes(line: str, tier: str) -> None:
+    """Models return what they already know along with any line."""
+    slots = "slots: {date: {type: date, gate: soft}}"
+    step = f"      - {{id: check, goal: 'Check', on_enter: [look], {slots}, "
+    step += "advance_when: [{when: 'results.look.ok', judge: expr, to: b.confirm}]}\n"
+    yaml = _swap(_soft(YAML), "      - id: close\n", step + "      - id: close\n")
+    yaml = _swap(yaml, "tools:\n", _LOOK_TOOL[:-2] + ", store_response_as: look}\n")
+    yaml = _swap(yaml, "tier: irreversible", f"tier: {tier}")
+    known = _said(name="Asha", date="2027-01-05")
+    said = {"no, stop": known, "yes": known}
+    agent, http = await _agent(yaml, said, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.check", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, line)
+    assert ("book" in dict(http.sent)) is (line == "yes")
+    if line != "yes":
+        _speak(rt, "Asha, 5 January, right?")
+        await agent.turn("yes")
+        assert [name for name, _ in http.sent] == ["look", "book"]
+
+
+@pytest.mark.parametrize("judged", [0.01, 0.5])
+async def test_stop_on_the_way_counts_for_the_look_up_of_the_next_step(
+    judged: float,
+) -> None:
+    step = "      - {id: check, goal: 'Check', on_enter: [look], advance_when: ["
+    step += "{when: 'results.look.ok', judge: expr, to: b.confirm}]}\n"
+    yaml = _swap(_FIND_ON_ENTER, "      - id: close\n", step + "      - id: close\n")
+    yaml = _swap(yaml, "tools:\n", _LOOK_TOOL[:-2] + ", store_response_as: look}\n")
+    agent, http = await _agent(yaml, {}, {"no, stop": judged}, _Http(0.1), held=False)
+    _write(agent.runtime, "name", "Asha")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(agent.runtime.redirect, "b.check", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(agent.runtime.on_user_text, "no, stop")
+    assert [name for name, _ in http.sent] == ["look"]
+
+
+@pytest.mark.parametrize("how", ["interrupt:goodbye", "policy:silence"])
+async def test_refusal_on_a_step_that_cannot_ask_stops_its_tool(how: str) -> None:
+    yaml = _swap(
+        _LOOK_ON_ENTER,
+        "      - id: close\n",
+        "      - {id: bye, on_enter: [look, create_booking], terminal: true}\n"
+        "      - id: close\n",
+    )
+    yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.bye}]\n"
+    agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt._advance, "b.bye", how, [])
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "no, don't")
+    assert [name for name, _ in http.sent] == ["look"]
+
+
+async def test_webhook_that_writes_the_detail_again_gives_no_agreement() -> None:
+    held = "  - {id: held, url: 'https://api.test/held', slot_updates: {ref: id}}\n"
+    yaml = _swap(_FIND_ON_ENTER, "tools:\n", "tools:\n" + held)
+    yaml = _swap(
+        yaml, "pipelines:\n", "pipelines:\n  - {id: w, steps: [{tool: held}]}\n"
+    )
+    yaml = _swap(
+        yaml, "handlers:\n", "handlers:\n  - {id: w, on: webhook.held, pipeline: w}\n"
+    )
+    agent, http = await _agent(yaml, http=_Http(delay=0.05), held=False)
+    rt = agent.runtime
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.02)
+        tg.start_soon(rt.on_user_text, "no, stop")
+    await rt.on_external(ExternalEvent(kind="webhook", name="held"))
+    assert [name for name, _ in http.sent] == ["find", "held"]
+    await agent.turn("hm")
+    await agent.turn("yes")
+    assert [name for name, _ in http.sent] == ["find", "held", "book"]
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+@pytest.mark.parametrize("day", ["2027-01-05", "2027-01-06"])
+async def test_naming_a_value_after_a_stop_is_no_yes(day: str, tier: str) -> None:
+    ask = "wait, what does that day cost?"
+    yaml = _swap(_LOOK_FIRST, "tier: irreversible", f"tier: {tier}")
+    said = {ask: _said(date=day)}
+    agent, http = await _agent(yaml, said, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "no, stop")
+    await agent.turn(ask)
+    assert [name for name, _ in http.sent] == ["look"]
+    now = rt.state.slots["date"].value  # what the agent asks about
+    await agent.turn("yes")
+    assert http.sent[1:] == [("look", None), ("book", now)]
+
+
+async def test_repeating_the_detail_does_not_hold_the_turn_budget_back() -> None:
+    goal = '        goal: "Book it"\n'
+    budget = "        turn_budget: 2\n        on_failure: b.collect\n"
+    yaml = _swap(_LOOK_FIRST, goal, goal + budget)
+    said = {"yes, for the 5th": _said(date="2027-01-05")}
+    agent, http = await _agent(yaml, said, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "hello?")
+    for _ in range(4):
+        await agent.turn("yes, for the 5th")
+    assert rt.state.checkpoint_id == "b.collect"
+
+
+async def test_answers_the_step_itself_asks_for_take_nothing_back() -> None:
+    goal = '        goal: "Book it"\n'
+    slots = "        slots: {phone: {type: str, required: true}, "
+    slots += "town: {type: str, required: true}}\n"
+    said = {"98100": _said(phone="98100"), "Pune": _said(town="Pune")}
+    agent, http = await _agent(_swap(YAML, goal, goal + slots), said, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    await agent.turn("98100")
+    assert http.sent == [] and not rt.state.taken_back
+    await agent.turn("Pune")
+    assert not rt.state.taken_back
+
+
+async def test_webhook_result_survives_a_split_answer() -> None:
+    yaml = _swap(
+        YAML,
+        "      - id: close\n",
+        "      - {id: vip, goal: 'VIP'}\n      - id: close\n",
+    )
+    yaml = _swap(yaml, "tools:\n", _LOOK_TOOL)
+    route = "  - {id: w, steps: [{tool: look, on: {ok: b.vip}}]}\n"
+    yaml = _swap(yaml, "pipelines:\n", "pipelines:\n" + route)
+    yaml = _swap(
+        yaml, "handlers:\n", "handlers:\n  - {id: w, on: webhook.w, pipeline: w}\n"
+    )
+    agent, _ = await _agent(yaml, {}, {"hmm let me see": 0.2}, held=False)
+    await _cut(agent, "hmm let me see", 0.01)
+    await agent.runtime.on_external(ExternalEvent(kind="webhook", name="w"))
+    assert agent.runtime.state.checkpoint_id == "b.vip"
+    await agent.turn("okay so")
+    assert agent.runtime.state.checkpoint_id == "b.vip"
+
+
+@pytest.mark.parametrize("slow_first", [True, False])
+async def test_first_value_from_an_older_line_is_not_agreed_after_a_stop(
+    slow_first: bool,
+) -> None:
+    delays = {"the 5th": 0.2 if slow_first else 0.05, "no, stop": 0.1}
+    said = {"the 5th": _said(date="2027-01-05")}
+    yaml = _swap(_soft(YAML), "requires: [name, date]\npipe", "requires: [date]\npipe")
+    agent, http = await _agent(yaml, said, delays, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    await rt.redirect("b.confirm", "skipped ahead")
+    await _cut(agent, "the 5th", 0.01)
+    await agent.turn("no, stop")
+    await _later(rt)
+    await agent.turn("hm")
+    assert rt.state.slots["date"].value == "2027-01-05" and http.sent == []
+
+
+async def test_older_value_followed_by_a_yes_is_read_back_once() -> None:
+    said = {"the 5th": _said(date="2027-01-05")}
+    agent, http = await _agent(_soft(YAML), said, {"the 5th": 0.1}, held=False)
+    _write(agent.runtime, "name", "Asha")
+    await agent.runtime.redirect("b.confirm", "skipped ahead")
+    await _cut(agent, "the 5th", 0.01)
+    await agent.turn("please")
+    await _later(agent.runtime)
+    assert http.sent == []
+    await agent.turn("hm")
+    await agent.turn("yes")
+    assert http.sent == [("book", "2027-01-05")]
+
+
+@pytest.mark.parametrize("requires", [True, False])
+async def test_supervisor_does_not_book_past_a_later_refusal(requires: bool) -> None:
+    yaml = _soft(YAML if requires else _plain(YAML))
+    agent, http = await _agent(yaml, held=False)
+
+    class _Late:
+        fired = False
+
+        async def review(self, runtime) -> SupervisorDecision | None:
+            if self.fired:
+                return None
+            self.fired = True
+            await anyio.sleep(0.1)
+            return SupervisorDecision(action="redirect", to_checkpoint="b.confirm")
+
+        async def apply(self, runtime, decision) -> list[str]:
+            return await runtime.redirect(decision.to_checkpoint, "stuck")
+
+    agent._supervisor = _Late()  # type: ignore[assignment]
+    _write(agent.runtime, "name", "Asha")
+    _write(agent.runtime, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(agent.turn, "hmm")
+        await anyio.sleep(0.03)
+        await agent.turn("no, don't book it")
+    assert bool(http.sent) is not requires  # without it nothing has changed
+
+
+@pytest.mark.parametrize("line", [None, "hello?"])
+async def test_strict_step_asks_again_for_what_was_taken_back(line) -> None:
+    strict = "        gate: hard\n        strict: true\n        pipeline: book\n"
+    yaml = _swap(_LOOK_FIRST, "        gate: hard\n        pipeline: book\n", strict)
+    agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        if line:
+            reply = await agent.turn(line)
+            assert reply.text == "5 January, right?"
+    if line:
+        await agent.turn("yes")
+    assert [name for name, _ in http.sent].count("book") == 1
+
+
+_DECLARED = "            slots: {date: {type: date}}\n"
+
+
+async def test_reply_closed_during_the_look_up_gets_no_repair_note() -> None:
+    """It said "you already have the date", which then refused the booking."""
+    goal = '        goal: "Book it"\n'
+    yaml = _swap(_LOOK_ON_ENTER, goal, goal + _DECLARED[4:])
+    agent, http = await _agent(yaml, http=_Http(delay=0.1))
+    await _cut(agent, "yes")
+    await _later(agent.runtime)
+    assert [name for name, _ in http.sent] == ["look", "book"]
+    notes = [e.text for e in agent.runtime.log.events if e.type == "steering_note"]
+    assert not any("already have" in note for note in notes)
+
+
+async def test_repair_note_comes_once_the_slow_verdict_is_in() -> None:
+    said = {"the 5th": _said(date="2027-01-05")}
+    agent, _ = await _agent(_soft(YAML), said, {"the 5th": 0.1}, held=False)
+    _speak(agent.runtime, "And the date?")
+    await _cut(agent, "the 5th", 0.01)
+    assert not agent.runtime.state.steering_note
+    await _later(agent.runtime)
+    assert "You already have date" in (agent.runtime.state.steering_note or "")
+
+
+async def test_stop_after_the_tool_was_refused_is_not_a_go_ahead() -> None:
+    agent, http = await _agent()
+    rt = agent.runtime
+    _write(rt, "date", "2027-01-05")
+    rt.log.append(SteeringNoteEvent(text="The price is 50", kind="repair"))
+    await agent.turn("okay then")
+    assert http.sent == []  # refused: the agent has to correct itself first
+    await agent.turn("no, stop")
+    await agent.turn("hm")
+    assert http.sent == []
+
+
+async def test_webhook_does_not_ask_again() -> None:
+    said = {"the 5th": _said(date="2027-01-05")}
+    agent, http = await _agent(_LOOK_FIRST, said, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        await rt.on_user_text("hello?")
+    assert [name for name, _ in http.sent] == ["look"]
+    await agent.turn("the 5th")  # repeated: still agreed to, still to be asked
+    assert rt.state.taken_back
+    await rt.on_external(ExternalEvent(kind="webhook", name="paid"))
+    assert [name for name, _ in http.sent] == ["look", "look", "book"]
+
+
+async def test_lead_is_saved_on_a_goodbye_after_a_look_up_was_talked_over() -> None:
+    yaml = _swap(_LOOK_ON_ENTER, "[look, create_booking]\n", "[look]\n")
+    yaml = _swap(
+        yaml,
+        "      - id: close\n",
+        "      - id: bye\n        on_enter: "
+        "[create_booking]\n        terminal: true\n      - id: close\n",
+    )
+    yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.bye}]\n"
+    bye = {"bye": {**_said(), "interrupt": "goodbye"}}
+    agent, http = await _agent(yaml, bye, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    rt._director._classify_goodbye = _yes  # type: ignore[method-assign]
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        await agent.turn("bye")
+    assert [name for name, _ in http.sent] == ["look", "book"] and rt.state.ended
+
+
+async def _yes(*_args, **_kwargs) -> bool:
+    return True
+
+
+@pytest.mark.parametrize("newer", ["and the 5th", "no, 98200"])
+async def test_detail_no_tool_requires_is_kept_from_an_older_line(newer: str) -> None:
+    date = "date: {type: date, required: true, gate: soft}\n"
+    phone = "          phone: {type: str}\n"
+    yaml = _swap(_soft(YAML), date, date + phone)
+    said = {"Asha, 98100": _said(name="Asha", phone="98100")}
+    said["no, 98200"] = _said(phone="98200")
+    agent, _ = await _agent(yaml, said, {"Asha, 98100": 0.1}, held=False)
+    await _cut(agent, "Asha, 98100", 0.01)
+    await agent.turn(newer)
+    await _later(agent.runtime)
+    phone_slot = agent.runtime.state.slots["phone"]
+    assert phone_slot.value == ("98200" if "98200" in newer else "98100")
+
+
+async def test_what_a_rule_not_taken_would_set_does_not_count() -> None:
+    rule = "requires: [name, date]}\n"
+    yaml = _swap(YAML, rule, "requires: [name, date], set: {agreed: true}}\n")
+    go = {"yes, go": _said("b.confirm")}
+    agent, http = await _agent(yaml, go, {"yes, go": 0.1}, held=False)
+    _write(agent.runtime, "name", "Asha")
+    _write(agent.runtime, "date", "2027-01-05")
+    await _cut(agent, "yes, go", 0.01)
+    await agent.turn("no, wait")
+    await _later(agent.runtime)
+    assert "agreed" not in agent.runtime.state.slots and http.sent == []
+
+
+async def test_line_during_the_request_itself_does_not_hold_the_step() -> None:
+    rule = '{when: "pipeline.ok", judge: expr, to: b.close'
+    yaml = _swap(YAML, rule, rule + ", requires: [date]")
+    agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
+    _write(agent.runtime, "name", "Asha")
+    _write(agent.runtime, "date", "2027-01-05")
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(agent.runtime.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        await agent.turn("hello?")
+    assert agent.runtime.state.outcome == "booked" and len(http.sent) == 1
+
+
+async def test_recorded_call_with_a_taken_back_detail_replays_the_same() -> None:
+    agent, _ = await _agent(_LOOK_FIRST, http=_Http(delay=0.1))
+    await _cut(agent, "yes")
+    await agent.turn("hello?")
+    await _later(agent.runtime)
+    assert agent.runtime.state.taken_back
+
+    class _Same:
+        async def complete(self, messages, **kwargs) -> str:
+            return json.dumps(_said())
+
+    report = await replay(agent.runtime.log, agent.runtime._pb, _Same())
+    assert report.stable, report.diffs
+
+
+async def test_what_cannot_be_undone_is_not_rewound() -> None:
+    agent, _ = await _agent()
+    rt = agent.runtime
+    before = rt.log.version
+    await rt.redirect("b.collect", "refused")
+    assert rt.must_stand(before)  # the step that books was left
+    rt.log.append(UtteranceEvent(role="user", text="no"))
+    said = rt.log.version
+    await rt.redirect("b.close", "moved")
+    agent._last_turn = _TurnMark(user_version=said, started=time.monotonic())
+    with rt._flight(None, "create_booking"):  # a webhook is booking
+        await agent._rewind_unanswered_fragment()
+    assert rt.state.checkpoint_id == "b.close"
 
 
 @pytest.mark.parametrize("soft", [True, False])
@@ -824,8 +1337,7 @@ async def test_older_correction_is_read_back_and_does_not_pass_as_agreed(
     await _cut(agent, "no, the 7th", 0.01)
     await agent.turn("book it")
     await _later(rt)
-    slot = rt.state.slots["date"]
-    assert (slot.value, slot.status) == ("2027-01-07", "provisional")
+    assert rt.state.slots["date"].value == "2027-01-07" and rt.state.taken_back
     assert http.sent == []
 
 
@@ -1155,3 +1667,137 @@ async def test_a_repeated_line_keeps_its_heard_text(heard: str) -> None:
     agent.mark_interrupted(heard)
     last = agent.runtime.state.transcript[-1].text
     assert last == f"{heard} [interrupted by caller]"
+
+
+@pytest.mark.parametrize("answer", ["yes", "no, stop"])
+async def test_a_yes_while_collecting_needs_no_second_question(answer: str) -> None:
+    go = {"advance": "b.confirm"}
+    said = {
+        "I am Asha": _said(name="Asha"),
+        "the 5th": _said(date="2027-01-05"),
+        "that is all": {**_said(), **go},
+        answer: {**_said(), **go},
+    }
+    agent, http = await _agent(YAML, said, {"the 5th": 0.1}, held=False)
+    await agent.turn("I am Asha")
+    await _cut(agent, "the 5th", 0.01)
+    await agent.turn("um please")
+    await _later(agent.runtime)
+    assert agent.runtime.state.taken_back
+    await agent.turn("that is all")
+    await agent.turn(answer)
+    assert http.sent == ([("book", "2027-01-05")] if answer == "yes" else [])
+
+
+async def _taken_back(yaml: str = _LOOK_FIRST, verdicts: dict | None = None):
+    """On the booking step with settled details, after a "no, stop"."""
+    agent, http = await _agent(yaml, verdicts, {}, _Http(delay=0.1), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    rt.log.append(
+        SlotWriteEvent(key="date", value="2027-01-05", status="confirmed", by="tool")
+    )
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+        await anyio.sleep(0.03)
+        tg.start_soon(rt.on_user_text, "no, stop")
+    assert rt.state.taken_back and [name for name, _ in http.sent] == ["look"]
+    return agent, http
+
+
+async def test_the_new_yes_goes_to_the_tool_not_to_the_models_guess() -> None:
+    rule = '          - {when: "pipeline.ok", judge: expr, to: b.close}\n'
+    other = "          - {when: 'wants another day', judge: llm, to: b.collect}\n"
+    yaml = _swap(_LOOK_FIRST, rule, rule + other)
+    agent, http = await _taken_back(yaml, {"yes": _said("b.collect")})
+    _speak(agent.runtime, "Shall I still book 5 January?")
+    await agent.runtime.on_user_text("yes")
+    assert http.sent[1:] == [("look", None), ("book", "2027-01-05")]
+    assert agent.runtime.state.slots["date"].by == "tool"  # nothing new was given
+
+
+async def test_a_line_made_before_the_stop_does_not_ask_for_the_yes() -> None:
+    agent, http = await _taken_back()
+    rt = agent.runtime
+    _speak(rt, "5 January, right?", version=rt.state.taken_back - 2)
+    await rt.on_user_text("yes")
+    assert [name for name, _ in http.sent] == ["look"]
+
+
+async def test_a_rewind_keeps_the_stop_and_undoes_a_yes() -> None:
+    agent, _ = await _taken_back()
+    rt = agent.runtime
+    stopped = rt.state.taken_back
+    await rt.rewind(stopped - 1, "caller_continued")
+    assert rt.state.taken_back == stopped
+    before = rt.state.version
+    rt.log.append(AgreementEvent(given=True))
+    assert not rt.state.taken_back
+    await rt.rewind(before, "caller_continued")
+    assert rt.state.taken_back == stopped
+
+
+async def test_a_talked_over_greeting_takes_nothing_back() -> None:
+    said = {"Asha, the 5th, book it": _said("b.confirm", name="Asha", date=_DAY)}
+    agent, http = await _agent(_soft(YAML), said, {"hello": 0.1}, held=False)
+    await _cut(agent, "hello", 0.01)
+    await agent.turn("um")
+    await _later(agent.runtime)
+    await agent.turn("Asha, the 5th, book it")
+    assert http.sent == [("book", _DAY)]
+
+
+@pytest.mark.parametrize(
+    "asked, late, given",
+    [("date", 0, False), ("name, date", 0, True), ("name, date", 1, False)],
+)
+async def test_only_a_yes_to_all_details_agrees_again(
+    asked: str, late: int, given: bool
+) -> None:
+    """``late``: the agent's line was made before the caller took it back."""
+    agent, _ = await _agent(YAML, {"yes": _said()}, held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha", "provisional")
+    _write(rt, "date", _DAY, "provisional")
+    note = f"Cannot move on yet — still need confirmation of: {asked}. Ask."
+    rt.log.append(SteeringNoteEvent(text=note, kind="steer"))
+    rt.log.append(AgreementEvent(given=False))
+    _speak(rt, "5 January, right?", version=rt.state.version - late)
+    await rt.on_user_text("yes")
+    assert rt.state.slots["date"].status == "confirmed"
+    assert bool(rt.state.taken_back) is not given
+
+
+async def test_late_correction_after_a_yes_to_the_old_value_is_asked_about() -> None:
+    yaml = _soft(_LOOK_FIRST)
+    said = {"make it the 6th": _said(date="2027-01-06")}
+    slow = {"make it the 6th": 0.15}
+    agent, http = await _agent(yaml, said, slow, _Http(delay=0.2), held=False)
+    rt = agent.runtime
+    _write(rt, "name", "Asha")
+    _write(rt, "date", _DAY)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "make it the 6th")
+        await anyio.sleep(0.02)
+        _speak(rt, "5 January, right?")
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.02)
+        rt.log.append(AgreementEvent(given=True))
+        tg.start_soon(rt.redirect, "b.confirm", "go")
+    assert [name for name, _ in http.sent if name == "book"] == []
+    _speak(rt, "6 January, right?")
+    await rt.on_user_text("yes")
+    assert http.sent[-1] == ("book", "2027-01-06")
+
+
+async def test_first_value_from_a_talked_over_line_needs_no_extra_question() -> None:
+    said = {
+        "Asha, the 5th": _said(name="Asha", date=_DAY),
+        "book it": _said("b.confirm"),
+    }
+    agent, http = await _agent(_soft(YAML), said, {"Asha, the 5th": 0.1}, held=False)
+    await _cut(agent, "Asha, the 5th", 0.01)
+    await agent.turn("um")
+    await _later(agent.runtime)
+    await agent.turn("book it")
+    assert http.sent == [("book", _DAY)]

@@ -809,7 +809,7 @@ PlaybookRuntime(
 | `log` | The `EventLog`; `rt.log.append(...)` is a supported public pattern |
 | `state` | Cached `ConversationState` fold, refreshed when the log grows; treat as read-only |
 | `async start() -> list[str]` | Seed the date anchor + `env`, enter the initial checkpoint, quiesce; returns pass-through speech |
-| `async on_user_text(text, *, record=True, language=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance |
+| `async on_user_text(text, *, record=True, language=None, line=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance; `line` is what `hear()` returned, with `record=False` |
 | `async on_external(event) -> ExternalResult` | Record an `ExternalEvent`; silence policy or webhook/timer handler |
 | `async check_repairs()` | Emit a repair steering note when the Talker re-asked an answered slot |
 | `async rewind(to_version, reason, *, by="runtime", confirmed=False, repair_note=None) -> RewindOutcome` | Rewind conversation *state* to `to_version` (below) |
@@ -844,7 +844,9 @@ playbooks never activate the guard.
 **Quiescence guarantee:** when `start()` or `on_user_text()` returns, the
 runtime is quiescent - every pipeline, expr rule, auto-advance, and policy
 hop has resolved (bounded by `max_hops`; exhaustion is recorded as a
-`DegradedEvent`, never an exception). `PlaybookAgent`'s hard-gate barrier
+`DegradedEvent`, never an exception). In a playbook with `requires`, a call
+whose line was followed by a newer one returns early; the newer call resolves
+the hops. `PlaybookAgent`'s hard-gate barrier
 relies on this as API. The returned `list[str]` is pass-through speech
 (`say_verbatim` lines traversed during quiescence) - already logged as
 assistant utterances; the host must play them. A Director LLM failure
@@ -1159,7 +1161,7 @@ state = ConversationState.fold(agent.event_log, playbook)
   stamped copy (appending an already-stamped event raises `ValueError`);
   `version` property; `replay()` iterates; `to_jsonl()` / `from_jsonl()`.
   Events are frozen pydantic models discriminated on `type`:
-  `utterance`, `slot_write`, `advance`, `steering_note`, `tool_call`,
+  `utterance`, `slot_write`, `agreement`, `advance`, `steering_note`, `tool_call`,
   `tool_result`, `env_write`, `session_start` (the per-call date/time
   anchor), `scratchpad`, `summary`, `external`, `degraded`, `session_end`,
   `revert` (rewind: supersede a version range of earlier state effects -

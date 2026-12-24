@@ -34,8 +34,14 @@ class SlotWriteEvent(_Base):
     # it even as provisional (it is re-confirmed like any hard-slot fill).
     # Without this the fold's never-downgrade rule drops the correction.
     correction: bool = False
-    # The caller said something else before the tool it was agreed for was sent.
-    reopened: bool = False
+
+
+class AgreementEvent(_Base):
+    """The caller took back their agreement to what tools with ``requires`` do
+    (``given=False``), or gave it again with a plain yes to a question."""
+
+    type: Literal["agreement"] = "agreement"
+    given: bool
 
 
 class AdvanceEvent(_Base):
@@ -154,6 +160,7 @@ Event = Annotated[
     Union[
         UtteranceEvent,
         SlotWriteEvent,
+        AgreementEvent,
         AdvanceEvent,
         SteeringNoteEvent,
         ToolCallEvent,
