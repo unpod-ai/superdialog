@@ -1128,6 +1128,23 @@ class Director:
             for key in hold.unconfirmed
         ]
 
+    def _line_can_ask(
+        self, key: str, cp: Checkpoint, state: ConversationState
+    ) -> bool:
+        """Whether the step's line can have read ``key`` back: the Talker's own
+        words, or a script that comes out different without the value."""
+        if not cp.say_verbatim:
+            return not cp.strict
+        from .render import render_template
+
+        stored = _ekey(cp.entity, key)
+        slots = {k: v for k, v in state.slots.items() if k != stored}
+        without = state.model_copy(update={"slots": slots})
+        lines = [
+            render_template(cp.say_verbatim, self._pb, s) for s in (state, without)
+        ]
+        return lines[0] != lines[1]
+
     def _readback_promotions(
         self, cp: Checkpoint, state: ConversationState
     ) -> list[Event]:
@@ -1157,7 +1174,6 @@ class Director:
         said = _last_user_text(state)
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
         agreed = agrees(said) and "still need: " not in note
-        script = cp.say_verbatim or ""
         events: list[Event] = []
         guarded = {k for t in self._pb.tools for k in t.requires}
         for key in (k.strip() for k in match.group(1).split(",")):
@@ -1171,7 +1187,7 @@ class Director:
                 agreed
                 and state.spoke_from_version
                 >= max(state.steering_version, existing.version)
-                and (f"slots.{key}" in script or not (cp.strict or script))
+                and self._line_can_ask(key, cp, state)
             )
             if not (asked if _ekey(cp.entity, key) in guarded else bare):
                 continue
@@ -1270,10 +1286,19 @@ class Director:
             ) not in _resolve_candidate_ids(slot_spec, state):
                 continue  # not a live candidate id -- reject, never store raw caller text
             existing = state.slots.get(_ekey(cp.entity, key))
+            status = self._write_status(key, cp, confidence)
+            read_back = self._pb.read_back(key, cp)
             if (
                 existing is not None
-                and existing.status == "confirmed"
                 and existing.value == coerced
+                and (
+                    existing.status == "confirmed"
+                    # Heard but not agreed to yet: repeating it is no answer,
+                    # nothing new to read back, and an event would cut the
+                    # Talker's line short.
+                    or (held or read_back)
+                    and existing.status == status
+                )
             ):
                 # Identical confirmed value re-extracted: no event, no version
                 # churn (westgate2 wrote `staying` 4x with the same value).
@@ -1302,15 +1327,6 @@ class Director:
                 )
                 if self._anchor_mode(slot_spec) == "enforce":
                     continue
-            status = self._write_status(key, cp, confidence)
-            if (
-                held
-                and existing is not None
-                and (existing.value, existing.status) == (coerced, status)
-            ):
-                # Verdicts repeat known values on most turns. On a held step
-                # that is neither an answer nor a new value to read back.
-                continue
             # Caller changed their mind about a confirmed slot ("yes" ... then
             # "actually make it the 12th"). A provisional write would be
             # dropped by never-downgrade and the old value kept silently;
@@ -1318,18 +1334,18 @@ class Director:
             # again. Only with evidence in the caller's own turn (anchored),
             # so an unsupported re-extraction can never unseat a confirmed
             # value; authoritative slots never reach here.
-            # Except a detail an irreversible tool ``requires``: keeping the old
-            # value would send it, asking once more costs a question.
-            supported = anchored
-            if existing is not None and self._pb.read_back(key, cp):
-                supported = _norm(existing.value) != _norm(coerced) and (
-                    anchored or not agrees(_last_user_text(state))
-                )
+            # Except a detail an irreversible tool ``requires``: any different
+            # value replaces it ("shall I make it 8 pm?" "yes"), even if a "yes"
+            # still being judged confirms the old one first. Keeping the old
+            # value would send it; asking once more costs a question.
             correction = (
-                supported
-                and status == "provisional"
+                status == "provisional"
                 and existing is not None
-                and existing.status == "confirmed"
+                and (
+                    _norm(existing.value) != _norm(coerced)
+                    if read_back
+                    else anchored and existing.status == "confirmed"
+                )
             )
             events.append(
                 SlotWriteEvent(

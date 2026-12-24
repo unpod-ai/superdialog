@@ -5,6 +5,7 @@ the tool. A booking step usually declares none (the previous step collected
 them), so the guard had nothing to check and the POST went out unconfirmed.
 """
 
+import json
 import logging
 import textwrap
 import time
@@ -885,7 +886,7 @@ def test_risky_tool_with_nothing_to_check_warns(caplog) -> None:
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         Playbook.from_yaml(YAML)
-    assert "create_booking" not in caplog.text
+    assert "list the details it needs" not in caplog.text
 
 
 def test_key_an_earlier_step_also_sets_is_accepted() -> None:
@@ -2133,7 +2134,14 @@ async def test_not_a_yes_on_the_collecting_step(said: str) -> None:
     assert http.calls == [] and _status(rt, "name") == "provisional"
 
 
-@pytest.mark.parametrize("extra", ["strict: true", 'say_verbatim: "Who and when?"'])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "strict: true",
+        'say_verbatim: "Who and when?"',
+        'say_verbatim: "Any note? {{ slots.name_note }} {{ slots.date_note }}"',
+    ],
+)
 async def test_yes_to_a_script_that_leaves_the_details_out(extra: str) -> None:
     goal = 'goal: "Get name and date"\n'
     yaml = _swap(YAML, goal, f"{goal}        {extra}\n")
@@ -2142,10 +2150,12 @@ async def test_yes_to_a_script_that_leaves_the_details_out(extra: str) -> None:
     assert http.calls == [] and _status(rt, "name") == "provisional"
 
 
-async def test_yes_to_a_script_that_reads_the_details_back() -> None:
+@pytest.mark.parametrize("date", ["slots.date", "slots['date']", "views.day"])
+async def test_yes_to_a_script_that_reads_the_details_back(date: str) -> None:
     goal = 'goal: "Get name and date"\n'
-    script = 'say_verbatim: "{{ slots.name }} on {{ slots.date }}?"'
+    script = f'say_verbatim: "{{{{ slots.name }}}} on {{{{ {date} }}}}?"'
     yaml = _swap(YAML, goal, f"{goal}        {script}\n")
+    yaml = _swap(yaml, "journeys:\n", 'views: {day: "slots.date"}\njourneys:\n')
     rt, http = await _read_back(yaml, [_said("b.confirm")])
     await rt.on_user_text("yes")
     assert len(http.calls) == 1
@@ -2185,6 +2195,92 @@ async def test_correction_after_the_yes_replaces_the_confirmed_detail(
     assert rt.state.slots["name"].value == "Asha"
     await rt.on_user_text("ok, go on")
     assert rt.state.checkpoint_id == "b.confirm" and http.calls == []
+
+
+async def test_yes_to_a_changed_value_replaces_the_old_one() -> None:
+    """ "Is it Asha, then?" "yes": the new value has no words in the turn."""
+    first = _said("b.confirm", name="Asher")
+    yaml = _swap(NAME_YAML, LLM_RULE, NAME_RULE)
+    rt, http = _rt(yaml, [first, _said(name="Asha"), _said()])
+    await rt.start()
+    await rt.on_user_text("I want to book, Asher I guess")
+    assert rt.state.checkpoint_id == "b.confirm"
+    _speak(rt, "Sorry, is it Asha, then?")
+    await rt.on_user_text("yes please")
+    assert http.calls == [] and rt.state.slots["name"].value == "Asha"
+    _speak(rt, "Asha. Shall I book it?")
+    await rt.on_user_text("yes")
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("yes_takes, correction_takes", [(0.02, 0.06), (0.06, 0.02)])
+async def test_correction_overlapping_the_yes_is_not_lost(
+    yes_takes: float, correction_takes: float, held: bool
+) -> None:
+    rt, http = await _read_back(verdicts=[_said()])
+    if held:  # on the step that books: the "yes" would send it right away
+        rt, http = _rt(_swap(NAME_YAML, LLM_RULE, NAME_RULE), [_said()])
+        await rt.start()
+        _write(rt, "name", "Asher", "provisional")
+        await rt.redirect("b.confirm", "go")
+        _speak(rt, "Asher, is that right?")
+    takes = {"yes": yes_takes, "no, Asha": correction_takes}
+
+    class Slow:
+        async def complete(self, messages, **kwargs) -> str:
+            said = rt.state.transcript[-1].text
+            await anyio.sleep(takes[said])
+            return json.dumps(_said(name="Asha") if "Asha" in said else _said())
+
+    rt._director._llm = Slow()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.005)
+        tg.start_soon(rt.on_user_text, "no, Asha")
+    name = rt.state.slots["name"]
+    assert (name.value, name.status) == ("Asha", "provisional") and http.calls == []
+
+
+async def test_repeating_an_open_detail_does_not_cut_the_line_short() -> None:
+    rt, _ = _rt(YAML, [_said(name="Asha")])
+    await rt.start()
+    await rt.on_user_text("I am Asha")
+    before = rt.state.version
+    await rt.on_user_text("do you have parking")
+    assert rt.state.version == before + 1  # the caller's words, nothing else
+
+
+async def test_soft_booking_step_reads_back_and_books() -> None:
+    """The verdict lands mid-line on a soft step: the held step waits for it."""
+
+    class Talk:
+        async def stream(self, messages, **kwargs):
+            for word in "Asha, is that right?".split(" "):
+                await anyio.sleep(0.01)
+                yield word + " "
+
+    class Slow(SequencedLLM):
+        async def complete(self, messages, **kwargs) -> str:
+            await anyio.sleep(0.02)
+            return await super().complete(messages, **kwargs)
+
+    noted = {**_said(name="Asha"), "note": "stay friendly"}
+    yaml = _swap(NAME_YAML, LLM_RULE, NAME_RULE)
+    yaml = _swap(yaml, "gate: hard\n", "gate: soft\n")
+    http = FakeHttp([(200, {})])
+    agent = PlaybookAgent(
+        Playbook.from_yaml(yaml),
+        talker_llm=Talk(),
+        director_llm=Slow([noted]),
+        http=http,
+    )
+    await agent.runtime.start()
+    _write(agent.runtime, "name", "Asha", "provisional")
+    await agent.runtime.redirect("b.confirm", "go")
+    await agent.turn("hello")
+    await agent.turn("yes")
+    assert len(http.calls) == 1
 
 
 async def test_repeating_a_confirmed_detail_does_not_reopen_it() -> None:
@@ -2240,6 +2336,23 @@ async def test_yes_to_the_recovery_line_confirms_nothing() -> None:
     assert agent.runtime.state.spoke_from_version == 0
 
 
+async def test_yes_to_a_greeting_that_failed_confirms_nothing() -> None:
+    class Down:
+        async def stream(self, messages, **kw):
+            raise RuntimeError("down")
+            yield ""
+
+    agent = PlaybookAgent(
+        Playbook.from_yaml(YAML),
+        talker_llm=Down(),
+        director_llm=SequencedLLM([_IDLE]),
+        http=FakeHttp([]),
+    )
+    chunks = [c async for c in agent.greet()]
+    assert RECOVERY_LINE in "".join(c.text for c in chunks)
+    assert agent.runtime.state.spoke_from_version == 0
+
+
 async def test_without_requires_a_date_still_needs_the_narrow_yes() -> None:
     yaml = _swap(YAML, "    requires: [name, date]\n", "")
     rt, _ = await _read_back(yaml, [_said("b.confirm")])
@@ -2265,6 +2378,12 @@ def test_spoken_variants_of_yes(said: str, yes: bool) -> None:
 
 
 HANDLER_ONLY = _swap(YAML, "        pipeline: book\n", "")
+
+
+def test_webhook_that_can_beat_the_step_warns(caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        Playbook.from_yaml(YAML)
+    assert "before a step that runs it has read 'name' back" in caplog.text
 
 
 def test_webhook_only_tool_must_say_how_its_details_are_settled() -> None:

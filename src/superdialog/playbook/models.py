@@ -821,8 +821,8 @@ class Playbook(BaseModel):
 
     @model_validator(mode="after")
     def _check_webhook_details(self) -> "Playbook":
-        """A webhook cannot ask the caller, so a tool only webhooks run needs
-        its details agreed to earlier: the author has to say how."""
+        """A webhook cannot ask the caller, so its tool needs the details agreed
+        to earlier. If no step runs that tool, the author has to say how."""
         in_steps = {
             t.id
             for j in self.journeys.values()
@@ -831,19 +831,31 @@ class Playbook(BaseModel):
         }
         for h in self.handlers:
             for tool in (self.tool(s.tool) for s in self.pipeline(h.pipeline).steps):
-                if tool.tier != "irreversible" or tool.id in in_steps:
+                if tool.tier != "irreversible":
                     continue
                 for stored in tool.requires:
                     entity, _, key = stored.rpartition(":")
                     spec = self.slot_spec(key, entity or "caller")
-                    if spec and spec.gate is None and not spec.authoritative:
+                    if spec is None or spec.gate is not None or spec.authoritative:
+                        continue
+                    how = (
+                        "Set `gate: hard` on the slot (and list it in the `requires` "
+                        "of the rule that leaves its step), or `gate: soft` to accept "
+                        "it as heard"
+                    )
+                    if tool.id not in in_steps:
                         raise ValueError(
                             f"handler {h.id}: nothing reads {stored!r} back before "
-                            f"irreversible tool {tool.id!r} runs. Set `gate: hard` "
-                            "on the slot (and list it in the `requires` of the rule "
-                            "that leaves its step), or `gate: soft` to accept it as "
-                            "heard"
+                            f"irreversible tool {tool.id!r} runs. {how}"
                         )
+                    _log.warning(
+                        "[playbook] handler %s: %r is refused if it arrives before "
+                        "a step that runs it has read %r back. %s",
+                        h.id,
+                        tool.id,
+                        stored,
+                        how,
+                    )
         return self
 
     @model_validator(mode="after")

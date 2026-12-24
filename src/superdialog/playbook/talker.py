@@ -13,7 +13,7 @@ import anyio
 _log = logging.getLogger(__name__)
 from pydantic import BaseModel
 
-from .holds import unsent_tools
+from .holds import find_hold, unsent_tools
 from .models import Checkpoint, Playbook
 from .render import render_template, render_view
 from .state import ConversationState
@@ -589,7 +589,11 @@ class Talker:
         """
         cp = self._pb.checkpoint(state.checkpoint_id) if state.checkpoint_id else None
 
-        if cp is not None and director_done is not None and self._is_gated(cp):
+        # A held step reads details back from what this turn leaves open.
+        waits = cp is not None and (
+            self._is_gated(cp) or find_hold(self._pb, state) is not None
+        )
+        if cp is not None and director_done is not None and waits:
             folded = [p.casefold() for p in (cp.never_say or []) if p]
             fresh: ConversationState | None = None
             with anyio.move_on_after(self._barrier_timeout):

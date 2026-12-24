@@ -929,7 +929,8 @@ tool, so it holds wherever the tool runs:
 - A webhook cannot ask. If only webhooks run an `irreversible` tool, each slot
   it `requires` must say `gate: hard` (listed in the `requires` of an `llm`
   rule, which reads it back) or `gate: soft`; the playbook does not load
-  otherwise.
+  otherwise. If a step runs the tool too, do the same when the webhook can
+  arrive on a route that skips that step: loading only warns.
 - While a detail is unsettled the step is held: none of its tools run, its
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
@@ -947,7 +948,8 @@ tool, so it holds wherever the tool runs:
 - A step entered on a goodbye (the interrupt's `id` says "bye", or its `when`
   does and the step is terminal) or by the silence policy never asks: the tool
   stays unsent and logged, and the step takes its `expr` rules, then
-  `on_failure`, or ends the call with no `outcome`.
+  `on_failure`, or ends the call with no `outcome`. A tool that must still run
+  there (saving a lead) needs `gate: soft` on the slots it `requires`.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts
@@ -970,7 +972,9 @@ tool, so it holds wherever the tool runs:
   tool's `when`, so put only always-needed keys on a conditional tool.
 - Two places cannot ask: a `strict` step, and in a `multi_entity` playbook a
   step whose entity is not the one missing a detail. Put `requires` on the
-  advance rule that leads there too.
+  advance rule that leads there too. Such a step can read another entity's
+  detail back but cannot take a correction to it, so give it an `llm` rule back
+  to the step that collects it.
 
 Loading fails on an unknown key, on a key only the same pipeline sets, or on
 `requires` without a risky tier. It warns about a risky tool that would run

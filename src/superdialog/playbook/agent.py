@@ -689,6 +689,7 @@ class PlaybookAgent:
                     spoke_from_version=(
                         talker_chunks[-1].spoke_from_version if talker_chunks else 0
                     ),
+                    complete=not talker_chunks[-1].canned,
                 )
             )
         yield StreamChunk(done=True, turn=Turn(text=text, metadata=self._metadata()))

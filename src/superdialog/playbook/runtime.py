@@ -279,7 +279,11 @@ class PlaybookRuntime:
                 self._log_note("")
                 events = []
         # A "yes" re-writes the value it was said to: drop it when something
-        # newer settled the detail meanwhile (the tool's own check then waits).
+        # newer settled the detail meanwhile, or the caller has spoken again
+        # (the tool's own check then waits).
+        spoke_again = any(
+            m.role == "user" and m.version > judged.version for m in state.transcript
+        )
         guarded = {k for t in self._pb.tools for k in t.requires}
         events = [
             e
@@ -288,7 +292,7 @@ class PlaybookRuntime:
             or (k := _ekey(e.entity, e.key)) not in guarded
             or (was := judged.slots.get(k)) is None
             or was.value != e.value
-            or state.slots.get(k) == was
+            or (state.slots.get(k) == was and not spoke_again)
         ]
         if advance is not None and not is_interrupt:
             current = self.state.checkpoint_id

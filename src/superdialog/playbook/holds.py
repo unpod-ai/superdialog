@@ -27,7 +27,8 @@ _YES = (
     r"(?:that|it)(?:['’]s| is) (?:right|correct)|"
     r"ha+nji|ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
     r"(?:book )?kar (?:do|dijiye|dijie)|"
-    r"हाँजी|हांजी|हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
+    r"हाँजी|हांजी|हाँ|हां|जी|ठीक(?: है)?|सही(?: है)?|बिल्कुल|बिलकुल|"
+    r"(?:बुक )?कर (?:दो|दीजिए|दीजिये)"
 )
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
