@@ -891,7 +891,8 @@ async def test_goodbye_step_that_cancels_still_saves_the_lead() -> None:
     assert rt.state.outcome == "cancelled"
 
 
-async def test_older_no_still_counts_after_a_cancellation() -> None:
+@pytest.mark.parametrize("logged_after", [False, True])
+async def test_older_no_still_counts_after_a_cancellation(logged_after: bool) -> None:
     """It covers the other tools too, and a "yes" to a question asked before the
     cancellation is not to the booking it freed."""
     lead = "  - {id: lead, method: POST, url: 'https://api.test/lead', "
@@ -904,8 +905,12 @@ async def test_older_no_still_counts_after_a_cancellation() -> None:
     await rt.on_external(PAID)
     rt.log.append(AgreementEvent(given=False))
     await rt.redirect("b.confirm", "go")
-    _speak(rt, "Asha, 5 January. Shall I go on?")
+    worded = rt.state.version
+    if not logged_after:
+        _speak(rt, "Asha, 5 January. Shall I go on?")
     await rt.on_external(OFF)
+    if logged_after:
+        _speak(rt, "Asha, 5 January. Shall I go on?", worded)
     assert awaits_yes(rt._pb, rt._pb.tool("lead"), rt.state)
     await rt.on_user_text("yes")
     assert http.sent == ["book", "cancel"]
@@ -1011,3 +1016,177 @@ async def test_unknown_result_names_the_booking_until_it_is_cancelled() -> None:
     _write(rt, "date", "2027-01-05")
     await rt.on_external(OFF)
     assert "Result unknown" not in prompt()
+
+
+async def test_entered_again_during_the_look_up_does_not_hang() -> None:
+    """Each entry waited for the booking the other one had still to make."""
+
+    class SlowLook(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "look":
+                await anyio.sleep(0.05)
+            return answer
+
+    yaml = _cancellable().replace("pipeline: book\n", "on_enter: [ID]\n", 1)
+    yaml = yaml.replace("[ID]", "[look, cancel, create_booking]")
+    yaml = _swap(yaml, 'when: "pipeline.ok", judge: expr', "when: bye, judge: llm")
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + LOOK)
+    rt, http = _rt(yaml, http=SlowLook())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.confirm", "go")
+            await anyio.sleep(0.02)
+            await rt.redirect("b.collect", "wait")
+            tg.start_soon(rt.redirect, "b.confirm", "go")
+    assert http.sent.count("book") == 1 and http.sent[-1] == "book"
+
+
+@pytest.mark.parametrize("older_no", [True, False])
+async def test_goodbye_step_does_not_book_again_unasked(older_no: bool) -> None:
+    bye = "      - {id: bye, on_enter: [cancel, create_booking], terminal: true}\n"
+    yaml = _swap(_cancellable(), "      - id: close\n", bye + "      - id: close\n")
+    yaml += "interrupts:\n  - {id: goodbye, when: says goodbye, to: b.bye}\n"
+    rt, http = _rt(yaml, [{**_said(), "interrupt": "goodbye"}], http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    if older_no:
+        rt.log.append(AgreementEvent(given=False))
+    await rt.on_user_text("bye")
+    assert http.sent == ["book", "cancel"]
+
+
+@pytest.mark.parametrize("other", ["[create_booking]", "[look, create_booking]"])
+async def test_a_step_left_during_its_look_up_does_not_block_the_next(other) -> None:
+    yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
+    steps = "      - {id: move, on_enter: [look, cancel, create_booking]}\n"
+    steps += f"      - {{id: again, on_enter: {other}}}\n      - id: close\n"
+    yaml = _swap(yaml, "      - id: close\n", steps)
+
+    async def wait() -> None:
+        await anyio.sleep(0.05)
+
+    rt, http = _rt(yaml, http=During(look=wait))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "go")
+            await anyio.sleep(0.02)
+            tg.start_soon(rt.redirect, "b.again", "go")
+    assert http.sent.count("book") == 1 and len(rt.state.sent) == 1
+
+
+async def test_new_booking_can_be_cancelled_for_the_same_reason() -> None:
+    """The reason changed in between: the first cancellation was not forgotten."""
+    yaml = _cancellable(", tier: irreversible, requires: [name, date, reason]")
+    yaml = _swap(
+        yaml, "slots:\n", "slots:\n          reason: {type: str, gate: soft}\n"
+    )
+    yaml = yaml.replace("required: true}", "gate: soft}")
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    _write(rt, "reason", "ill")
+    await rt.on_external(PAID)
+    await rt.on_external(OFF)
+    _write(rt, "reason", "none")
+    await rt.on_external(PAID.model_copy())
+    _write(rt, "reason", "ill")
+    await rt.on_external(OFF.model_copy())
+    assert http.sent == ["book", "cancel", "book", "cancel"]
+
+
+async def test_compensable_booking_changed_while_sent_can_be_cancelled() -> None:
+    async def moves_on() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    yaml = _cancellable(CANCEL_ONCE).replace("required: true}", "gate: soft}")
+    yaml = _swap(yaml, "tier: irreversible", "tier: compensable")
+    http = During()
+    rt, _ = await _booked_by_webhook(yaml, http)
+    await rt.on_external(OFF)
+    http.callbacks["book"] = moves_on
+    await rt.on_external(PAID.model_copy())
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(OFF.model_copy())
+    assert http.sent == ["book", "cancel", "book", "cancel"]
+
+
+async def test_cancellation_delivered_twice_leaves_the_other_booking() -> None:
+    async def twice() -> None:
+        tg.start_soon(rt.on_external, OFF.model_copy())
+        await anyio.sleep(0.03)
+
+    http = During()
+    rt, _ = await _booked_by_webhook(_cancellable(", timeout: 5"), http)
+    _write(rt, "date", "2027-01-06")
+    await rt.on_external(PAID.model_copy())
+    _write(rt, "date", "2027-01-05")
+    http.callbacks["cancel"] = twice
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_external, OFF)
+    booked = [(r.details or {})["date"] for r in rt.state.sent.values()]
+    assert http.sent == ["book", "book", "cancel", "cancel"]
+    assert booked == ["2027-01-06"]
+
+
+@pytest.mark.parametrize("tier", CANCEL_TIERS)
+async def test_step_that_booked_anew_speaks_its_script(tier: str) -> None:
+    yaml = _step_runs(_cancellable(tier), REBOOK)
+    rt, http = await _booked_by_webhook(yaml)
+    said = await rt.redirect("b.confirm", "book it anew")
+    assert http.sent == ["book", "cancel", "book"] and "Booked for Asha." in said
+
+
+async def test_later_tool_may_rewrite_a_detail_of_the_booking() -> None:
+    ticket = "  - {id: ticket, method: POST, url: 'https://api.test/ticket', "
+    ticket += "slot_updates: {name: id}}\n"
+    yaml = _step_runs(YAML, "[{tool: create_booking}, {tool: ticket}]", ticket)
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "ticket"] and "Booked for b2." in said
+
+
+async def test_classifier_is_not_asked_about_a_booking_already_made() -> None:
+    class Never:
+        async def complete(self, messages, **kw):
+            return '{"allow": false}'
+
+    rt, http = await _booked_by_webhook(YAML, intercept_llm=Never())
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"] and "Booked for Asha." in said
+
+
+async def test_booking_waits_for_every_cancellation_under_way() -> None:
+    """A webhook's one went unnoticed while a step was cancelling too. Its answer
+    then wiped the new booking from what was sent."""
+
+    class SlowCancels(Http):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "cancel":
+                await anyio.sleep(0.03 * self.sent.count("cancel"))
+            return answer
+
+    undo = "      - {id: undo, pipeline: undo}\n      - id: close\n"
+    yaml = _swap(_cancellable(), "      - id: close\n", undo)
+    rt, http = await _booked_by_webhook(yaml, SlowCancels())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.undo", "cancel it")
+        await anyio.sleep(0.01)
+        tg.start_soon(rt.on_external, OFF)
+        await anyio.sleep(0.01)
+        tg.start_soon(rt.on_external, PAID.model_copy())
+    assert http.sent == ["book", "cancel", "cancel", "book"]
+    assert len(rt.state.sent) == 1

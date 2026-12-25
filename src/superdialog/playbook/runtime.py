@@ -52,6 +52,7 @@ from .holds import (
     not_done_text,
     repeats_effect,
     script_untrue,
+    to_do,
     unmet_requires,
     unsent_tools,
     unsettled,
@@ -250,7 +251,7 @@ class PlaybookRuntime:
         if self._waits_for_own(judged, told) and not agrees(_whole_answer(judged)):
             # No answer to what the step still asks for: it may be a "no".
             self.log.append(AgreementEvent(given=False))
-        overruled = self.state.taken_back > judged.version or any(
+        overruled = self.state.disagreed_at > judged.version or any(
             self.state.slot_value(k) != judged.slot_value(k) for k in guarded
         )
         if overruled:
@@ -417,7 +418,7 @@ class PlaybookRuntime:
         if cp_id is None:
             return
         cp = self._pb.checkpoint(cp_id)
-        taken_back = self.guarded if self.state.taken_back else set()
+        taken_back = self.guarded if self.state.disagreed_at else set()
         for e in self.log.events:
             if (
                 isinstance(e, SlotWriteEvent)
@@ -616,7 +617,9 @@ class PlaybookRuntime:
             ]
             if unconfirmed:
                 return f"unconfirmed: {', '.join(unconfirmed)}"
-            if self._intercept_llm is not None:
+            # Not when it would only get the result of the request already sent.
+            again = not was_sent(spec, state) or spec in to_do(self._pb, state)
+            if self._intercept_llm is not None and again:
                 allowed = await self._classify_intercept(spec, cp, state)
                 if not allowed:
                     return "the caller has not clearly asked for this yet"
@@ -869,12 +872,18 @@ class PlaybookRuntime:
         for each other as well. They count as sent only once that is logged. True
         when there was something to wait for."""
         once, waited = {t.id for t in tools if always or t.run_once}, False
-        once |= {t.compensate for t in tools if t.compensate} & self._cancel_tools
+        pair = {t.compensate for t in tools if t.compensate} & self._cancel_tools
         cancelling = {t.id for t in tools} & self._cancel_tools
-        once |= {t.id for t in self._pb.tools if t.compensate in cancelling}
-        while any(once & set(ids) for at, ids in self._in_flight if at != own):
-            if own != -1 and tools[0].requires and self._left(own):
+        pair |= {t.id for t in self._pb.tools if t.compensate in cancelling}
+        while True:
+            left = own != -1 and self._left(own)
+            if left and tools[0].requires:
                 break  # entered again meanwhile: that entry waits for this one
+            # ... and for all this one still marks, so neither may wait for ever.
+            holds = left and any(at == own for at, _ in self._in_flight)
+            due = once if holds else once | pair
+            if not any(due & set(ids) for at, ids in self._in_flight if at != own):
+                break
             waited = True
             await self._next_landing()
         return waited
@@ -1394,8 +1403,9 @@ class PlaybookRuntime:
         marked = [
             t.id
             for t in tools
-            if t.id not in by_step
-            and (t.tier in _RISKY or t.run_once or t.id in self._cancel_tools)
+            if (t.tier in _RISKY or t.run_once)
+            and t.id not in by_step
+            or t.id in self._cancel_tools
         ]
 
         async def stop_before(tool: ToolSpec, now: ConversationState) -> bool:

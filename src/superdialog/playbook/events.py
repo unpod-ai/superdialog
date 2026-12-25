@@ -71,8 +71,8 @@ class ToolCallEvent(_Base):
     args: dict[str, Any] = Field(default_factory=dict)
     # Irreversible tools: the values of its `requires` it was sent with.
     details: dict[str, Any] | None = None
-    # ... and tools that cancel one: the ``sent_key`` of the earlier requests
-    # with the details the caller had settled when this one left.
+    # A tool that cancels another, or can be cancelled: the ``sent_key`` of the
+    # earlier requests with the details that were settled when this one left.
     matches: list[str] | None = None
 
 

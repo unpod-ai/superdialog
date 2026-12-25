@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import datetime
 from typing import Any, Literal
 
@@ -28,7 +29,7 @@ from .events import (
     ToolResultEvent,
     UtteranceEvent,
 )
-from .models import Playbook, SlotSpec
+from .models import Playbook, SlotSpec, ToolSpec
 
 #: A resume-stack entry older than this many subsequent advances is stale:
 #: "resuming" to it would teleport the caller minutes backward. Reaped by the
@@ -95,16 +96,25 @@ def cancels(playbook: Playbook | None) -> dict[str, str]:
     return {tool.id: tool.compensate for tool in tools if tool.compensate}
 
 
-def matching(sent: dict[str, ToolResult], slots: dict[str, SlotValue]) -> list[str]:
-    """The keys of ``sent`` whose details are the ones in ``slots``."""
-    return [
-        key
-        for key, r in sent.items()
-        if key
-        == sent_key(
-            r.tool, {d: slots[d].value if d in slots else None for d in r.details or {}}
-        )
-    ]
+def matching(
+    sent: dict[str, ToolResult],
+    slots: dict[str, SlotValue],
+    booking: ToolSpec | None = None,
+) -> list[str]:
+    """The keys of ``sent`` whose details are the ones in ``slots``. Of an earlier
+    cancellation of ``booking``, only the details they share have to be."""
+    keys = []
+    for key, r in sent.items():
+        own = booking is not None and r.tool == booking.compensate
+        now = {
+            d: value
+            if own and booking and d not in booking.requires
+            else (slots[d].value if d in slots else None)
+            for d, value in (r.details or {}).items()
+        }
+        if sent_key(r.tool, now) == key:
+            keys.append(key)
+    return keys
 
 
 def track_sent(
@@ -141,7 +151,8 @@ def track_sent(
     for other in others if e.ok or unclear else ():
         # Only the one it was about: other bookings still stand.
         keys = [k for k, r in sent.items() if r.tool == other]
-        latest = keys[-1:] if other in undone else []
+        named = any(json.loads(k)[0] == other for k in about)  # maybe gone by now
+        latest = keys[-1:] if other in undone and not named else []
         for k in [k for k in keys if k in about] or latest:
             if unclear and other in undone:
                 doubt = {"ok": False, "unknown": True}
@@ -208,6 +219,9 @@ class ConversationState(BaseModel):
     # Version at which the caller last took their agreement back; 0: it stands.
     taken_back: int = 0
     agreed_tools: set[str] = Field(default_factory=set)  # agreed to again since
+    # Tool -> version at which its request was cancelled: the "yes" was to that
+    # one, so a step asks before it sends it again.
+    freed_tools: dict[str, int] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
     # tools whose last request failed -> its HTTP status, if any
@@ -270,16 +284,8 @@ class ConversationState(BaseModel):
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
             # Before the revert check: a revert does not un-send a request.
-            if freed := track_sent(s.sent, sending, e, cancelled_by, s.slots):
-                # The "yes" was to the booking they cancelled: a step asks again.
-                if s.taken_back:  # an older "no" stays where it was
-                    s.spoke_from_version = 0  # a "yes" is not to that line
-                else:
-                    s.agreed_tools = (
-                        {t.id for t in playbook.tools} if playbook else set()
-                    )
-                    s.taken_back = e.version
-                s.agreed_tools -= freed
+            freed = track_sent(s.sent, sending, e, cancelled_by, s.slots)
+            s.freed_tools.update(dict.fromkeys(freed, e.version))
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the
@@ -301,8 +307,12 @@ class ConversationState(BaseModel):
                 # Rewinding does not undo a refusal, only a yes.
                 if e.given and e.tools:
                     s.agreed_tools |= set(e.tools)
+                    for tool in e.tools:
+                        s.freed_tools.pop(tool, None)
                 else:
                     s.taken_back, s.agreed_tools = 0 if e.given else e.version, set()
+                    if e.given:
+                        s.freed_tools = {}
                 continue
             if e.version in dead and not isinstance(e, SessionStartEvent):
                 # Rewound: the event's STATE effect is superseded. Speech is
@@ -441,6 +451,11 @@ class ConversationState(BaseModel):
         return s
 
     # convenience used by expr judge and renderer
+    @property
+    def disagreed_at(self) -> int:
+        """Version at which an agreement last ended; 0: all of it stands."""
+        return max(self.taken_back, *self.freed_tools.values(), 0)
+
     def slot_value(self, key: str, entity: str = "caller") -> Any:
         """Return the slot's value, or None when the slot is unset."""
         sv = self.slots.get(_ekey(entity, key))

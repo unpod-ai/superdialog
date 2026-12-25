@@ -1018,7 +1018,8 @@ tool, so it holds wherever the tool runs:
   unless it would also repeat something without `requires`, such as a charge, or
   cancels that booking first. A step that moves a booking (cancels the old one,
   then books) can do both once more when the call comes back to it, so leave it
-  on `pipeline.ok`.
+  on `pipeline.ok`. To cancel and book the same details again on one "yes", put
+  both tools in a pipeline, not in `on_enter`.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
   caller now wants it. It is not sent again: the call goes to `on_failure`, not

@@ -418,8 +418,9 @@ class ToolExecutor:
             return earlier
         details = details_of(spec, state)
         key = sent_key(spec.id, details) if details is not None else ""
-        tracked = details is not None or spec.id in self._cancel_tools
-        matches = matching(state.sent, state.slots) if tracked else None
+        linked = spec.compensate or spec.id in self._cancel_tools
+        tracked = details is not None or linked
+        matches = matching(state.sent, state.slots, spec) if tracked else None
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)

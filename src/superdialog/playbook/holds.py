@@ -97,10 +97,12 @@ def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
 
 
 def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
-    """The caller took their agreement back: no step runs a tool with ``requires``
-    before the next yes. A goodbye step cannot ask, so what was said before it
-    does not count there."""
+    """The caller took their agreement back, or cancelled what they agreed to: no
+    step runs a tool with ``requires`` before the next yes. A goodbye step cannot
+    ask, so what was said before it does not count there."""
     since = state.checkpoint_entered_version if caller_left(pb, state) else 0
+    if state.freed_tools.get(tool.id, 0) > since:
+        return True
     return state.taken_back > since and tool.id not in state.agreed_tools
 
 
@@ -175,14 +177,15 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
     if unsent_tools(pb, state) or (failed and any(t.requires for t in tools)):
         return True
     for tool in tools:  # done on this visit, but cancelled or in doubt since
+        latest = [r.version for r in state.sent.values() if r.tool == tool.id]
+        if state.freed_tools.get(tool.id, 0) > max(latest, default=0):
+            return True
         details = details_of(tool, state)
-        if (
-            details is not None
-            and tool.id in state.tools_called - state.failed_tools.keys()
-        ):
-            booked = state.sent.get(sent_key(tool.id, details))
-            if booked is None or not booked.ok:
-                return True
+        if details is None or tool.id in state.failed_tools:
+            continue
+        booked = state.sent.get(sent_key(tool.id, details))
+        if booked is not None and booked.unknown:
+            return True
     return False
 
 
@@ -195,12 +198,12 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     if state.checkpoint_id is None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
-    to_do = _to_do(pb, state)
-    guarded = [t for t in to_do if t.requires]
+    due = to_do(pb, state)
+    guarded = [t for t in due if t.requires]
     taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
-    for tool in to_do:
+    for tool in due:
         for key in _unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
@@ -244,7 +247,7 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
     return cp.model_copy(update={"slots": {**cp.slots, **extra}})
 
 
-def _to_do(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+def to_do(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Without the requests already sent. They still make the step ask when it
     would repeat something else, or cancels them first and so sends them again."""
     tools = _to_run(pb, state)
