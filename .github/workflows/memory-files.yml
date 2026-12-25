@@ -1,0 +1,85 @@
+# Runs the memory tests on Linux, with the real model, then checks that a memory
+# built on an x86-64 server can be searched on an ARM one, and the other way round.
+#
+# To run it, open a pull request that changes one of the files below, or re-run its
+# jobs. GitHub offers a manual start only for workflows on the default branch.
+name: memory-files
+
+on:
+  pull_request:
+    paths:
+      - src/superdialog/memory/**
+      - tests/memory/**
+      - scripts/check_memory_files.py
+      - .github/workflows/memory-files.yml
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test on Linux, then build the memories
+        run: |
+          lscpu | grep "Model name"
+          mkdir "$RUNNER_TEMP/built"
+          docker run --rm --volume "$PWD:/repo" --volume "$RUNNER_TEMP/built:/built" \
+            --workdir /repo "$IMAGE" sh -ec '
+              uv sync --quiet --extra dev
+              uv run --no-sync superdialog memory fetch-model
+              uv run --no-sync pytest -q -n 4 tests/memory
+              uv run --no-sync python scripts/check_memory_files.py build /built
+            '
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-on-${{ matrix.runner }}
+          path: ${{ runner.temp }}/built
+
+  search:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            other: ubuntu-24.04-arm
+          - runner: ubuntu-24.04-arm
+            other: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/built
+
+      - name: Search the memories of both servers
+        shell: bash # Adds pipefail, so that tee does not hide a failed check.
+        run: |
+          lscpu | grep "Model name"
+          docker run --rm --volume "$PWD:/repo" \
+            --volume "$RUNNER_TEMP/built:/built:ro" --workdir /repo "$IMAGE" sh -ec '
+              uv sync --quiet --extra memory
+              uv run --no-sync superdialog memory fetch-model
+              uv run --no-sync python scripts/check_memory_files.py search \
+                /built/built-on-${{ matrix.runner }} /built/built-on-${{ matrix.other }}
+            ' | tee report.md
+          { echo "# Searched on ${{ matrix.runner }}"; tail -n 4 report.md; } \
+            >> "$GITHUB_STEP_SUMMARY"
