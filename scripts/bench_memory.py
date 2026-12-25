@@ -59,7 +59,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import faiss  # type: ignore[import]
 import numpy as np  # type: ignore[import]
@@ -243,6 +243,17 @@ FACTS = (
     ),
 )
 SHORT_REPLIES = ("haan", "जी हाँ", "and on Sunday?")
+REPLY_TOKENS = (
+    30  # what the model reads for a short reply, "query: " and marks included
+)
+REPLY_CHARACTERS = 500  # what word search reads for one
+
+
+class Question(NamedTuple):
+    """What a caller said. For a short reply, with the turns before it."""
+
+    text: str
+    is_reply: bool
 
 
 @dataclass
@@ -421,23 +432,41 @@ def fetch(folder: Path, names: Iterable[str]) -> None:
                 raise SystemExit(f"{path} is not the expected file. Delete it.")
 
 
-def make_questions() -> list[str]:
+def make_questions() -> list[Question]:
     """Return the questions to ask.
 
     One in five is a short reply. Memory searches for those together with the
-    caller's previous words and the first 150 characters of the agent's answer, so
-    they are longer. No passage has 150 characters, so the answer uses the next one too.
+    caller's previous words and the agent's answer. An answer here is two passages,
+    about 200 characters, which is typical for a spoken one.
     """
     plain = [
-        (question, f"{fact[0]} {after[0]}"[:150])
+        (question, f"{fact[0]} {after[0]}")
         for fact, after in itertools.pairwise((*FACTS, FACTS[0]))
         for question in fact[1:]
     ]
     short = [
-        f"{question} {answer} {reply}"
+        Question(f"{question} {answer} {reply}"[-REPLY_CHARACTERS:], True)
         for (question, answer), reply in zip(plain, itertools.cycle(SHORT_REPLIES))
     ]
-    return [question for question, _ in plain] * 4 + short
+    return [Question(question, False) for question, _ in plain] * 4 + short
+
+
+def to_embed(question: Question, embedder: Embedder) -> str:
+    """Return what the model reads: of a short reply, only the last whole words.
+
+    An agent's offer is mostly at the end of its answer, and long texts are slow.
+    """
+    if not question.is_reply:
+        return f"query: {question.text}"
+    words = question.text.split()
+    left = REPLY_TOKENS - len(embedder.token_ids("query:"))
+    kept = len(words)
+    while kept:
+        left -= len(embedder.token_ids(words[kept - 1])) - 2  # its start and end marks
+        if left < 0:
+            break
+        kept -= 1
+    return f"query: {' '.join(words[kept:] or words[-1:])}"
 
 
 def right_answers(embedder: Embedder) -> float:
@@ -564,16 +593,16 @@ class Bench:
     def _work(
         self,
         asked: float,
-        question: str,
+        question: Question,
         vector: np.ndarray,
         draws: np.ndarray | None,
         memory: OpenMemory,
     ) -> tuple[float, float, float]:
         """Do one lookup on a worker thread."""
         started = time.perf_counter()
-        self._embedder.embed(f"query: {question}")
+        self._embedder.embed(to_embed(question, self._embedder))
         embedded = time.perf_counter()
-        memory.lookup(vector, question, draws)
+        memory.lookup(vector, question.text, draws)
         done = time.perf_counter()
         return started - asked, embedded - started, done - embedded
 
@@ -583,7 +612,7 @@ class Bench:
         """Wait for one lookup, as an agent would. A timeout has no parts."""
         question, vector = next(self._questions), next(self._vectors)
         # More draws than the longest question has words.
-        draws = self._rng.random((2, 64)) if words else None
+        draws = self._rng.random((2, 128)) if words else None
         job = asyncio.get_running_loop().run_in_executor(
             pool, self._work, asked, question, vector, draws, memory
         )
@@ -846,7 +875,7 @@ def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
     passages, bursts, copies = (2_000, 5, 3) if quick else (50_000, 100, 10)
     rng = np.random.default_rng(0)
     embedder = Embedder(model_dir)
-    questions = [f"query: {question}" for question in make_questions()]
+    questions = [to_embed(question, embedder) for question in make_questions()]
     tokens = [len(embedder.token_ids(question)) for question in questions]
     real = np.vstack([embedder.embed(question) for question in sorted(set(questions))])
     first = work / "0"

@@ -47,7 +47,7 @@ class GoodModel:
         pass
 
     def token_ids(self, text: str) -> list[int]:
-        return [0] * len(text.split())
+        return [0] * (len(text.split()) + 2)  # with a start and an end mark
 
     def embed(self, text: str) -> Any:
         rng = np.random.default_rng(zlib.crc32(text.encode()))
@@ -135,12 +135,43 @@ def test_questions_are_mixed_again_each_round() -> None:
     assert sorted(first) == sorted(second) == sorted(bench.make_questions())
 
 
-def test_short_replies_search_with_150_characters_of_the_answer() -> None:
+def test_short_replies_search_with_the_turns_before_them() -> None:
     questions = bench.make_questions()
     plain, short = questions[:30], questions[-30:]
-    for before, text, reply in zip(plain, short, bench.SHORT_REPLIES * 10):
-        assert text.startswith(before) and text.endswith(reply)
-        assert len(text) == len(before) + 1 + 150 + 1 + len(reply)
+    assert [question.is_reply for question in questions] == [False] * 120 + [True] * 30
+    for number, (before, after) in enumerate(zip(plain, short)):
+        reply = bench.SHORT_REPLIES[number % 3]
+        assert after.text.startswith(f"{before.text} {bench.FACTS[number // 3][0]} ")
+        assert after.text.endswith(f" {reply}")
+        assert len(after.text) <= 500
+        # The test draws a made-up word for each real one.
+        assert len(bench.words_of(after.text)) <= 128
+
+
+@pytest.mark.parametrize(
+    ("text", "is_reply", "expected"),
+    [
+        ("a b c", True, "query: a b c"),
+        # 30 tokens are the prefix, two marks and 27 words here.
+        (" ".join(map(str, range(27))), True, None),
+        (" ".join(map(str, range(28))), True, " ".join(map(str, range(1, 28)))),
+        (" ".join(map(str, range(28))), False, None),  # a question is read whole
+    ],
+)
+def test_the_model_reads_the_end_of_a_short_reply(
+    text: str, is_reply: bool, expected: str | None
+) -> None:
+    read = bench.to_embed(bench.Question(text, is_reply), GoodModel(Path()))
+    assert read.removeprefix("query: ") == (expected or text).removeprefix("query: ")
+
+
+def test_a_last_word_that_is_too_long_is_kept() -> None:
+    class LongWords(GoodModel):
+        def token_ids(self, text: str) -> list[int]:
+            return [0] * 40
+
+    question = bench.Question("one two", True)
+    assert bench.to_embed(question, LongWords(Path())) == "query: two"
 
 
 def test_every_lookup_embeds_a_question_and_is_in_the_report(
