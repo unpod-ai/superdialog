@@ -1,0 +1,75 @@
+# Speed test for in-process memory, on server processors and in a container limited
+# to 4 CPUs. The compressed model must find passages as well as the full one, and each
+# of the three runs must meet every goal.
+#
+# To run it, open a pull request that changes one of the files below, or re-run its
+# jobs. GitHub offers a manual start only for workflows on the default branch.
+name: memory-bench
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench_memory.py
+      - tests/test_bench_memory.py
+      - src/superdialog/memory/**
+      - .github/workflows/memory-bench.yml
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Runners of one type can have different processors. The second line lists the
+      # instructions that decide how fast and how exactly the 8-bit model runs.
+      - name: Show the processor
+        run: |
+          lscpu | grep "Model name"
+          grep -m1 -E "^(flags|Features)" /proc/cpuinfo |
+            grep -owE "avx2|avx512_vnni|avx_vnni|asimddp|i8mm" | sort -u | xargs
+
+      - name: Check the model, then run the speed test three times
+        shell: bash # Adds pipefail, so that tee does not hide a failed run.
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          docker run --rm --cpus=4 --memory=8g \
+            --volume "$PWD:/repo:ro" --volume "$RUNNER_TEMP/bench:/out" \
+            --workdir /repo "$IMAGE" sh -c '
+              failed=0
+              uv run --no-project --with pytest \
+                --with-requirements scripts/bench_memory.py \
+                pytest -q --noconftest -p no:cacheprovider tests/test_bench_memory.py \
+                || failed=1
+              printf "\n## Compressed model\n\n"
+              uv run scripts/bench_memory.py --check-model --json /out/model.json \
+                || failed=1
+              for run in 1 2 3; do
+                printf "\n## Run %s\n\n" "$run"
+                uv run scripts/bench_memory.py --json "/out/run-$run.json" || failed=1
+              done
+              exit "$failed"
+            ' | tee "$RUNNER_TEMP/bench/report.md"
+
+      - name: Write the job summary
+        if: always()
+        run: |
+          echo "# Memory speed test on ${{ matrix.runner }}" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/bench/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: memory-bench-${{ matrix.runner }}
+          path: ${{ runner.temp }}/bench
