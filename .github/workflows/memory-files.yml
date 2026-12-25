@@ -32,11 +32,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Not as root, who may read every file: some tests need one that cannot be read.
       - name: Test on Linux, then build the memories
         run: |
           lscpu | grep "Model name"
           mkdir "$RUNNER_TEMP/built"
-          docker run --rm --volume "$PWD:/repo" --volume "$RUNNER_TEMP/built:/built" \
+          docker run --rm --user "$(id -u)" --env HOME=/tmp \
+            --volume "$PWD:/repo" --volume "$RUNNER_TEMP/built:/built" \
             --workdir /repo "$IMAGE" sh -ec '
               uv sync --quiet --extra dev
               uv run --no-sync superdialog memory fetch-model
@@ -74,8 +76,9 @@ jobs:
         shell: bash # Adds pipefail, so that tee does not hide a failed check.
         run: |
           lscpu | grep "Model name"
-          docker run --rm --volume "$PWD:/repo" \
-            --volume "$RUNNER_TEMP/built:/built:ro" --workdir /repo "$IMAGE" sh -ec '
+          docker run --rm --user "$(id -u)" --env HOME=/tmp \
+            --volume "$PWD:/repo" --volume "$RUNNER_TEMP/built:/built:ro" \
+            --workdir /repo "$IMAGE" sh -ec '
               uv sync --quiet --extra memory
               uv run --no-sync superdialog memory fetch-model
               uv run --no-sync python scripts/check_memory_files.py search \
