@@ -176,17 +176,28 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
     tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
     if unsent_tools(pb, state) or (failed and any(t.requires for t in tools)):
         return True
-    for tool in tools:  # done on this visit, but cancelled or in doubt since
-        latest = [r.version for r in state.sent.values() if r.tool == tool.id]
-        if state.freed_tools.get(tool.id, 0) > max(latest, default=0):
-            return True
+    done = {t for t in state.tools_called if t not in state.failed_tools}
+    anew = {t.compensate for t in tools if t.id in done}
+    for tool in tools:  # done on this visit, but cancelled, changed or in doubt since
         details = details_of(tool, state)
-        if details is None or tool.id in state.failed_tools:
+        if details is None or tool.id not in done:
             continue
         booked = state.sent.get(sent_key(tool.id, details))
-        if booked is not None and booked.unknown:
+        if booked is None and tool.id in anew:
+            continue  # a cancellation is forgotten once it is booked anew
+        if booked is None and _rewritten(tool, state):
+            mine = [r for r in state.sent.values() if r.tool == tool.id]
+            booked = mine[-1] if mine else None
+        if booked is None or not booked.ok:
             return True
     return False
+
+
+def _rewritten(tool: ToolSpec, state: ConversationState) -> bool:
+    """A tool, not the caller, changed one of its details on this visit."""
+    slots = [state.slots[key] for key in tool.requires if key in state.slots]
+    since = state.checkpoint_entered_version
+    return any(s.by == "tool" and s.version > since for s in slots)
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:

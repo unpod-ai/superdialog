@@ -880,9 +880,13 @@ class PlaybookRuntime:
             if left and tools[0].requires:
                 break  # entered again meanwhile: that entry waits for this one
             # ... and for all this one still marks, so neither may wait for ever.
+            # A webhook's run (None) waits for nobody once it has marked its own.
             holds = left and any(at == own for at, _ in self._in_flight)
-            due = once if holds else once | pair
-            if not any(due & set(ids) for at, ids in self._in_flight if at != own):
+            if not any(
+                (once if holds and at is not None else once | pair) & set(ids)
+                for at, ids in self._in_flight
+                if at != own
+            ):
                 break
             waited = True
             await self._next_landing()

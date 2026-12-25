@@ -1190,3 +1190,96 @@ async def test_booking_waits_for_every_cancellation_under_way() -> None:
         tg.start_soon(rt.on_external, PAID.model_copy())
     assert http.sent == ["book", "cancel", "cancel", "book"]
     assert len(rt.state.sent) == 1
+
+
+def _stays_open(yaml: str) -> str:
+    return _swap(yaml, 'when: "pipeline.ok", judge: expr', "when: bye, judge: llm")
+
+
+async def test_script_is_not_repeated_for_a_date_that_was_not_booked() -> None:
+    rt, http = _rt(_stays_open(_cancellable()), http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert not script_untrue(rt._pb, rt.state)
+    _write(rt, "date", "2027-01-06")  # the caller's wish, only the 5th is booked
+    assert script_untrue(rt._pb, rt.state)
+    await rt.on_external(OFF)
+    assert http.sent == ["book", "cancel"] and script_untrue(rt._pb, rt.state)
+
+
+async def test_script_is_untrue_when_a_rewritten_booking_is_cancelled() -> None:
+    ticket = "  - {id: ticket, method: POST, url: 'https://api.test/ticket', "
+    ticket += "slot_updates: {name: id}}\n"
+    steps = "[{tool: create_booking}, {tool: ticket}]"
+    yaml = _stays_open(_step_runs(_cancellable(), steps, ticket))
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert not script_untrue(rt._pb, rt.state)
+    await rt.on_external(OFF)
+    assert http.sent == ["book", "ticket", "cancel"] and not rt.state.sent
+    assert script_untrue(rt._pb, rt.state)
+
+
+async def test_script_is_spoken_when_another_booking_was_cancelled() -> None:
+    rt, http = await _booked_by_webhook(_cancellable())
+    _write(rt, "date", "2027-01-06")
+    await rt.on_external(PAID.model_copy())
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(OFF)
+    _write(rt, "date", "2027-01-06")  # still stands, and is reused
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "book", "cancel"] and "Booked for Asha." in said
+
+
+async def test_script_of_a_cancelling_step_that_skips_the_rebooking() -> None:
+    requires = "    requires: [name, date]\n"
+    yaml = _swap(_cancellable(), requires, requires + "    when: slots.again\n")
+    yaml = _swap(
+        yaml, "slots:\n", "slots:\n          again: {type: bool, gate: soft}\n"
+    )
+    undo = "      - {id: undo, on_enter: [cancel, create_booking], "
+    undo += "say_verbatim: 'It is cancelled.'}\n      - id: close\n"
+    yaml = _swap(yaml, "      - id: close\n", undo)
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    _write(rt, "again", True)
+    await rt.on_external(PAID)
+    _write(rt, "again", False)
+    await rt.redirect("b.undo", "cancel it")
+    assert http.sent == ["book", "cancel"] and not script_untrue(rt._pb, rt.state)
+
+
+async def test_a_step_left_still_cancels_after_the_webhook_that_books() -> None:
+    """Sent before that booking was logged, the cancellation was lost on it."""
+
+    async def wait() -> None:
+        await anyio.sleep(0.04)
+
+    async def slow() -> None:
+        await anyio.sleep(0.12)
+
+    sms = "  - {id: sms, method: POST, url: 'https://api.test/sms'}\n"
+    yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK + sms)
+    move = "      - {id: move, on_enter: [look, cancel, create_booking]}\n"
+    yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
+    booking = "{id: book, steps: [{tool: create_booking}"
+    yaml = _swap(yaml, booking, booking + ", {tool: sms}")
+    rt, http = _rt(yaml, http=During(look=wait, sms=slow))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.on_external, PAID)
+            await anyio.sleep(0.02)
+            tg.start_soon(rt.redirect, "b.move", "move it")
+            await anyio.sleep(0.01)
+            tg.start_soon(rt.redirect, "b.collect", "wait")
+    assert http.sent == ["book", "sms", "look", "cancel"] and not rt.state.sent
