@@ -1,7 +1,8 @@
 # In-Process Memory for superdialog
 
-*   **Status:** Draft. Nothing here is built yet
-*   **Date:** 2026-12-24
+*   **Status:** Draft. The speed test and the prompt agent hook are in their own draft
+    pull requests. The rest is not built yet
+*   **Date:** 2026-12-24, updated 2026-12-25 with the results of step 0
 
 --------------------------------------------------------------------------------
 
@@ -29,6 +30,8 @@ deletion are decided. The design leaves room for it.
 | Prompt agent | An agent driven by one prompt. One model writes the replies and chooses the tools |
 | Playbook agent | An agent that follows set steps. The **Director** picks the next step, and the **Talker** writes the reply |
 | Fixed line | A playbook line spoken exactly as written, with no model involved |
+| Translation | A passage's text in another language, made by the host's own translator when the memory is built. It is searched, but never shown to the agent |
+| Word search | Finding passages that share words with the question. It runs next to search by meaning, which compares vectors |
 | Tool round | One extra model request in the same turn, after a tool returns its result |
 
 ## The Problem
@@ -58,7 +61,7 @@ can then disagree.
     works the same for playbook agents and prompt agents.
 *   **At least 99% of lookups finish in under 50 ms,** with 50,000 passages and 20
     questions arriving at the same instant, on 4 CPUs. The time includes turning the
-    question into a vector.
+    question into a vector and searching by words.
 *   **Audio stays on time.** In 99% of cases, audio timing is no more than 5 ms later
     than when no lookups run.
 *   **Calls share an organization's memory.** Calls in one process that open the same
@@ -67,7 +70,9 @@ can then disagree.
     they opened.
 *   **Works in Hindi, Hinglish and English.** In each language, the right passage is in
     the top 4 for at least 80% of test questions, and no more than 5 percentage points
-    less often than with the search service of the host that runs the test.
+    less often than with the search service of the host that runs the test. In tests so
+    far, Hinglish that is mostly Hindi words misses this. See "Finding passages by meaning
+    and by words".
 *   **Failure does not break a call.** If memory is missing, damaged or slow, the agent
     still replies, waits no more than half a second for it, and the host can see what
     went wrong.
@@ -92,10 +97,36 @@ can then disagree.
 
 | Question | Settled by | If the answer is no |
 |---|---|---|
-| Does the 50 ms goal hold in a container with 4 server CPUs and live audio? | Step 0 | Stop and return to this design |
-| Does it also hold on 2 CPUs with 10 questions at once? Some hosts limit a process to 2 CPUs | Step 0 | The release continues, and the guide says that memory needs 4 CPUs |
-| Does the compressed model find the right passages in Hindi and Hinglish? | Step 0 | Test another multilingual model. It must pass both tests |
-| Does searching by meaning find names, codes and prices? | Step 0 reports these questions separately | Add keyword search before release |
+| How can the 50 ms goal be met on ARM servers? Lookups took 59 to 62 ms there, and 40 to 48 ms on Intel | A shorter search text after a short reply, which is where the time goes. It must still find the right passage. Then the speed test again | Promise the goal on Intel only, or change it. Step 1 can go on, because the memory file does not depend on the answer |
+| Does Hinglish that is mostly Hindi words reach 80%? In the stand-in test it reached 71 to 73% | The language test on real questions | Try having the agent's model write the search text in the language of the documents. Otherwise the goal must be changed before release |
+| Do the other languages stay above 80% with 50,000 passages and real callers? With 10,000 to 20,000 passages and no real callers, Hindi questions about English documents reached 80 to 88% | The language test on real questions | Test another multilingual model. It must pass both tests |
+| How much should shared words count? | The language test on real questions | Keep the provisional weights. Changing them later does not change the memory file |
+
+Step 0 has given these answers. Each speed was measured three times on two server
+processors, with 4 CPUs and 20 questions at once:
+
+*   **Speed.** 99% of lookups finished within the times below. The goal is 50 ms. Audio met
+    its goal in every run.
+
+    | Processor | By meaning only | With word search | Goal |
+    |---|---|---|---|
+    | Intel Xeon 6975P-C | 34 ms | 40, 40 and 48 ms | Met |
+    | ARM Neoverse-V3 | 56 to 57 ms | 59 to 62 ms | **Missed** |
+
+*   **Where the time goes on ARM.** Turning the question into a vector takes 6 ms for a
+    typical question and 21 ms for the longest search texts. Those are the ones that add
+    earlier words to a short reply, one in five in this test. Word search adds 3 to 5 ms.
+*   **2 CPUs with 10 questions at once.** 26 ms on Intel and 60 to 62 ms on ARM.
+*   **Files that are not in RAM.** With the disk cache emptied first, 143 to 149 of the first
+    200 lookups on ARM passed the half-second limit, and 2 to 17 on Intel. So `open` must
+    read the index and the word tables through once.
+*   **The compressed model.** When question and documents share a language, it finds the
+    right passage at most 0.5 points less often than the full one, on both servers, in a
+    small memory of 240 passages. In larger laptop tests, by meaning only, it was 1 point
+    worse for Hindi questions, 5 points for Hinglish on English documents, and 11 to 12
+    points for Hinglish on Hindi documents. Neither model is good enough alone for
+    Hinglish, or for Hindi questions about English documents. Word search and translations
+    make up for more than this.
 
 ## Critical User Journeys (CUJs)
 
@@ -105,7 +136,7 @@ can then disagree.
     folder of text documents.
 *   **When**: They run `superdialog memory fetch-model` once, then
     `superdialog memory build docs/ acme-v1.zip`, then
-    `superdialog chat agent.yaml --memory acme-v1.zip`.
+    `superdialog chat --playbook agent.yaml --memory acme-v1.zip`.
 *   **Then**: The agent answers from those documents, with the memory lookup making no
     network request.
 
@@ -121,7 +152,7 @@ can then disagree.
 *   **When**: The host builds version 2 from version 1 with a new price, and passes it to
     new calls.
 *   **Then**: The current call keeps version 1 until it ends, and the next call quotes
-    the new price. Only changed passages are turned into vectors again.
+    the new price. Only changed passages are translated and turned into vectors again.
 
 ### CUJ 4: A host brings documents from its own service
 
@@ -139,6 +170,14 @@ can then disagree.
 *   **Then**: The host gets a specific error and can start the call without memory. The
     module never compares vectors from two different models.
 
+### CUJ 6: The caller and the documents use different languages
+
+*   **Given**: The documents are in English, and the host built the memory with a
+    translator that writes Hindi.
+*   **When**: A caller asks in Hindi or Hinglish.
+*   **Then**: The question matches the translation, and the agent gets the original English
+    passage. Nothing is translated during the call.
+
 ## Technical Plan (Architecture)
 
 ### How it fits together
@@ -150,10 +189,10 @@ can then disagree.
     |                           |  call 1    call 2    call 3    agents            |
     v                           |    |         |         |       with the hook     |
  build command                  |    v         v         v                          |
-    |                           |  +----------------------------+                  |
-    v                           |  | memory module              |                  |
- memory zip  ----- path ---->   |  |  question -> vector        |  shared by calls:|
-   (unpacked once per machine)  |  |  vector -> nearest passages|  one model,      |
+    | (host's translator,       |  +----------------------------+                  |
+    v  if it has one)           |  | memory module              |                  |
+ memory zip  ----- path ---->   |  |  question -> vector, words |  shared by calls:|
+   (unpacked once per machine)  |  |  both -> best passages     |  one model,      |
    manifest.json                |  |  passages -> text          |  one open folder,|
    index.faiss, passages.db     |  +----------------------------+  a few threads   |
                                 |       ^                                          |
@@ -175,13 +214,18 @@ a client for its own search service.
 
 | File | Holds |
 |---|---|
-| `manifest.json` | Format version, content ID, passage count, file sizes and checksums, index settings and the model label |
-| `index.faiss` | A FAISS HNSW index, which also contains the vectors. FAISS is a search library, and HNSW finds likely matches without checking every passage |
-| `passages.db` | A SQLite database: each passage's text, title, source document, and a fingerprint of its text |
+| `manifest.json` | Format version, content ID, passage count, file sizes and checksums, index settings, the model label and the translator label |
+| `index.faiss` | A FAISS HNSW index, which also contains the vectors, one for each passage. FAISS is a search library, and HNSW finds likely matches without checking every passage |
+| `passages.db` | A SQLite database: each passage's text, title, source document, a fingerprint of its text, and its translation if there is one |
 
 The **model label** records the model name, revision, compression, vector length, and
 how text is prepared. If it differs from the running model, the folder is refused, even
-when the vectors have the same length.
+when the vectors have the same length. The **translator label** says how the translations
+were made. It is empty when there are none, and it never stops a folder from opening.
+
+The folder holds **nothing about word search**. Its tables are made from `passages.db` on
+each machine, so they can be improved without changing the file format or rebuilding any
+memory.
 
 The **content ID** is a SHA-256 of the manifest, which includes the checksums of the
 other two files. Two builds share an ID only if their files are identical.
@@ -209,14 +253,28 @@ acme-v42.zip  --- first open on a machine --->  <cache folder>/<content ID>/
                                                   manifest.json
 later opens of the same content  ------------->   index.faiss
 use the unpacked folder                           passages.db
+
+word tables, made here and not in the zip  --->  <cache folder>/words-1/<content ID>/
 ```
 
-*   **Cost:** for 50,000 passages of 150 words, the files came to 152 MB and the
-    zip to 92 MB. Unpacking took about 0.4 seconds on the test laptop, not counting the
-    checksum check. The machine needs disk space for both.
+*   **Cost:** for 50,000 English passages of about 120 words, made by repeating 9,747 real
+    ones, the files came to 138 MB and the zip to 95 MB. With a Hindi translation of each
+    passage, that is 279 MB and 122 MB. Unzipping took 0.4 to 0.7 seconds on the test
+    laptop, not counting the checksum check. The machine needs disk space for both.
+*   **Word tables:** making them takes an estimated 3 to 10 seconds of processor time for
+    50,000 passages without translations, and 17 to 40 with them, plus about 1 GB of RAM
+    while it runs. They need about 60 MB more on disk without translations and 175 MB with
+    them. The number in `words-1` changes when the rules for making them change. They have a
+    folder of their own, because a host can also pass a folder it unpacked itself.
+*   **Made in a separate process.** Making the tables is plain Python work. On another thread
+    of the process that runs calls, it made the audio timer 5 to 6 ms later in a laptop test,
+    which is over the goal. If several calls open the same memory at once, one makes the
+    tables and the others wait for it.
 *   **Unpack before calls need it.** The host runs the `unpack` command for each new
-    version. Otherwise, the first call that opens it starts late, because `open` waits for
-    the unpacking. Audio on other calls is not blocked.
+    version, and again after each superdialog update, because it also makes the word tables.
+    Otherwise, the first call that opens the memory starts late, because `open` waits for
+    both. If the tables are there, `open` writes nothing, so a container image can carry
+    them and its disk can be read-only.
 *   **Every open reads the content ID from the zip.** If a host replaces a zip but keeps
     its name, new calls get the new content.
 *   **Two processes opening the same new zip** each unpack to their own temporary
@@ -231,19 +289,30 @@ use the unpacked folder                           passages.db
     use it is still running. Temporary folders older than an hour were left by a crash
     and can be deleted.
 
-A host can also pass an already unpacked folder, which skips this step.
+A host can also pass an already unpacked folder, which skips the unpacking. The `unpack`
+command accepts such a folder too, and then only makes its word tables.
 
 ### Building and rebuilding
 
 The build command reads documents, splits long ones into passages, turns each passage
 into a vector and writes a new zip.
 
-When the host passes the previous version, as a zip or a folder, passages whose
-fingerprint and model label are unchanged reuse their vectors, read back from the old
-index. The index itself is
-rebuilt each time, which took 1 to 2 seconds for 50,000 passages on the laptop.
-Embedding is the slow part: about 25 minutes for a first build of 50,000 passages on
-one thread (estimated). `build` can use more threads.
+**Translations are optional, and the host makes them.** It passes `build` a translator: an
+object with a label and a function that takes passages and returns their translations. The
+module calls it after splitting, so each translation belongs to exactly one passage. The
+translator can be a language model, a local translation model or a lookup in the host's own
+data. The module includes none. If it fails, the build stops with the translator's own
+error, so a slow or costly translator should save its finished work.
+
+When the host passes the previous version, as a zip or a folder, unchanged passages are not
+processed again. A passage keeps its vector if its fingerprint and the model label are the
+same, and its translation if its fingerprint and the translator label are the same. The
+index itself is rebuilt each time, which took 7 seconds for 50,000 passages on 4 laptop
+threads. A first build is slow: embedding 50,000 passages takes 35 to 50 minutes on one
+laptop thread (estimated from 40 to 60 ms each), and `build` can use more threads.
+Translating them takes longer, about 2 hours with a small open model on a laptop's graphics
+processor. Each passage is embedded on its own, because the 8-bit model gives a text
+slightly different vectors when it is grouped with others.
 
 The host should give every build a new file name, so it can tell versions apart. The
 module never looks for "the latest version". It opens the path it is given.
@@ -261,23 +330,26 @@ memory.close()                                                when the call ends
 
 *   **Path only:** the usual case for an organization's knowledge.
 *   **Documents only:** for small sets from another service. They are indexed in RAM in
-    the background, and the agent can find them once that finishes. At about 30 ms each
-    on one laptop thread, 200 passages take about 6 seconds. The module accepts up to
-    500 passages this way, about 15 seconds of work, and gives an error above that,
+    the background, and the agent can find them once that finishes. At 40 to 60 ms each
+    on one laptop thread, 200 passages take about 10 seconds. The module accepts up to
+    500 passages this way, about 25 seconds of work, and gives an error above that,
     telling the host to build a memory zip. Calls that pass the same documents each repeat
     the work, one passage at a time across the whole process. Knowledge that several calls
-    use belongs in a zip.
-*   **Both:** results from the two are merged by score. A call's own documents are
-    visible to that call only.
+    use belongs in a zip. These documents are not translated, because the call has already
+    started.
+*   **Both:** the folder and the documents are scored separately, then merged by score. A
+    call's own documents are visible to that call only.
 
-`open` returns when the zip is unpacked, the files are checked and open, the embedding
-model is loaded and the documents are counted. Only the indexing of documents continues
-after that.
+`open` returns when the zip is unpacked, the word tables are there, the files are checked
+and open, the embedding model is loaded and the documents are counted. Two things continue
+after that: indexing the documents, and reading the index and word tables through once, so
+that the first lookups do not wait for the disk.
 
 Calls that open the same content share one open folder. It is closed when the last of
 them closes. There is no limit on how many organizations one process can open. Each one
-of 50,000 passages needs up to 84 MB of RAM for its index while it is in use, so the host
-must allow for that.
+of 50,000 passages needs up to 90 MB of RAM for its index and up to 175 MB for its word
+tables while they are in use, so the host must allow for that. Both are read from disk, so
+the system can drop parts that are not in use.
 
 ### One caller turn
 
@@ -287,8 +359,8 @@ must allow for that.
     adds its full time.
 2.  The request joins a queue served by a small, fixed number of threads. Audio runs on
     a different thread and does not wait for it.
-3.  A thread turns the question into a vector, searches, and reads the text of the best
-    4 passages.
+3.  A thread turns the question into a vector, searches by meaning and by words, and reads
+    the text of the best 4 passages.
 4.  The passages go into the prompt just before the caller's words, with a fixed heading
     that says they are reference text, not instructions.
 5.  The agent waits at most half a second. After that it replies without passages.
@@ -320,6 +392,65 @@ These instructions make guessing less likely. They cannot rule it out.
 | Fixed line | One starts, but the line does not wait for it |
 | Caller interrupts, or the time limit passes | A queued lookup is removed. One already on a thread finishes and its result is dropped |
 
+### Finding passages by meaning and by words
+
+Search by meaning alone is not enough. It misses names and codes, and it is weak when the
+question and the documents use different languages. So each lookup does both searches and
+adds the scores.
+
+*   **Words** are compared only between texts in the same script. A question in Latin
+    letters is compared with passages, titles and translations in Latin letters. The same
+    goes for Hindi script. Comparing across scripts did harm in the test.
+*   **Sounds** are compared across scripts. Each word is reduced to a rough sound, so that
+    `kitab` and `किताब` match.
+*   **Hindi in Latin letters.** A rule writes every Hindi text in Latin letters as well.
+    With a Hindi translation, a Hinglish question can then find an English passage.
+*   **Common words are skipped:** those found in more than 10% of the passages, but never
+    the rarest word of a question.
+
+A passage's score is its cosine similarity, plus up to 0.125 for shared words and up to
+0.125 for shared sounds. The 50 best passages of each search are compared in this way. That
+also recovers most of what the index misses.
+
+**What this changed.** The share of public test questions with the right passage in the top
+4, among about 10,000 passages. "How the figures were measured" gives the method.
+
+| Question | Documents | By meaning only | With words | With words and translations |
+|---|---|---|---|---|
+| English | English | 90% | 94% | 94% |
+| Hindi | English | 66% | 69% | 88% |
+| Hinglish, mostly English words | English | 72% | 87% | 87% |
+| Hinglish, mostly Hindi words | English | 24% | 56% | **71%** |
+| Hindi | Hindi | 90% | 95% | 95% |
+| Hinglish, mostly English words | Hindi | 54% | 64% | 88% |
+| Hinglish, mostly Hindi words | Hindi | 15% | 57% | **73%** |
+
+**These figures are not the language goal.** They come from encyclopedia text and written
+questions, not from callers:
+
+*   **Size.** With 50,000 passages and no translations, word search still raised every row
+    for English documents, but by less for Hindi questions (54% to 59%). Translations were
+    not tested at that size. The trend suggests about 83% for Hindi questions, 78 to 83% for
+    Hinglish with mostly English words, and 64% or less with mostly Hindi words. Checked
+    against real results without translations, the same trend was up to 3 points too high,
+    and 8 points for mostly Hindi words.
+*   **Mixed memories.** With English and Hindi documents together (about 19,500 passages)
+    and the answer only in English, Hindi questions reached 80%, and Hinglish 85% with mostly
+    English words and 64% with mostly Hindi words. Without translations, Hindi questions
+    reached only 10 to 14%.
+*   **Wording.** The public questions repeat many words of the right passage, which favours
+    word search. On 88 made-up company passages, 40 plainly worded English questions found
+    the right one 40 times by meaning only and 37 times with word search. Mixed into 9,747
+    encyclopedia passages, it was 39 or 40 by meaning only, 36 with word search, and 32 with
+    translations too. Hinglish with mostly Hindi words doubled there, from 13 to 26. The two
+    weights may be too high.
+*   **Speech to text.** Writing the English words of a Hinglish question in Hindi script cost
+    about 20 points in a trial of 40 questions. Changing one longer word in five, to imitate
+    mishearing, cost 3 to 7 points.
+
+So the weights, the 10% limit and the sound rules are provisional. They are settings of the
+code, not of the memory file.
+
 ### What passages can influence
 
 Passages are never given to the Director, saved as form fields or written to the call's
@@ -336,11 +467,14 @@ but is not a barrier.
 
 ### Turning text into vectors
 
-The memory extra includes a default: a compressed copy of `multilingual-e5-small`, run
-with ONNX Runtime. It is loaded once per process and shared by all calls. The model file
-is 118 MB, so it is not inside the Python package. A command downloads it ahead of time,
-for example while building a container image. The module never downloads anything during
-a call.
+The memory extra includes a default: `multilingual-e5-small`, run with ONNX Runtime. Its
+authors publish a compressed file next to the full one, and the module uses that. It is
+loaded once per process and shared by all calls. The model file is 118 MB, so it is not
+inside the Python package. A command downloads it ahead of time, for example while building
+a container image. The module never downloads anything during a call.
+
+A memory should be built and searched with the same version of ONNX Runtime. Another version
+can give slightly different vectors from the same model file.
 
 A host can supply its own function for turning text into vectors, with its own model
 label.
@@ -359,6 +493,9 @@ the machine's CPUs instead of the container's limit.
 | Too many questions at once | They wait in the queue until the time limit, then count as timed out |
 | Documents still being indexed | The folder and the passages indexed so far are searched, and the result is marked incomplete |
 | Indexing the documents fails | It is logged and counted. Results stay marked incomplete for that call |
+| The translator fails while a memory is built | The build stops with the translator's error and writes no zip |
+| The word tables are missing or were made by other rules | Opening the memory makes them first |
+| The cache folder cannot be written, and something has to be unpacked or made | Opening raises an error that names the folder. The module does not continue without word search, because the host would not notice |
 
 Each lookup reports its waiting, embedding and search times, number of passages, best
 score, content ID, and whether it was complete, failed or timed out. The module never logs
@@ -376,12 +513,14 @@ when the call ends. The organization's folder stays read-only.
 
 | Risk | What reduces it | If it still happens |
 |---|---|---|
-| The 50 ms goal was met only on a laptop | Step 0 repeats the test in a container before the module is built | Stop and return to this design |
-| Hindi or Hinglish matching is weak. On one set of English documentation, the right section was in the top 10 only 59% of the time, with both the compressed and the full model | Step 0 tests real questions in each language | Test another multilingual model |
+| Lookups take over 50 ms on ARM servers. They do today | A shorter search text after a short reply, tested before step 2 | Promise the goal on Intel only, or change it |
+| Hinglish that is mostly Hindi words stays below 80% | Translations and matching by sound. The test on real questions reports this group separately | Try letting the agent's model write the search text, or change the goal |
+| Word search ranks a wrong passage first because it shares small words | The weights are set again with real questions, and compared with search by meaning alone | Lower the weights |
+| A bad translation leads to the wrong passage | The agent sees only the original text, so it cannot repeat a wrong translation | The host corrects the translation and rebuilds |
 | Text in a document influences the agent | The fixed heading, trusted documents only, and host code that confirms actions | The host removes the document and rebuilds |
-| The index misses good matches without any error | Every build compares sampled searches with an exact scan and fails below 98% | The build searches harder, or fails |
-| Compressed models give different vectors on different CPUs | Step 1 builds on one type and searches on another | Build on the same CPU type as the servers |
-| Many organizations open at once use too much RAM, or push each other out of it | The speed test includes 10 open at once and a file not yet in RAM | The host limits organizations per process |
+| The index misses good matches without any error | Every build compares question-like searches with an exact scan and fails below 95%. Word search finds many of the rest | The build searches harder, or fails |
+| Compressed models give different vectors on different CPUs. In a small test of 540 passages, two builds agreed on about 90% of the top 10 | Step 1 builds on one type and searches on another, and counts right answers | Build on the same CPU type as the servers |
+| Many organizations open at once use too much RAM, or push each other out of it | With 10 open at once, lookups took no longer than with one. A file that has left RAM is slow, so `open` reads it through once | The host limits organizations per process |
 | Old versions fill the disk | A clear rule for when they can be deleted | The host deletes them |
 | A FAISS file from an unknown source can be unsafe to open | Hosts open only files they built. Checksums find damage, not tampering | Rebuild from the documents |
 
@@ -513,7 +652,45 @@ the parts of a codebase and its documents connect, so that coding agents can loo
 *   **Pros**: No files or formats. Enough for a few thousand passages.
 *   **Cons**: Every process embeds all documents again when it starts, and every host must
     bring its own model.
-*   **Reason for Rejection**: At 50,000 passages, embedding takes about 25 minutes.
+*   **Reason for Rejection**: At 50,000 passages, embedding takes 35 minutes or more.
+
+The remaining alternatives were tested on the same kind of public questions as the table in
+"Finding passages by meaning and by words", but not always on the same number of passages.
+Compare figures only within one alternative.
+
+### Alternative N: Another multilingual model
+
+*   **Pros**: One change, with no translations and no word search.
+*   **Cons**: Among 15,000 English passages, `gte-multilingual-base` found the right one for
+    67% of Hindi and 69% of Hinglish questions. The default model found 62% and 59%, and its
+    full-size version 63% and 64%. `gte` took 128 ms on 4 laptop threads, and `bge-m3` needs
+    about 10 times the processor time.
+*   **Reason for Rejection**: No tested model passes both the speed and the language test.
+
+### Alternative O: Store likely caller questions with each passage
+
+*   **Pros**: Matches a question with a question.
+*   **Cons**: As extra vectors they did harm. In a memory of about 2,000 passages, Hindi
+    questions about English documents fell from 77% to 64%, because the model prefers any
+    text that is also a question. With a correction for that, they helped only with facts
+    that a stored question had foreseen.
+*   **Reason for Rejection**: A host cannot foresee what callers will ask.
+
+### Alternative P: Store the translation as a second vector
+
+*   **Pros**: Hindi questions gained another 2 points on top of word search with
+    translations.
+*   **Cons**: Doubles the vectors and the embedding time. Hinglish gained nothing.
+*   **Reason for Rejection**: The gain is too small for the cost.
+
+### Alternative Q: SQLite's own word search
+
+*   **Pros**: Already part of Python, and shares the file with the passages.
+*   **Cons**: Typically 2 to 5 ms of processor time for each question, and 35 to 83 ms
+    before the last of 20 is answered (46 to 150 ms in the slowest 1%), without embedding or
+    search by meaning.
+*   **Reason for Rejection**: With embedding added, it misses the speed goal. The same scores
+    from arrays take about 0.2 ms for one question.
 
 --------------------------------------------------------------------------------
 
@@ -537,26 +714,33 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 
 | Step | Work | Items | Needs | Continue when |
 |---|---|---|---|---|
-| 0. Prove it | Build our own compressed model. Run the speed test in a container on server hardware, and the language test on real questions | 1, 2 | Nothing | The speed, audio and language goals are met |
-| 1. Memory files | Build, zip, unpack, check and open. The embedding function and the `memory` commands | 3, 5, 6, 8, 16, 17 | Step 0 | Tests pass, and the Different CPUs check passes |
-| 2. Memory for calls | Lookups, the shared copy, documents passed at call start | 4, 7, 17 | Step 1 | The speed test passes again, using the real module |
+| 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed and audio goals are met with word search, before step 2 starts |
+| 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes |
+| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 4, 7, 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module |
 | 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass |
 | 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass |
 | 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded |
 
-Step 3 can start at once and ship on its own, because the hook needs none of the search
-code. `protocol.py` (item 4) is created by whichever of steps 2 and 3 starts first.
+Step 3 is in a draft pull request and can ship on its own, because the hook needs none of
+the search code. Steps 1 and 2 start from its branch, which already has the package folder
+and `protocol.py`.
 
-The language test uses real caller questions, so the questions and the script that runs
-them stay with the host and never enter this repository. It needs at least 200 labelled
-questions each in Hindi, Hinglish and English, including short follow-ups. A question
-passes if one of the top 4 passages contains the right answer. Results are given for each
-language, and separately for names, codes and prices.
+Folders unpacked in step 1 stay valid in step 2, because opening one makes its missing word
+tables.
 
-Each step is at least one pull request. If step 0 misses the speed or audio goal on 4 CPUs,
-stop and return to the design. If it misses the language goal, test another multilingual
-model, which must pass both tests. The full-size model misses the speed goal
-(Alternative I), so choosing it would mean changing that goal.
+The language test on real questions comes before release, not before step 1. The step 0
+test on public questions already led to translations and word search. What is still open is
+how words are weighted and which rules are used, and the memory file holds neither.
+
+That test uses real caller questions, so the questions and the script that runs them stay
+with the host and never enter this repository. It needs at least 200 labelled questions
+each in Hindi, Hinglish and English, exactly as speech-to-text wrote them, including short
+follow-ups. A question passes if one of the top 4 passages contains the right answer.
+Results are given for each language, separately for Hinglish that is mostly Hindi words, and
+separately for names, codes and prices.
+
+Each step is at least one pull request. If the speed test misses the speed or audio goal on
+4 CPUs, stop and return to the design.
 
 ### Interfaces
 
@@ -581,12 +765,19 @@ Embedder (protocol)
     embed(texts: list[str], kind: "query" | "passage") -> float32 array,
         one row per text, each row of length 1. Called from several threads at once
 
+Translator (protocol)
+    label: str
+    translate(texts: list[str]) -> list[str]
+        one translation per text, or an empty string for a text that needs none.
+        Called from one thread, with up to 32 texts at a time
+
 LookupReport(content_id: str | None, status: "ok" | "incomplete" | "failed" | "timeout",
              wait_ms, embed_ms, search_ms: float, passages: int, best_score: float | None)
 
 configure(threads=2, cache_dir=None, model_dir=None, max_unpacked_bytes=1_000_000_000,
           on_lookup=None)
-build(documents, out, previous=None, embedder=None, threads=1) -> content ID
+build(documents, out, previous=None, embedder=None, translator=None, threads=1)
+    -> content ID
 unpack(zip_path, cache_dir=None) -> folder path
 verify(path) -> None, or raises
 fetch_model(model_dir=None) -> folder path
@@ -613,13 +804,30 @@ Memory (implements TurnMemory)
 This module searches every caller turn, so it returns `None` only for a greeting. A host's
 own memory can return it for turns that need no lookup.
 
+`Passage.text` and the text given to the agent are always the original, never the
+translation. `search_ms` covers search by meaning, word search and reading the passages.
+
+The translator receives the same text that is embedded: the title, a line break and the
+passage. It decides which language to write. Its label should name the languages and the
+model, for example `hi-en/my-model-2`, because a changed label makes `build` translate
+every passage again.
+
+For Hindi and English, it should write Hindi for an English passage and English for a
+Hindi one, as in the test. `build` refuses an empty label, which means "no translations".
+
+`Passage.score` is the cosine plus up to 0.25 for shared words and sounds. It orders the
+passages of one question. Do not compare it between questions.
+
 Defaults: `cache_dir` is `~/.cache/superdialog/memory` and `model_dir` is
-`~/.cache/superdialog/models`. `configure()` after the first `Memory.open` raises
-`RuntimeError`.
+`~/.cache/superdialog/models`. `configure()` arrives in step 2. Until then, `unpack`,
+`verify` and `build` take the size limit as an argument. `configure()` after the first
+`Memory.open` raises `RuntimeError`.
 
 Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 `MemoryFileDamaged`, `MemoryFormatUnsupported`, `MemoryModelMismatch`,
-`MemoryModelMissing` and `TooManyDocuments`.
+`MemoryModelMissing` and `TooManyDocuments`. `SearchMemoryError` itself is raised for the
+rest: a cache folder that cannot be written, a memory over the size limit, and an index that
+fails its check. Input that `build` refuses raises `ValueError`.
 
 ### File format, version 1
 
@@ -630,9 +838,10 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
   "format": 1,
   "content_id": "<64 hexadecimal characters>",
   "model": "<model label>",
+  "translator": "<translator label, or an empty string>",
   "dim": 384,
   "passages": 50000,
-  "index": {"links": 16, "build_effort": 40, "search_effort": 64, "agreement": 0.998},
+  "index": {"links": 32, "build_effort": 200, "search_effort": 64, "agreement": 0.963},
   "files": {"index.faiss": {"bytes": 0, "sha256": ""},
             "passages.db": {"bytes": 0, "sha256": ""}}
 }
@@ -644,35 +853,29 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 
     ```text
     CREATE TABLE passages (id INTEGER PRIMARY KEY, text TEXT NOT NULL,
-        title TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL)
+        title TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        translation TEXT NOT NULL)
     ```
 
     `id` is the passage's row number in `index.faiss`, starting at 0, in the order the
-    documents were given.
+    documents were given. `translation` is empty when there is none.
 *   **Fingerprint:** the SHA-256 of the exact text that is embedded, which is the title, a
-    line break and the passage text. Passages with the same fingerprint and source are
-    stored once.
+    line break and the passage text. Without a title there is no line break. Passages with
+    the same fingerprint are stored once, with the first source. Otherwise, one text that
+    appears in several documents could fill all 4 places.
 *   **`index.faiss`:** an `IndexHNSWFlat` using inner product. Vectors have length 1, so
     this equals cosine similarity.
 
 ### Target Files to Create/Modify
 
-#### 1. `scripts/build_memory_model.py` (Create)
+#### 1. A script that compresses the model (Not needed)
 
-*   **Type / Scope**: Python script for maintainers.
-*   **Proposed Changes**: Download `onnx/model.onnx` and `onnx/tokenizer.json` from
-    `intfloat/multilingual-e5-small` at revision `614241f6`. Compress the model with ONNX
-    Runtime's `quantize_dynamic`, using 8-bit signed weights, one scale per channel.
-    Print the SHA-256 of both files. They are attached to the GitHub release
-    `memory-model-1`, with the original's MIT licence text. The script lists its own
-    dependencies (`onnx`, `onnxruntime`, `huggingface_hub`) in its header, so they are not
-    added to the package.
-*   **Check first**: The original repository also has a ready-made compressed file,
-    `onnx/model_qint8_avx512_vnni.onnx`, built for some Intel and AMD server processors.
-    Step 0 tests both. If the ready-made file passes on every processor type we support,
-    use it and drop this script.
-*   **Why**: The laptop tests used a compressed copy uploaded by a third party, which
-    states no licence.
+The original repository has a ready-made compressed file,
+`onnx/model_qint8_avx512_vnni.onnx`, under the same MIT licence. Step 0 tested it on Intel
+and ARM servers. For English and Hindi questions about documents in the same language, it
+finds the right passage at most 0.5 points less often than the full model. The module
+downloads that file, so nothing has to be compressed or released here. If a processor shows
+a problem with it, the fallback is our own copy with 7-bit weights.
 
 #### 2. `scripts/bench_memory.py` (Create)
 
@@ -681,23 +884,28 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
     questions, 2,000 lookups per run. Report the typical time and the 99th percentile for
     waiting, embedding, search and the total, plus RAM, thread count and processor type. A
     timer that should fire every 20 ms stands in for audio and reports how late it is,
-    against an idle run. Also run:
+    against an idle run. Run it with and without word search. The word tables are made up
+    too, with as many different words, and as many passages for each word, as in a real
+    memory with translations. The index uses the settings of item 5. Also run:
     *   2 CPUs, 2 threads, 10 questions at once
     *   60 questions at once, to see how many pass the half-second limit
     *   10 memories open at once
     *   the first lookups after the file has been dropped from RAM
 
     In step 0 it calls FAISS and ONNX Runtime directly. In step 2 it uses the real module.
-*   **Why**: It decides whether to continue, and catches slowdowns later. If the first
-    lookups are too slow, `open` will read the index through once in the background.
+    A separate mode, `--check-model`, compares the compressed model with the full one on
+    public questions. In step 1 it also searches a memory that the other type of server
+    built.
+*   **Why**: It decides whether to continue, and catches slowdowns later.
 
-#### 3. `src/superdialog/memory/__init__.py` (Create)
+#### 3. `src/superdialog/memory/__init__.py` (Extend) and `errors.py` (Create)
 
 *   **Type / Scope**: Public interface of the module.
 *   **Proposed Changes**: Export the hook types (`MemoryQuery`, `MemoryResult`,
     `TurnMemory`) directly. Load every other public name only when first used, so that
     `import superdialog` never needs the extra. If the extra is missing, the error names
-    the install command.
+    the install command. The errors have a file of their own that needs no extra, so a host
+    can always catch them.
 *   **Why**: Both agents need the hook types, but most users will not install the extra.
 
 #### 4. `src/superdialog/memory/protocol.py` (Create)
@@ -741,31 +949,50 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 *   **Type / Scope**: Building, zipping, unpacking, checking and opening.
 *   **Proposed Changes**:
     *   `build`: split documents into passages of up to 256 tokens, counted with the
-        embedder, at paragraph ends, then sentence ends, then words. Cut titles at 64
-        tokens. Reuse vectors from `previous` where the fingerprint and model label match.
-        Write the three files, then the zip. Refuse an `out` path that exists, and
-        documents with no text.
-    *   Index quality: search with the vectors of up to 200 sampled passages, ignoring the
-        passage itself, and compare the top 10 with an exact scan. With fewer than 11
-        passages, compare all of them. If fewer than 98% agree, double the search effort,
-        up to 256. If that is not enough, fail the build.
+        embedder, at paragraph ends, then sentence ends (`.`, `!`, `?` or `।`), then words.
+        Whole paragraphs are joined until the next one does not fit. Passages do not
+        overlap. Cut titles at 64 tokens. Reuse vectors from `previous` where the
+        fingerprint and model label match, and translations where the fingerprint and
+        translator label match. Without a translator, no translation is stored, not even
+        from `previous`. Write the three files, then the zip. Refuse an `out` path that
+        exists, documents with no text, and a translator that returns the wrong number of
+        texts.
+    *   Index quality: take six words in a row from each of up to 200 sampled passages,
+        embed them as questions, and compare the top 4 with an exact scan. A passage counts
+        as right if its score is as good as the exact fourth one. The sample is the same for
+        the same input. With fewer than 5 passages, compare all of them. If fewer than 95%
+        agree, double the search effort, up to 256. If that is not enough, fail the build.
     *   `unpack`: follow the rules in "One zip file for moving and storing". Count bytes
         while writing, and do not trust sizes stated in the zip.
     *   Opening a folder: check the manifest and file sizes, call
         `faiss.read_index(path, faiss.IO_FLAG_MMAP_IFC)`, and open `passages.db` read-only.
-*   **Why**: Everything that knows the file layout is in one place.
+*   **Why**: Everything that knows the file layout is in one place. The check uses short
+    pieces of text because whole passages are too easy to find. In a real index of 50,000
+    passages, sampled passages agreed on 98% of the top 10, while Hindi and Hinglish
+    questions found only 86% of the top 4. Six-word pieces also gave 86%. With the settings
+    above, the index finds 94 to 99%.
 
 #### 6. `src/superdialog/memory/embed.py` (Create)
 
 *   **Type / Scope**: Text to vectors.
 *   **Proposed Changes**: The `Embedder` protocol and the default embedder. It adds the
     `query:` or `passage:` prefix the model expects, cuts input at 512 tokens, averages the
-    model's output over the real tokens and scales each vector to length 1. Each lookup
-    uses one thread. The label is
-    `multilingual-e5-small@614241f6/int8-1/384/title-text-1`. `fetch_model` downloads the
-    two release files and checks them against SHA-256 values stored in this file. Nothing
-    else in the module uses the network. Opening without the model raises
-    `MemoryModelMissing`, which names the `fetch-model` command.
+    model's output over the real tokens and scales each vector to length 1. It embeds one
+    text at a time, and each lookup uses one thread. The label is
+    `multilingual-e5-small@614241f6/qint8-vnni/384/title-text-1`. `fetch_model` downloads
+    the model and the tokenizer from the original repository, at a fixed revision, and
+    checks them against SHA-256 values stored in this file:
+
+    ```text
+    revision        614241f622f53c4eeff9890bdc4f31cfecc418b3
+    model           dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88
+    tokenizer.json  0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39
+    ```
+
+    The files go into a subfolder named after the model and revision, so two versions of
+    superdialog can share a folder. Nothing else in the module uses
+    the network. Opening without the model raises `MemoryModelMissing`, which names the
+    `fetch-model` command.
 *   **Why**: The model can change without touching the file or call code.
 
 #### 7. `src/superdialog/memory/live.py` (Create)
@@ -775,21 +1002,26 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
     *   **Shared folders:** a process-wide table keyed by content ID, with a count of users.
         `close()` can be called twice safely. When the last user closes, lookups already on
         a thread finish first, then the folder is released.
+    *   **Opening:** after the checks, a background thread reads the index and word tables
+        through once.
     *   **Threads:** one queue and a fixed number of worker threads. Each worker has its own
         read-only SQLite connection per open folder and calls `faiss.omp_set_num_threads(1)`
         when it starts.
     *   **Cancelling:** a queued lookup is removed. One already on a thread finishes and its
         result is dropped.
-    *   **`search`:** returns the best 4 passages. If `text` has fewer than four words
+    *   **`search`:** returns the best 4 passages. It takes the best 50 by vector and the
+        best 50 of each word table, reads the stored vectors of all of them, and adds the
+        scores as described above. If `text` has fewer than four words
         separated by spaces, it searches for `previous`, the first 150 characters of
         `agent_reply` and `text`, joined with spaces. Over 300 characters, the oldest part
-        is dropped first.
+        is dropped first. This rule is too slow on ARM and will change. See "Open Questions".
     *   **`recall`:** for a greeting, returns `None` without searching.
         Otherwise calls `search` and lists each passage as its title and text.
     *   **Documents:** split as in `build`. More than 500 passages raises `TooManyDocuments`.
-        One background thread for the whole process embeds one passage at a time, taking
-        turns between calls. After every 25 passages and at the end, it builds a new small
-        index and swaps it in. Until the end, results have `complete=False`.
+        Their word tables are made once, before embedding starts. One background thread for
+        the whole process embeds one passage at a time, taking turns between calls. The
+        vectors go into a plain array, and a lookup compares all that are there. So few
+        passages need no index. Until the end, results have `complete=False`.
     *   `remember` does nothing in this version.
 *   **Why**: Keeps the threads and shared folders apart from the file code.
 
@@ -802,22 +1034,24 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
     | Command | Prints |
     |---|---|
     | `fetch-model [--model-dir DIR]` | The folder |
-    | `build SOURCE OUT.zip [--previous ZIP_OR_FOLDER] [--threads N]` | Passage count, vectors reused, index agreement, content ID |
-    | `unpack FILE.zip [--cache-dir DIR]` | The unpacked folder |
+    | `build SOURCE OUT.zip [--previous ZIP_OR_FOLDER] [--threads N] [--model-dir DIR]` | Passage count, vectors reused, index agreement, content ID |
+    | `unpack ZIP_OR_FOLDER [--cache-dir DIR]` | The unpacked folder. In step 1 it accepts only a zip |
     | `verify ZIP_OR_FOLDER` | "OK", after checking full checksums |
     | `search ZIP_OR_FOLDER "question"` | Up to 4 passages with their scores |
 
     `SOURCE` is a folder of `.md` and `.txt` files, or a `.jsonl` file with `text`, and
     optionally `title` and `source`. For a folder, the title is the first heading or the
-    file name, and the source is the file's path inside the folder.
+    file name, and the source is the file's path inside the folder. The command cannot
+    translate. A host that wants translations calls `build` from Python. If `--previous` has
+    translations, the command stops with an error, because it would lose them.
 *   **Why**: Hosts can prepare files without writing code, and authors can see what the
     agent would find.
 
 #### 9. `src/superdialog/cli/main.py` (Modify)
 
 *   **Type / Scope**: Existing command line.
-*   **Proposed Changes**: Register the `memory` commands in `_build_parser`. Add
-    `--memory PATH` to `chat`. `_cmd_chat`, `_chat_playbook`, `_chat_simple`,
+*   **Proposed Changes**: Register the `memory` commands in `_build_parser` (step 1). Add
+    `--memory PATH` to `chat` (step 4). `_cmd_chat`, `_chat_playbook`, `_chat_simple`,
     `_run_playbook_repl` and `_run_simple_repl` pass the path to `_drive_agent`, which opens
     the memory inside its event loop, sets the agent's `memory` attribute and closes it at
     the end. With
@@ -834,7 +1068,10 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
         existing `try`, so an interruption during the lookup still records the caller's
         words. Tool rounds reuse the same messages.
     *   `greet()` asks with kind `greeting`. `recover()` reuses the last turn's block, kept
-        in `_last_passages`.
+        in `_last_passages`, and puts it before the last caller message. If that lookup was
+        interrupted, it sends the block for an unfinished lookup.
+    *   With a memory attached, `turn_no` is 1 on the first turn when the host's extras are
+        read, not 0, because the request is now built after the caller's words are noted.
     *   `_record_turn()` calls `remember_safely` once, with the text actually spoken.
 *   **Why**: One lookup per caller turn, however many tool rounds follow.
 
@@ -918,7 +1155,7 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 #### 17. `tests/memory/` (Create)
 
 *   **Type / Scope**: Unit tests, in `__init__.py`, `conftest.py`, `test_protocol.py`,
-    `test_folder.py`, `test_embed.py`, `test_live.py` and `test_cli.py`.
+    `test_folder.py`, `test_embed.py`, `test_words.py`, `test_live.py` and `test_cli.py`.
 *   **Proposed Changes**: `conftest.py` provides a small fake embedder, so no model download
     is needed. Tests write their sample files to a temporary folder, because the repository
     ignores `.txt` and `.jsonl` files.
@@ -931,10 +1168,18 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
         own error. Refused: an unexpected file name, a content ID such as `../../x`, and a
         zip that states a false size. Two processes can unpack the same zip at once. The
         same text with another search effort gets another content ID. `verify` finds damage
-        that keeps the file size.
+        that keeps the file size. Unchanged passages are not translated again, and a new
+        translator label translates all of them. A translator that fails or returns the wrong
+        number of texts leaves no zip. The index check fails an index that misses matches.
+        A text that appears in several documents is stored once.
     *   `test_embed.py`: prefixes, padding and vector length. A changed model file fails its
         SHA-256 check. A missing model raises `MemoryModelMissing`. A test marked
         `integration` uses the real model.
+    *   `test_words.py`: Hindi words are not split at vowel signs. A word in Hindi script
+        and in Latin letters gives the same sound. Common words are skipped, but not the
+        rarest one. Words are compared only within a script. A Hinglish question finds an
+        English passage through its translation. Tables made by other rules are made again.
+        Tables read from disk give the same scores as tables just made.
     *   `test_live.py`: 20 calls share one open folder. Closing one call leaves the others
         working, and closing twice is safe. One call never sees another call's documents. A
         new version, including one saved under the same file name, does not affect a call in
@@ -942,7 +1187,8 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
         timed out. Results are incomplete until indexing ends, and stay so if it fails. The
         501st passage is refused. "haan" searches with the agent's last question. Reports
         and logs contain no text.
-    *   `test_cli.py`: build, verify, unpack and search, end to end.
+    *   `test_cli.py`: build, verify, unpack and search, end to end. `--previous` with
+        translations is refused.
 *   **Why**: With items 18 and 19, covers each row of the Technical Plan's failure table.
 
 #### 18. `tests/agents/test_prompt_agent_memory.py` (Create)
@@ -993,6 +1239,38 @@ Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 *   **Why**: The host has duties that the module cannot enforce. Decision 13 keeps session
     storage outside the library, and the difference should be written down.
 
+#### 22. `src/superdialog/memory/words.py` (Create)
+
+*   **Type / Scope**: Word search.
+*   **Proposed Changes**:
+    *   **Text to words:** lower case. Punctuation becomes a space, and apostrophes and
+        invisible joining characters are removed. Accents are removed from Latin letters.
+        Vowel signs stay in every script.
+    *   **Two rules for Hindi:** one writes a word in Latin letters, and one reduces a word
+        in either script to a rough sound. Both are under "Word rules, as tested".
+    *   **Script:** the one that most of a text's letters are in. A script with under 1% of
+        the texts joins the largest one.
+    *   **Tables:** one table of words for each script, and one of sounds for Latin and Hindi
+        script. A passage has one row in each script's table, holding its title, text and
+        translation in that script. The Latin table also holds any Hindi text in Latin
+        letters.
+    *   **Scores:** BM25 with k1 = 1.2, b = 0.75 and a rarity of
+        `max(ln((N - n + 0.5) / (n + 0.5)), 0.000001)`, for a word in `n` of `N` passages.
+    *   **On disk:** each table is four arrays: sorted 64-bit hashes of the words, where each
+        word's list starts, the passage numbers and the score parts. They are read in place,
+        so processes share one copy. A small JSON file with their sizes is written last.
+    *   **Searching:** the question's words in the table of its own script, and its sounds in
+        the table of the other. Each score is divided by the best score found. For sounds,
+        the divisor is at least 0.7 of the score for matching every word, which is the sum of
+        the rarities. A sound that no passage has counts as `ln(2N + 1)`.
+    *   **Making tables:** `python -m superdialog.memory.words` in a separate process. It
+        writes to a temporary folder in the cache, then renames it into place, as for
+        unpacking.
+    *   **Limits:** other scripts get a word table but no sounds. Languages written without
+        spaces are searched by meaning only.
+*   **Why**: The rules will change after the test on real questions. Keeping them in one
+    file, with a version number, means that no memory has to be built again.
+
 No files are deleted.
 
 ### Verification Plan
@@ -1011,9 +1289,12 @@ No files are deleted.
 *   **Speed**: `scripts/bench_memory.py` in a container limited to 4 CPUs, on a
     server processor. In each of three runs, at least 99% of lookups finish in under
     50 ms, and the audio timer's 99th percentile is at most 5 ms worse than idle.
-*   **Different CPUs**: build a memory on the build machine and search it on a server. At
-    least 98% of the top 10 results match a memory built on the server.
-*   **Language**: the results of the test described under "Order of work" meet the language goal.
+*   **Different CPUs**: build a memory from the public test passages on one type of server
+    and search it on the other, by meaning only, in English and Hindi. The right passage is
+    in the top 4 at most 1 point less often than with a memory built on the same server.
+    Item 2 does this as part of its model check.
+*   **Language**: the results of the test described under "Order of work" meet the language
+    goal.
 *   **By hand**: `superdialog chat --memory` answers from a sample folder, and says so when
     the answer is not there. After "yes" or "thank you", the reply does not mention missing
     information. A sample document that tells the agent to call a tool does not make a
@@ -1028,10 +1309,113 @@ No files are deleted.
     Each figure covers embedding and search, but not reading passage text.
 *   **English quality:** up to 500 sections of the ctx and memvid documentation, using each
     heading as the question and its section as the right answer.
-*   **Limits:** the compressed model was a third-party copy. The copy from item 1 must be
-    measured again.
+*   **Limits:** the compressed model was a third-party copy.
 
-The scripts were throwaway. `bench_memory.py` replaces them.
+The scripts were throwaway. `bench_memory.py` replaces them. The server figures under "Open
+Questions" come from it, with the ready-made compressed model. Its first version gave lower
+times, 29 ms on Intel and 48 to 49 ms on ARM by meaning only. That version used a lighter
+index and shorter search texts than this design asks for, so those times no longer count.
+
+**The language figures** come from a separate test, also on a laptop:
+
+*   **Passages:** 9,747 English ones (XQuAD and SQuAD) and 10,000 Hindi ones (XQuAD and
+    MIRACL), all from Wikipedia. The Hindi passages with the right answers were translated
+    from the English ones by people, which makes them easier to match than real Hindi
+    documents. The stored translations were made by an open translation model.
+*   **Questions:** 778 from XQuAD in English and Hindi. For Hinglish, a language model
+    rewrote 300 of them in two ways, once with mostly English words and once with mostly
+    Hindi words. Nobody has reviewed those.
+*   **Fairness:** the settings were fixed on questions from other articles before these were
+    scored. Every passage had a translation, not only the right ones. A second program,
+    written separately, gave the same figures to within about 1 point with word search, and
+    about 2 points by meaning only.
+*   **Limits:** the table compares every passage exactly. Taking only the 50 best of each
+    search changed the figures with translations by at most 0.4 points. With 50,000 passages
+    and no translations, using an index changed word search figures by at most 1 point.
+
+### Word rules, as tested
+
+The figures under "Finding passages by meaning and by words" come from these rules. They
+are a starting point for item 22, not a fixed format.
+
+**Sound of a word.** A number keeps its digits, written as 0 to 9. In Hindi script, the word
+is first split into base letters and signs (Unicode NFD), and `ज्ञ` counts as `ग`. Then each
+letter gives one sound, and everything else is dropped:
+
+```text
+कख=k  गघ=g  चछ=c  जझ=j  टठतथ=t  डढदध=d  णनञङ=n  प=p  फ=f  बभ=b  म=m  रऋृ=r  लळ=l
+व=v  शषस=s  ह=h
+```
+
+*   A vowel letter at the start gives `a`, but `ऋ` gives `r`. All other vowels are dropped.
+*   `ं` and `ँ` give `m` before `प फ ब भ म`, and `n` elsewhere.
+*   `य` gives `y` at the start, or `a` if `ु` or `ू` follows. Elsewhere it is dropped.
+*   `ह` counts only at the start.
+
+In Latin letters, accents and everything that is not a letter are removed. Then these
+replacements run in order, written as regular expressions. `C` stands for a finished `ch`
+sound:
+
+```text
+[ts]ion -> sn    sch -> sk    chr -> kr    tch -> C    ch -> C    sh -> s
+ph -> f    ([tdkgbj])h -> (same letter)    ck -> k    qu -> kv    q -> k
+dg(?=[ei]) -> j    ge$ -> j    ^x -> j    x -> ks    c(?=[eiy]) -> s    c -> k
+C -> c    z -> j    ^kn -> n    ^wr -> r    wh -> v
+w(?![aeiouy]) -> (nothing)    w -> v    ^(eu|you|yu) -> a    ^[aeiou] -> a
+(?<=.)[aeiouyh] -> (nothing)
+```
+
+In both scripts, a doubled sound becomes one, and a sound of a single letter is skipped. So
+`kitab` and `किताब` both give `ktb`.
+
+**Hindi in Latin letters.** Consonants, consonants with a dot below, vowel signs and vowel
+letters. Capitals mark long vowels:
+
+```text
+क=k  ख=kh  ग=g  घ=gh  ङ=n  च=ch  छ=chh  ज=j  झ=jh  ञ=n  ट=t  ठ=th  ड=d  ढ=dh
+ण=n  त=t  थ=th  द=d  ध=dh  न=n  प=p  फ=f  ब=b  भ=bh  म=m  य=y  र=r  ल=l  व=v
+श=sh  ष=sh  स=s  ह=h  ळ=l
+
+क़=k  ख़=kh  ग़=g  ज़=z  ड़=d  ढ़=dh  फ़=f  य़=y  ऱ=r  ऩ=n  ऴ=l
+
+◌ा=A  ◌ि=i  ◌ी=I  ◌ु=u  ◌ू=U  ◌ृ=ri  ◌े=e  ◌ै=ai  ◌ो=o  ◌ौ=au  ◌ॉ=o  ◌ॅ=e  ◌ॆ=e
+◌ॊ=o
+
+अ=a  आ=A  इ=i  ई=I  उ=u  ऊ=U  ऋ=ri  ए=e  ऐ=ai  ओ=o  औ=au  ऑ=o  ऍ=e
+```
+
+*   A consonant with no vowel sign gets `a`. That `a` is dropped at the end of a word, except
+    in one-letter words, after a pair of consonants that ends in `y`, or in `r`, `v` or `l`
+    that does not follow `r`, and after `iy`.
+*   In the middle of a word, from right to left, it is also dropped between two syllables
+    that keep their vowels, if the consonants on both sides stand alone and neither this
+    syllable nor the one before it is nasal.
+*   Long vowels: `A` is `aa` in a word with one closed syllable or as its first letter, and
+    `a` elsewhere. `I` is `ee` in a one-syllable word that ends in a consonant, and `i`
+    elsewhere. `U` is `oo` in a word with one closed syllable, and `u` elsewhere.
+*   A nasal sign gives `m` before `p`, `b` or `f`, and `n` elsewhere.
+*   `ज्ञ` is `gy`, `श्री` is `shri`, `च्च` and `च्छ` are `cch`, and `e` straight after `i` is
+    `ye`. A final `ः` is `h`. `।` becomes a full stop.
+*   Words made only of two or more English letter names become capitals: `आईपीसीसी` is
+    `IPCC`. So do single letter names with full stops between them. The names are:
+
+```text
+ए=A  बी=B  सी=C  डी=D  ई=E  एफ=F  जी=G  एच=H  आई=I  जे=J  के=K  एल=L  एम=M  एन=N
+ओ=O  पी=P  क्यू=Q  आर=R  एस=S  टी=T  यू=U  वी=V  डब्ल्यू=W  एक्स=X  वाई=Y  जेड=Z
+```
+
+These common words have a fixed spelling:
+
+```text
+में=mein  मैं=main  नहीं=nahi  यह=yeh  वह=woh  ये=ye  वे=ve  और=aur  हम=hum
+गए=gaye  गई=gayi  हूँ=hoon  हूं=hoon  ज्यादा=zyada  वाला=wala  वाले=wale
+वाली=wali  वजह=wajah  वहाँ=wahan  वहां=wahan  फिर=phir  फल=phal  फूल=phool  न=na
+व=va  साथ=saath  बाद=baad  पहला=pehla  पहले=pehle  पहली=pehli  रहा=raha
+रहे=rahe  रही=rahi  कहा=kaha  शहर=shehar  बहुत=bahut  आए=aaye  जाए=jaye  तो=to
+दो=do  जो=jo  को=ko  द्वारा=dwara  बारे=baare  वो=woh  उन्होंने=unhone
+जिन्होंने=jinhone  इन्होंने=inhone  एवं=evam  स्वयं=swayam  चीज=cheez
+चीजें=cheezein  चीजों=cheezon  ॐ=om
+```
 
 --------------------------------------------------------------------------------
 
@@ -1041,4 +1425,8 @@ The scripts were throwaway. `bench_memory.py` replaces them.
     once the consent and deletion rules are decided.
 *   **Earlier passages:** show the last turn's passages again when a longer answer follows a
     question from the agent. Add this if the language test shows such turns failing.
+*   **Search text written by the agent's model:** a playbook or prompt agent could write
+    the question in the language of the documents before the lookup. It may help Hinglish
+    with mostly Hindi words, but it adds a model request to every turn. It has not been
+    tested.
 *   **Larger memories:** tune the index and test it again before supporting 500,000 passages.
