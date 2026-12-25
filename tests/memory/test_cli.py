@@ -237,14 +237,19 @@ def test_the_title_is_the_first_heading_or_the_file_name(
     assert stored(command, docs) == [(whole, title, "in/file name.md")]
 
 
-def test_a_link_to_a_file_is_read(command: Command, docs: Path, tmp_path: Path) -> None:
-    linked = tmp_path / "linked"
-    linked.mkdir()
-    (linked / "b.md").symlink_to(docs / "pool.txt")
-    assert [source for *_, source in stored(command, linked)] == ["b.md"]
+def test_links_and_pipes_are_left_out(command: Command, tmp_path: Path) -> None:
+    private = write(tmp_path / "private", {"key.md": "Not for callers"})
+    docs = write(tmp_path / "docs", {"a.md": "Read"})
+    (docs / "key.md").symlink_to(private / "key.md")
+    (docs / "gone.md").symlink_to(private / "gone.md")
+    (docs / "folder").symlink_to(private)
+    os.mkfifo(docs / "pipe.md")  # reading it would wait for ever
+    assert [source for *_, source in stored(command, docs)] == ["a.md"]
 
-    (linked / "a.md").symlink_to(tmp_path / "gone.md")
-    assert "a.md" in command.error("build", linked, tmp_path / "out.zip")
+    # The folder itself was asked for by name.
+    link = private / "link"
+    link.symlink_to(docs)
+    assert [source for *_, source in stored(command, link)] == ["a.md"]
 
 
 @pytest.mark.parametrize(

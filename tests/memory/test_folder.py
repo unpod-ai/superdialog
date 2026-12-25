@@ -1569,13 +1569,17 @@ def test_another_kind_of_index_is_refused(folder: Path) -> None:
         "DELETE FROM passages",
         "DELETE FROM passages WHERE id = 2",
         "ALTER TABLE passages RENAME COLUMN translation TO other",
+        "CREATE TABLE other (id INTEGER)",
+        # With more rows, a query on such a view would run for ever.
+        """ALTER TABLE passages RENAME TO real;
+        CREATE VIEW passages AS SELECT * FROM real""",
     ],
 )
 def test_other_tables_are_refused(folder: Path, tmp_path: Path, change: str) -> None:
     copy = tmp_path / "copy.db"
     shutil.copy(folder / "passages.db", copy)
-    with closing(sqlite3.connect(copy)) as db, db:
-        db.execute(change)
+    with closing(sqlite3.connect(copy)) as db:
+        db.executescript(change)
     rewrite(folder, "passages.db", copy.read_bytes())
     assert_folder_refused(folder, MemoryFileDamaged)
 

@@ -634,6 +634,10 @@ def open_folder(path: str | Path, embedder: Embedder | None = None) -> OpenFolde
             raise ValueError(f"{_INDEX} does not fit {_MANIFEST}")
     memory = OpenFolder(folder, manifest, index)
     with _reading(folder / _PASSAGES), closing(memory.connect()) as db:
+        # A view in place of the table could keep every query running for ever.
+        found = db.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+        if found != [("table", "passages", _SCHEMA)]:
+            raise ValueError(f"{_PASSAGES} does not hold just the expected table")
         query = (
             "SELECT id, text, title, source, fingerprint, translation "
             "FROM passages ORDER BY id DESC LIMIT 1"

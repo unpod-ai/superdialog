@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -31,7 +32,8 @@ def _raise(error: OSError) -> None:
 def _read_folder(folder: Path) -> Iterator[tuple[str, str, str]]:
     """The text, title and source of each .md and .txt file anywhere in ``folder``.
 
-    Hidden files and folders are left out, and links to other folders are not followed.
+    Hidden files and folders are left out. So are links, because they could bring in
+    private files from elsewhere.
     """
     paths: list[Path] = []
     for parent, folders, names in os.walk(folder, onerror=_raise):
@@ -39,7 +41,9 @@ def _read_folder(folder: Path) -> Iterator[tuple[str, str, str]]:
         paths += [
             Path(parent, name).relative_to(folder)
             for name in names
-            if not name.startswith(".") and name.lower().endswith((".md", ".txt"))
+            if not name.startswith(".")
+            and name.lower().endswith((".md", ".txt"))
+            and stat.S_ISREG(os.lstat(Path(parent, name)).st_mode)
         ]
     # Each disk lists files in its own order, and Windows compares paths without case.
     for path in sorted(paths, key=Path.as_posix):
@@ -176,9 +180,8 @@ def register(subparsers: Any) -> None:
     build = commands.add_parser("build", help="Build a memory zip from documents")
     build.add_argument(
         "source",
-        help="Folder of .md and .txt files (hidden files and linked folders are left "
-        "out), or a .jsonl file with text, and optionally title and source, on each "
-        "line",
+        help="Folder of .md and .txt files (hidden files and links are left out), or "
+        "a .jsonl file with text, and optionally title and source, on each line",
     )
     build.add_argument("out", help="The zip to write. It must not exist yet")
     build.add_argument(
