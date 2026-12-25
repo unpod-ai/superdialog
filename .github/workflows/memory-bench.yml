@@ -1,6 +1,6 @@
-# Speed test for in-process memory, on server processors and in a container limited
+# Speed test for memory during calls, on server processors and in a container limited
 # to 4 CPUs. The compressed model must find passages as well as the full one, and each
-# of the three runs must meet every goal.
+# of the three runs must meet every goal. The speed goal counts on Intel only.
 #
 # To run it, open a pull request that changes one of the files below, or re-run its
 # jobs. GitHub offers a manual start only for workflows on the default branch.
@@ -10,7 +10,7 @@ on:
   pull_request:
     paths:
       - scripts/bench_memory.py
-      - tests/test_bench_memory.py
+      - scripts/check_memory_files.py
       - src/superdialog/memory/**
       - .github/workflows/memory-bench.yml
 
@@ -45,19 +45,17 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bench"
           docker run --rm --cpus=4 --memory=8g \
-            --volume "$PWD:/repo:ro" --volume "$RUNNER_TEMP/bench:/out" \
+            --volume "$PWD:/repo" --volume "$RUNNER_TEMP/bench:/out" \
             --workdir /repo "$IMAGE" sh -c '
+              uv sync --quiet --extra memory || exit 1
+              uv run --no-sync superdialog memory fetch-model || exit 1
+              bench="uv run --no-sync python scripts/bench_memory.py"
               failed=0
-              uv run --no-project --with pytest \
-                --with-requirements scripts/bench_memory.py \
-                pytest -q --noconftest -p no:cacheprovider tests/test_bench_memory.py \
-                || failed=1
               printf "\n## Compressed model\n\n"
-              uv run scripts/bench_memory.py --check-model --json /out/model.json \
-                || failed=1
+              $bench --check-model --json /out/model.json || failed=1
               for run in 1 2 3; do
                 printf "\n## Run %s\n\n" "$run"
-                uv run scripts/bench_memory.py --json "/out/run-$run.json" || failed=1
+                $bench --work /tmp/bench --json "/out/run-$run.json" || failed=1
               done
               exit "$failed"
             ' | tee "$RUNNER_TEMP/bench/report.md"
