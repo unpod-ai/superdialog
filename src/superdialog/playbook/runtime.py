@@ -50,6 +50,7 @@ from .holds import (
     find_hold,
     needs_text,
     not_done_text,
+    repeats_effect,
     script_untrue,
     unmet_requires,
     unsent_tools,
@@ -675,10 +676,10 @@ class PlaybookRuntime:
     def _outdated(self, tool: ToolSpec, sent_from: ConversationState) -> bool:
         """A running pipeline read its details from ``sent_from``; they are no
         longer what ``tool`` may be sent with."""
-        slots = self.state.slots
-        unmet = unmet_requires(self._pb, tool, self.state)
+        state = self.state
+        unmet = unmet_requires(self._pb, tool, state)
         return bool(unmet and not was_sent(tool, sent_from)) or any(
-            slots[k].value != sent_from.slots[k].value for k in tool.requires
+            state.slot_value(k) != sent_from.slot_value(k) for k in tool.requires
         )
 
     @contextmanager
@@ -864,11 +865,13 @@ class PlaybookRuntime:
         self, *tools: ToolSpec, own: int | None = -1, always: bool = False
     ) -> bool:
         """Wait for ``run_once`` (or ``always``: all) tools being sent elsewhere
-        (not by the step entered at ``own``), and for a cancellation of one: they
-        count as sent only once that is logged. True when there was something to
-        wait for."""
+        (not by the step entered at ``own``). A request and its cancellation wait
+        for each other as well. They count as sent only once that is logged. True
+        when there was something to wait for."""
         once, waited = {t.id for t in tools if always or t.run_once}, False
         once |= {t.compensate for t in tools if t.compensate} & self._cancel_tools
+        cancelling = {t.id for t in tools} & self._cancel_tools
+        once |= {t.id for t in self._pb.tools if t.compensate in cancelling}
         while any(once & set(ids) for at, ids in self._in_flight if at != own):
             if own != -1 and tools[0].requires and self._left(own):
                 break  # entered again meanwhile: that entry waits for this one
@@ -1226,8 +1229,11 @@ class PlaybookRuntime:
                     stopped = True
                 elif tool.requires:
                     self._take_back()
-                    stopped = awaits_yes(self._pb, tool, self.state)
-                    stopped = stopped and not was_sent(tool, now)
+                    # Not over a booking already made, unless more would follow.
+                    settled = was_sent(tool, now) and not repeats_effect(
+                        tools[tools.index(tool) :]
+                    )
+                    stopped = awaits_yes(self._pb, tool, self.state) and not settled
                     stopped = stopped or self._outdated(tool, now)
                 return stopped
 

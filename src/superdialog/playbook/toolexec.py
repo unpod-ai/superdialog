@@ -43,7 +43,7 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .models import SAFE_HTTP_METHODS, SlotSpec, ToolSpec
-from .state import ConversationState, sent_key
+from .state import ConversationState, matching, sent_key
 
 HttpFn = Callable[..., Awaitable[tuple[int, Any]]]
 
@@ -418,6 +418,8 @@ class ToolExecutor:
             return earlier
         details = details_of(spec, state)
         key = sent_key(spec.id, details) if details is not None else ""
+        tracked = details is not None or spec.id in self._cancel_tools
+        matches = matching(state.sent, state.slots) if tracked else None
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)
@@ -476,7 +478,11 @@ class ToolExecutor:
                         error=f"python tool not registered: {spec.id}",
                     ),
                 ]
-            events.append(ToolCallEvent(tool=spec.id, args=args or {}, details=details))
+            events.append(
+                ToolCallEvent(
+                    tool=spec.id, args=args or {}, details=details, matches=matches
+                )
+            )
             try:
                 with self._send(spec, key, events):
                     data = await fn(args or {}, state)
@@ -573,6 +579,7 @@ class ToolExecutor:
                 tool=spec.id,
                 args={"url": redacted_url, "body": redacted_body},
                 details=details,
+                matches=matches,
             )
         )
         # Idempotency: a retried or middleware-replayed side-effecting call is

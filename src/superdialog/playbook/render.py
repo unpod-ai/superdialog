@@ -380,13 +380,17 @@ def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
     hold = find_hold(pb, state)
     if hold is not None and hold.note != state.steering_note and not state.ended:
         parts.append(f"## Correction from supervisor\n{hold.note}")
-    if state.unsure_tools:
-        names = ", ".join(f"'{t}'" for t in sorted(state.unsure_tools))
+    unsure = [
+        f"'{r.tool}' ({', '.join(f'{k}: {v}' for k, v in (r.details or {}).items())})"
+        for r in state.sent.values()
+        if r.unknown
+    ] + [f"'{t}'" for t in sorted(state.unsure_tools) if not pb.tool(t).requires]
+    if unsure:
         parts.append(
-            f"## Result unknown\n{names} was sent but no answer came back: it may "
+            f"## Result unknown\nNo answer came back to {', '.join(unsure)}: it may "
             "or may not have gone through. Unless a later result settles it, say "
             "that it could not be confirmed. Never say that it was done or that it "
-            "failed, and do not offer to try again."
+            "failed, and do not offer to try again with the same details."
         )
     if state.steering_note and state.steering_kind != "steer":
         label = "Correction" if state.steering_kind == "repair" else "Direction"

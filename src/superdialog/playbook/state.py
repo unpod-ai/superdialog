@@ -95,22 +95,35 @@ def cancels(playbook: Playbook | None) -> dict[str, str]:
     return {tool.id: tool.compensate for tool in tools if tool.compensate}
 
 
+def matching(sent: dict[str, ToolResult], slots: dict[str, SlotValue]) -> list[str]:
+    """The keys of ``sent`` whose details are the ones in ``slots``."""
+    return [
+        key
+        for key, r in sent.items()
+        if key
+        == sent_key(
+            r.tool, {d: slots[d].value if d in slots else None for d in r.details or {}}
+        )
+    ]
+
+
 def track_sent(
     sent: dict[str, ToolResult],
-    calls: dict[str, dict[str, Any]],
+    calls: dict[str, ToolCallEvent],
     e: Event,
     cancelled_by: dict[str, str],
     slots: dict[str, SlotValue],
 ) -> set[str]:
     """Keep ``sent``, the requests that must not go out again, up to date with
-    ``e``. ``calls`` holds the details of those without a result yet. Returns the
-    tools whose request with the current details was cancelled."""
+    ``e``. ``calls`` holds those without a result yet. Returns the tools whose
+    request with the current details was cancelled."""
     freed: set[str] = set()
-    if isinstance(e, ToolCallEvent) and e.details is not None:
-        calls[e.tool] = e.details
+    if isinstance(e, ToolCallEvent):
+        calls[e.tool] = e
     if not isinstance(e, ToolResultEvent) or e.reused:
         return freed
-    details = calls.pop(e.tool, None)
+    call = calls.pop(e.tool, None)
+    details = call.details if call else None
     if details is not None and (e.ok or e.unknown):
         result = _tool_result(e).model_copy(update={"details": details})
         key = sent_key(e.tool, details)
@@ -120,30 +133,22 @@ def track_sent(
     # after its cancellation, and may be cancelled again after a new booking.
     unclear = e.unknown or (not e.ok and (e.status is None or e.status >= 500))
     others = undone = {t for t, by in cancelled_by.items() if by == e.tool}
-    if e.ok or e.unknown:
+    if e.ok or e.unknown or (unclear and details is None):
         others = undone | {cancelled_by.get(e.tool)}
+    now = matching(sent, slots)
+    # Which one it was about was settled when it left, not when it is logged.
+    about = now if call is None or call.matches is None else call.matches
     for other in others if e.ok or unclear else ():
         # Only the one it was about: other bookings still stand.
         keys = [k for k, r in sent.items() if r.tool == other]
-        now = [
-            k
-            for k in keys
-            if k
-            == sent_key(
-                other,
-                {
-                    d: slots[d].value if d in slots else None
-                    for d in sent[k].details or {}
-                },
-            )
-        ]
-        for k in now or keys[-1:]:
+        latest = keys[-1:] if other in undone else []
+        for k in [k for k in keys if k in about] or latest:
             if unclear and other in undone:
                 doubt = {"ok": False, "unknown": True}
                 sent[k] = sent[k].model_copy(update=doubt)
                 continue
             del sent[k]
-            if now and other in undone:
+            if k in now and other in undone:
                 freed.add(other)
     return freed
 
@@ -257,7 +262,7 @@ class ConversationState(BaseModel):
         # so they never bump it — dead detours don't age live ones.
         adv_seq = 0
         calls: list[ToolCallEvent | ToolResultEvent] = []
-        sending: dict[str, dict[str, Any]] = {}
+        sending: dict[str, ToolCallEvent] = {}
         for e in log.replay():
             s.version = e.version
             if isinstance(e, ToolCallEvent):
@@ -267,9 +272,13 @@ class ConversationState(BaseModel):
             # Before the revert check: a revert does not un-send a request.
             if freed := track_sent(s.sent, sending, e, cancelled_by, s.slots):
                 # The "yes" was to the booking they cancelled: a step asks again.
-                if not s.taken_back and playbook:
-                    s.agreed_tools = {t.id for t in playbook.tools}
-                s.taken_back = e.version
+                if s.taken_back:  # an older "no" stays where it was
+                    s.spoke_from_version = 0  # a "yes" is not to that line
+                else:
+                    s.agreed_tools = (
+                        {t.id for t in playbook.tools} if playbook else set()
+                    )
+                    s.taken_back = e.version
                 s.agreed_tools -= freed
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its

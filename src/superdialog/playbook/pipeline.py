@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .events import Event, EventLog, ToolResultEvent
+from .events import Event, EventLog, ToolCallEvent, ToolResultEvent
 from .models import Playbook, RetrySpec, ToolSpec
 from .state import ConversationState, cancels, track_sent
 from .toolexec import ToolExecutor, skips
@@ -46,7 +45,7 @@ def _refold(
         merged.failed_tools.pop(tool, None)
     merged.failed_tools.update(overlay.failed_tools)
     merged.unsure_tools |= overlay.unsure_tools
-    sending: dict[str, dict[str, Any]] = {}
+    sending: dict[str, ToolCallEvent] = {}
     for e in events:
         track_sent(merged.sent, sending, e, cancels(pb), merged.slots)
     return merged

@@ -154,7 +154,13 @@ def caller_left(pb: Playbook, state: ConversationState) -> bool:
 
 def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Tools with ``requires`` that the current step has yet to run."""
-    return [t for t in _to_do(pb, state) if t.requires]
+    return [t for t in _to_run(pb, state) if t.requires]
+
+
+def repeats_effect(tools: list[ToolSpec]) -> bool:
+    """To run ``tools`` again does something again that nothing keeps from being
+    repeated, such as a charge."""
+    return any(t.effective_tier != "reversible" and not t.requires for t in tools)
 
 
 def script_untrue(pb: Playbook, state: ConversationState) -> bool:
@@ -166,7 +172,18 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
         run is not None and run.version > state.checkpoint_entered_version
     ) and not run.ok
     tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
-    return bool(unsent_tools(pb, state)) or (failed and any(t.requires for t in tools))
+    if unsent_tools(pb, state) or (failed and any(t.requires for t in tools)):
+        return True
+    for tool in tools:  # done on this visit, but cancelled or in doubt since
+        details = details_of(tool, state)
+        if (
+            details is not None
+            and tool.id in state.tools_called - state.failed_tools.keys()
+        ):
+            booked = state.sent.get(sent_key(tool.id, details))
+            if booked is None or not booked.ok:
+                return True
+    return False
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
@@ -178,11 +195,12 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     if state.checkpoint_id is None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
-    guarded = unsent_tools(pb, state)
+    to_do = _to_do(pb, state)
+    guarded = [t for t in to_do if t.requires]
     taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
-    for tool in _to_do(pb, state):
+    for tool in to_do:
         for key in _unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
@@ -227,12 +245,17 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
 
 
 def _to_do(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
-    """Without the requests already sent, unless the step would repeat something
-    else with an effect, such as a charge: then they still make it ask."""
+    """Without the requests already sent. They still make the step ask when it
+    would repeat something else, or cancels them first and so sends them again."""
     tools = _to_run(pb, state)
-    if any(t.effective_tier != "reversible" and not t.requires for t in tools):
+    if repeats_effect(tools):
         return tools
-    return [t for t in tools if not was_sent(t, state)]
+    ids = [t.id for t in tools]
+    return [
+        t
+        for i, t in enumerate(tools)
+        if not was_sent(t, state) or t.compensate in ids[:i]
+    ]
 
 
 def _to_run(pb: Playbook, state: ConversationState) -> list[ToolSpec]:

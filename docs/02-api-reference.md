@@ -707,6 +707,7 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
 - a tool's `requires` without a `compensable`/`irreversible` tier, naming a
   key that is no slot and that no rule or tool sets, or one only its own
   pipeline sets
+- an `irreversible` tool's `slot_updates` writing a key it `requires`
 
 ### `PlaybookAgent`
 
