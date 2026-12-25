@@ -97,28 +97,39 @@ can then disagree.
 
 | Question | Settled by | If the answer is no |
 |---|---|---|
-| How can the 50 ms goal be met on ARM servers? Lookups took 59 to 62 ms there, and 40 to 48 ms on Intel | A shorter search text after a short reply, which is where the time goes. It must still find the right passage. Then the speed test again | Promise the goal on Intel only, or change it. Step 1 can go on, because the memory file does not depend on the answer |
+| What does the speed goal promise on ARM servers? With 20 questions at once, a Neoverse-N2 needs 59 to 67 ms, and Intel 35 to 43 ms | A decision by the author. Most of the time goes into ordinary questions, so shorter search texts cannot fix it | Step 2 does not start. Step 1 can go on, because the memory file does not depend on the answer |
+| How long are callers' turns? With about 3 turns in 100 of 35 to 70 words, a simulation gave 54 ms on a Neoverse-V3 and 41 ms on Intel. The speed test has no such turns | Counting words in real calls, then adding such turns to the speed test | Use at most the last 64 tokens of a long turn for the vector. In a first test, that found the right passage 2 to 3 points less often |
+| How often do callers accept an offer, and how often do they ask something new in a few words? | The language test on real questions | Change the rule for short replies. That does not change the memory file |
 | Does Hinglish that is mostly Hindi words reach 80%? In the stand-in test it reached 71 to 73% | The language test on real questions | Try having the agent's model write the search text in the language of the documents. Otherwise the goal must be changed before release |
 | Do the other languages stay above 80% with 50,000 passages and real callers? With 10,000 to 20,000 passages and no real callers, Hindi questions about English documents reached 80 to 88% | The language test on real questions | Test another multilingual model. It must pass both tests |
 | How much should shared words count? | The language test on real questions | Keep the provisional weights. Changing them later does not change the memory file |
 
-Step 0 has given these answers. Each speed was measured three times on two server
-processors, with 4 CPUs and 20 questions at once:
+Step 0 has given these answers. The speeds are for 4 CPUs and 20 questions at once, one in
+five of them a short reply:
 
 *   **Speed.** 99% of lookups finished within the times below. The goal is 50 ms. Audio met
     its goal in every run.
 
-    | Processor | By meaning only | With word search | Goal |
-    |---|---|---|---|
-    | Intel Xeon 6975P-C | 34 ms | 40, 40 and 48 ms | Met |
-    | ARM Neoverse-V3 | 56 to 57 ms | 59 to 62 ms | **Missed** |
+    | Processor | Search text after a short reply | Runs | By meaning only | With word search | Goal |
+    |---|---|---|---|---|---|
+    | Intel Xeon 6975P-C | Shorter, as in this design | 3 | 27 to 28 ms | 35, 37 and 43 ms | Met |
+    | ARM Neoverse-N2 | Shorter, as in this design | 6 | 53 to 56 ms | 59 to 67 ms | **Missed** |
+    | Intel Xeon 6975P-C | Longer, first version | 3 | 34 ms | 40, 40 and 48 ms | Met |
+    | ARM Neoverse-V3 | Longer, first version | 3 | 56 to 57 ms | 59 to 62 ms | **Missed** |
 
-*   **Where the time goes on ARM.** Turning the question into a vector takes 6 ms for a
-    typical question and 21 ms for the longest search texts. Those are the ones that add
-    earlier words to a short reply, one in five in this test. Word search adds 3 to 5 ms.
-*   **2 CPUs with 10 questions at once.** 26 ms on Intel and 60 to 62 ms on ARM.
-*   **Files that are not in RAM.** With the disk cache emptied first, 143 to 149 of the first
-    200 lookups on ARM passed the half-second limit, and 2 to 17 on Intel. So `open` must
+    GitHub chooses the processor, and gave a slower ARM one for the later runs. So the
+    shorter text has not been measured on the Neoverse-V3. A simulation gives 46 ms there.
+*   **Where the time goes on ARM.** The Neoverse-N2 takes 8 ms to turn a typical question
+    into a vector, and the Neoverse-V3 took 6 ms. Intel takes 4 ms. With 20 questions on 4
+    threads, five wait in line for each thread.
+*   **Fewer questions at once.** With 60 at once, the Neoverse-N2 needed 154 to 165 ms. A
+    straight line between that and the times for 20 puts its limit at 14 or 15 questions at
+    once for 50 ms. That is an estimate, not a measurement.
+*   **2 CPUs with 10 questions at once.** 21 to 22 ms on Intel and 58 to 62 ms on the
+    Neoverse-N2.
+*   **Files that are not in RAM.** With the disk cache emptied first, 143 to 163 of the first
+    200 lookups on ARM passed the half-second limit, and 2 to 31 on Intel. In two of fifteen
+    runs, both on ARM, the audio timer was also 11 and 49 ms later than idle. So `open` must
     read the index and the word tables through once.
 *   **The compressed model.** When question and documents share a language, it finds the
     right passage at most 0.5 points less often than the full one, on both servers, in a
@@ -387,7 +398,7 @@ These instructions make guessing less likely. They cannot rule it out.
 |---|---|
 | Caller turn | One, whatever happens later in the turn |
 | Caller finishes a sentence in two parts, with no reply between | The second lookup uses both parts |
-| Fewer than four words, such as "haan" or "and on Sunday?" | The search also uses the caller's previous turn and the start of the agent's last reply |
+| Fewer than four words, such as "haan" or "and on Sunday?" | The search also uses the caller's previous turn and the agent's last reply. See "After a short reply" |
 | Tool round, retry after an empty reply, or second reply in one turn | None. It reuses the turn's passages |
 | Greeting | The memory is asked with kind `greeting`. This module does not search |
 | Recovery, an extra reply with no caller turn | None. It reuses the last turn's passages |
@@ -452,6 +463,37 @@ questions, not from callers:
 
 So the weights, the 10% limit and the sound rules are provisional. They are settings of the
 code, not of the memory file.
+
+**After a short reply.** "Yes" says nothing by itself, so a text of fewer than four words is
+joined to the caller's previous turn and the agent's reply between them. Search by words
+uses the last 500 characters of that. Search by meaning uses only its last 30 tokens, for
+two reasons: long texts are slow to turn into vectors, and the agent's offer is mostly at
+the end of its reply.
+
+The first version of this design used the first 150 characters of the reply, which often cut
+off the offer. The two rules were compared once, on 240 new made-up call snippets in English,
+Hindi and Hinglish, with pass marks set beforehand. The share with the right passage in the
+top 4, over 400 pairs of snippet and document set:
+
+| What the caller does | First version | This rule | This rule, no translations |
+|---|---|---|---|
+| Accepts an offer, after accepting one before | 30% | 68% | 59% |
+| Accepts an offer in the agent's opening words | 74% | 72% | 66% |
+| Accepts an offer, after a question that names no subject | 33% | 69% | 59% |
+| Accepts an offer, after a long turn | 24% | 56% | 54% |
+| Asks something new in up to three words | 71% | 70% | 62% |
+| All | 46% | 68% | 60% |
+
+*   **New short questions lose without translations:** 62%, against 70% with the first
+    version. A rule that prefers the caller's previous turn to the agent's reply reached 77%
+    there, but only 15% after a question that names no subject. Which rule is best overall
+    depends on how often callers do each, which only real calls can show.
+*   **Replies of four to six words get no help.** "Haan ji please bata dijiye" is searched
+    for alone and found the right passage in 2% of 50 pairs. With the turns before it, it was
+    56%. Raising the limit to six words is no answer: it lost a quarter to a half of the
+    complete questions of that length that are found today.
+*   **The snippets are made up,** and their mix of kinds too. They are harder than an earlier
+    set, on which the first version reached 75%.
 
 ### What passages can influence
 
@@ -521,7 +563,7 @@ when the call ends. The organization's folder stays read-only.
 
 | Risk | What reduces it | If it still happens |
 |---|---|---|
-| Lookups take over 50 ms on ARM servers. They do today | A shorter search text after a short reply, tested before step 2 | Promise the goal on Intel only, or change it |
+| Lookups take over 50 ms on ARM servers. They do today, on both tested | The shorter search text after a short reply. It is not enough on a Neoverse-N2 | A promise for each processor type, or fewer questions at once. See "Open Questions" |
 | Hinglish that is mostly Hindi words stays below 80% | Translations and matching by sound. The test on real questions reports this group separately | Try letting the agent's model write the search text, or change the goal |
 | Word search ranks a wrong passage first because it shares small words | The weights are set again with real questions, and compared with search by meaning alone | Lower the weights |
 | A bad translation leads to the wrong passage | The agent sees only the original text, so it cannot repeat a wrong translation | The host corrects the translation and rebuilds |
@@ -984,6 +1026,7 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         while writing, and do not trust sizes stated in the zip.
     *   Opening a folder: check the manifest and file sizes, call
         `faiss.read_index(path, faiss.IO_FLAG_MMAP_IFC)`, and open `passages.db` read-only.
+        It must hold just the table above: a view in its place could run for ever.
 *   **Why**: Everything that knows the file layout is in one place. The check uses short
     pieces of text because whole passages are too easy to find. In a real index of 50,000
     passages, sampled passages agreed on 98% of the top 10, while Hindi and Hinglish
@@ -1031,10 +1074,11 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         result is dropped.
     *   **`search`:** returns the best 4 passages. It takes the best 50 by vector and the
         best 50 of each word table, reads the stored vectors of all of them, and adds the
-        scores as described above. If `text` has fewer than four words
-        separated by spaces, it searches for `previous`, the first 150 characters of
-        `agent_reply` and `text`, joined with spaces. Over 300 characters, the oldest part
-        is dropped first. This rule is too slow on ARM and will change. See "Open Questions".
+        scores as described above. If `text` has fewer than four words separated by spaces,
+        it joins `previous`, `agent_reply` and `text` with spaces. Word search uses the last
+        500 characters. The vector is made from the last whole words that the default model
+        reads as at most 30 tokens, with its prefix and its start and end marks. That is 25
+        tokens by `count_tokens`. The last word is always kept.
     *   **`recall`:** for a greeting, returns `None` without searching.
         Otherwise calls `search` and lists each passage as its title and text.
     *   **Documents:** split as in `build`. More than 500 passages raises `TooManyDocuments`.
@@ -1061,7 +1105,8 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 
     `SOURCE` is a folder of `.md` and `.txt` files, or a `.jsonl` file with `text`, and
     optionally `title` and `source`. For a folder, the title is the first heading or the
-    file name, and the source is the file's path inside the folder. The command cannot
+    file name, and the source is the file's path inside the folder. Hidden files and links
+    are left out, because a link could bring in a private file. The command cannot
     translate. A host that wants translations calls `build` from Python. If `--previous` has
     translations, the command stops with an error, because it would lose them.
 *   **Why**: Hosts can prepare files without writing code, and authors can see what the
@@ -1254,8 +1299,9 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 *   **Proposed Changes**: The guide covers a quick start, the file format, settings, limits,
     how to plug in another memory, and the host's duties: unpack first, delete old versions,
     open only its own files, load only trusted documents, confirm irreversible actions in
-    code, and set `ORT_DISABLE_TELEMETRY=1` if the host loads ONNX Runtime itself. The other files link to it and list the new names. Add a decision: search
-    memory is in the library, while fetching and storing files belongs to the host.
+    code, and set `ORT_DISABLE_TELEMETRY=1` if the host loads ONNX Runtime itself. The other
+    files link to it and list the new names. Add a decision: search memory is in the library,
+    while fetching and storing files belongs to the host.
 *   **Why**: The host has duties that the module cannot enforce. Decision 13 keeps session
     storage outside the library, and the difference should be written down.
 
