@@ -1015,10 +1015,9 @@ tool, so it holds wherever the tool runs:
   books has finished, its slow last tool included. When the caller leaves a step
   that cancels in `on_enter` during its slow look-up and books again, the new
   booking waits for that cancellation, which is about the older booking. The
-  tool may not change a
-  detail it `requires` through its `slot_updates`. A later tool of the step
-  should not either: the booking would go out again when the call comes back to
-  the step. Store the value in another slot.
+  tool may not change a detail it `requires` through its `slot_updates`. No other
+  tool of the step should either: the booking may go out again when the call comes
+  back to the step, or its script may be left out. Store the value in another slot.
 - A slot that the request sends but `requires` does not list, such as an optional
   number of guests, does not make it a new request. When only that changes,
   nothing is sent and the earlier result counts as a success. List it (the step
@@ -1029,7 +1028,12 @@ tool, so it holds wherever the tool runs:
   then books) can do both once more when the call comes back to it, so leave it
   on `pipeline.ok`. Put both tools in a pipeline, not in `on_enter`: only there
   does one "yes" cover cancelling and booking the same details again, and does
-  the script still count as true when the old booking is cancelled last.
+  the script still count as true when the old booking is cancelled last. If it is
+  cancelled last, keep its id in a slot before the step and send that, not
+  `results.<booking>`, which is the new booking by then. With unchanged details
+  no new booking is made, and the only one would be cancelled. Give the cancelling
+  tool a `when` that compares the ids:
+  `when: "slots.old_id != results.booking.data.id"`.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
   caller now wants it. It is not sent again: the call goes to `on_failure`, not

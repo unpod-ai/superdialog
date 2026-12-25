@@ -666,11 +666,12 @@ class PlaybookRuntime:
         return state.ended or state.checkpoint_entered_version != entered
 
     def _sending(self) -> bool:
-        """The current step has a tool in flight, other than a cancellation."""
-        entered = self.state.checkpoint_entered_version
-        return any(
-            e == entered and set(ids) - self._cancel_tools for e, ids in self._in_flight
-        )
+        """The current step has a tool in flight, not just a cancellation to come."""
+        flights = list(self._in_flight)
+        for mark in self._reserved:
+            if self._cancel_tools.issuperset(mark[1]):
+                flights.remove(mark)
+        return any(e == self.state.checkpoint_entered_version for e, _ in flights)
 
     def _busy(self) -> bool:
         """As ``_sending``, or a risky tool the step is about to run is still
@@ -906,22 +907,37 @@ class PlaybookRuntime:
             heard.extend(speech)
 
     @contextmanager
-    def _entry_flight(self, cp: Checkpoint, entered: int) -> Iterator[None]:
-        """Mark the step's guarded on_enter tools for the whole run, as for a
-        pipeline: an earlier one may be a slow look-up."""
+    def _entry_flight(self, cp: Checkpoint, entered: int) -> Iterator[Iterator[str]]:
+        """Yield the step's on_enter tools to run. The guarded ones are marked for
+        the whole run, as for a pipeline: an earlier one may be a slow look-up. A
+        cancellation is marked until it had its turn: a booking of the next step
+        must not overtake it, nor wait for the tools after it."""
         unsent = {t.id for t in unsent_tools(self._pb, self.state)}
-        # A cancellation too: a booking of the next step must not overtake it.
-        due = [t for t in cp.on_enter if t in unsent | self._cancel_tools]
-        if not due:
-            yield
-            return
-        flight = (entered, tuple(due))
-        self._reserved.append(flight)
+        cancels = self._cancel_tools - unsent
+        marks: list[tuple[int | None, tuple[str, ...]]] = [
+            (entered, (t,)) for t in cp.on_enter if t in cancels
+        ]
+        if due := tuple(t for t in cp.on_enter if t in unsent):
+            marks.append((entered, due))
+
+        def drop(mark: tuple[int | None, tuple[str, ...]]) -> None:
+            for held in (marks, self._reserved, self._in_flight):
+                held.remove(mark)
+            self._wake()
+
+        def tools() -> Iterator[str]:
+            for tool_id in cp.on_enter:
+                yield tool_id
+                if tool_id in cancels:
+                    drop((entered, (tool_id,)))
+
+        self._reserved += marks
+        self._in_flight += marks
         try:
-            with self._flight(entered, *due):
-                yield
+            yield tools()
         finally:
-            self._reserved.remove(flight)
+            for mark in list(marks):
+                drop(mark)
 
     async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
@@ -970,6 +986,7 @@ class PlaybookRuntime:
                 and (e.details or e.tool in self._cancel_tools)
                 for e in events
             ):
+                self._changed_meanwhile(events)
                 self._apply(events)
             raise
 
@@ -1215,8 +1232,8 @@ class PlaybookRuntime:
             for e in self.log.events
         )
         moved, entered = False, state.checkpoint_entered_version
-        with self._entry_flight(cp, entered):
-            for tool_id in cp.on_enter:
+        with self._entry_flight(cp, entered) as on_enter:
+            for tool_id in on_enter:
                 spec = self._pb.tool(tool_id)
                 if spec.tier not in _RISKY and not held_at_entry:
                     continue
@@ -1570,8 +1587,8 @@ class PlaybookRuntime:
         if hold is not None and hold.askable:
             self._log_hold(hold)
             return
-        with self._entry_flight(cp, entered), self._moving():
-            for tool_id in cp.on_enter:
+        with self._entry_flight(cp, entered) as on_enter, self._moving():
+            for tool_id in on_enter:
                 spec = self._pb.tool(tool_id)
                 unmet = unsettled(self._pb, spec, self.state)
                 if not unmet and not skips(spec, self.state):
