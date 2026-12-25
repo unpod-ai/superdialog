@@ -11,11 +11,14 @@
 """Speed test for in-process memory, on made-up passages and a real embedding model.
 
 One lookup is what a call would do on each caller turn: turn the question into a
-vector, search the index, and read the text of the best 4 passages from SQLite. An
-asyncio event loop sends the questions to a few worker threads. The same loop runs a
-20 ms timer that stands in for audio, so its lateness shows what callers would hear.
+vector, search the index by meaning, search the word tables, and read the text of the
+best 4 passages from SQLite. The word tables are made up too. They have the size and
+spread of real ones. An asyncio event loop sends the questions to a few worker threads.
+The same loop runs a 20 ms timer that stands in for audio, so its lateness shows what
+callers would hear.
 
-Prints a Markdown report. Exits with 1 when a goal or check is missed:
+Prints a Markdown report. Exits with 1 when a goal or check is missed. The speed and
+audio goals must be met twice, by meaning only and with word search:
 
   speed  at least 99% of lookups finish in under 50 ms, with 20 asked at once
   audio  the timer's 99th percentile is at most 5 ms later than with no lookups
@@ -40,6 +43,7 @@ import itertools
 import json
 import os
 import platform
+import re
 import resource
 import shutil
 import sqlite3
@@ -48,6 +52,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +93,10 @@ SHA256 = {
 # Only cgroup version 2 has this file. An older system shows "no limit found".
 CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
 DIM = 384
+LINKS = 32
+BUILD_EFFORT = 200
+SEARCH_EFFORT = 64
+CANDIDATES = 50  # the best of each search, which are then compared with each other
 BEST = 4
 SPEED_GOAL_MS = 50.0
 AUDIO_GOAL_MS = 5.0
@@ -99,6 +108,43 @@ LOOKUPS = 2_000  # in the main run, each with its own vector
 TICK_S = 0.02
 TIME_LIMIT_S = 0.5
 COLUMNS = ("wait", "embed", "search", "total")
+
+# Made-up word tables: how many different words each has, and how many of them are
+# common. The word at place p, counted from 0, is in 1 / (1 + p / common) of the
+# passages. This matches tables made from 9,747 English Wikipedia passages with Hindi
+# translations, scaled to 50,000. The size is the same, about 175 MB. A public test
+# question has 12,000 scores to add up, or 31,000 at the 99th percentile. With the real
+# tables it was 12,000 and 32,000.
+TABLES = {
+    "latin-words": (95_000, 19.1),
+    "latin-sounds": (39_000, 15.5),
+    "hindi-words": (51_000, 10.6),
+    "hindi-sounds": (24_000, 8.7),
+}
+TABLE_PARTS = ("starts", "passages", "scores")
+TOO_COMMON = 0.1  # words in a larger share of the passages are skipped
+WORD_WEIGHT = 0.125
+
+# Short versions of the module's text rules. They do the same kind of work.
+WORD = re.compile(r"[\w\u0900-\u0963]+")
+# Accents on Latin letters, apostrophes and invisible joining characters.
+DROPPED = dict.fromkeys([*range(0x300, 0x370), 0x200C, 0x200D, 0x27, 0x2019])
+LATIN_SOUNDS = dict(
+    re.findall(
+        r"(\w+)=(\w*)",
+        "tion=sn sion=sn sch=sk chr=kr tch=c dge=j dgi=j bh=b ch=c dh=d gh=g jh=j kh=k "
+        "ph=f sh=s th=t wh=v ck=k qu=kv ce=s ci=s cy=s wa=v we=v wi=v wo=v wu=v wy=v "
+        "c=k q=k w= x=ks z=j",
+    )
+)
+LATIN_PARTS = re.compile("|".join(LATIN_SOUNDS))
+# Other marks, such as most vowel signs, are left out.
+HINDI_SOUNDS = dict.fromkeys(range(0x900, 0x964)) | str.maketrans(
+    "अआइईउऊएऐओऔऑकखगघचछजझटठतथडढदधणनङञपफबभमरऋलळवशषसहय\u0901\u0902\u0943",
+    "aaaaaaaaaaakkggccjjttttddddnnnnpfbbmrrllvssshynnr",
+)
+QUIET = re.compile("(?<=.)[aeiouyh]+")
+REPEATED = re.compile(r"(.)\1+")
 
 # A passage, then a question it answers in English, Hindi and Hinglish.
 FACTS = (
@@ -247,18 +293,100 @@ class OpenMemory:
         self._index = faiss.read_index(
             str(folder / "index.faiss"), faiss.IO_FLAG_MMAP_IFC
         )
+        self._stored = faiss.downcast_index(self._index.storage)
+        # As plain arrays, because each use of numpy's own type for files is slower.
+        self._tables = {
+            name: [
+                np.asarray(np.load(folder / f"{name}.{part}.npy", mmap_mode="r"))
+                for part in TABLE_PARTS
+            ]
+            for name in TABLES
+        }
         self._db_uri = (folder / "passages.db").as_uri() + "?mode=ro"
         self._local = threading.local()
 
-    def lookup(self, vector: np.ndarray) -> list[tuple[int, str, str, str]]:
-        """Return the best passages, read over this thread's own connection."""
+    def lookup(
+        self, vector: np.ndarray, question: str, draws: np.ndarray | None
+    ) -> list[tuple[int, str, str, str]]:
+        """Return the best passages, read over this thread's own connection.
+
+        ``draws`` picks the made-up words. Without it, this searches by meaning only.
+        """
         if not hasattr(self._local, "db"):
             self._local.db = sqlite3.connect(self._db_uri, uri=True)
-        ids = self._index.search(vector, BEST)[1][0].tolist()
+        found = self._index.search(vector, CANDIDATES)[1][0]
+        if draws is not None:
+            found = self._with_words(found, vector, question, draws)
+        ids = found[:BEST].tolist()
         marks = ",".join("?" * len(ids))
         return self._local.db.execute(
             f"SELECT id, text, title, source FROM passages WHERE id IN ({marks})", ids
         ).fetchall()
+
+    def _with_words(
+        self, found: np.ndarray, vector: np.ndarray, question: str, draws: np.ndarray
+    ) -> np.ndarray:
+        """Search by words and sounds too, and sort what was found by the joint score."""
+        words = words_of(question)
+        sounds = set(map(sound, words))
+        hindi = sum(word > "\u0900" for word in words) * 2 > len(words)
+        own, other = ("hindi", "latin") if hindi else ("latin", "hindi")
+        scores = np.zeros((2, self._index.ntotal), np.float32)
+        self._add_scores(scores[0], f"{own}-words", draws[0, : len(words)])
+        self._add_scores(scores[1], f"{other}-sounds", draws[1, : len(sounds)])
+        # Several times faster than np.argpartition, and lets other threads run.
+        best, numbers = faiss.kmax(scores, CANDIDATES)
+        ids = np.unique(np.concatenate([found, *numbers]))
+        joint = np.empty(len(ids), np.float32)
+        self._stored.compute_distance_subset(
+            1,
+            faiss.swig_ptr(vector),
+            len(ids),
+            faiss.swig_ptr(joint),
+            faiss.swig_ptr(ids),
+        )
+        joint += WORD_WEIGHT * (scores[:, ids] / best[:, :1]).sum(axis=0)
+        return ids[np.argsort(-joint)]
+
+    def _add_scores(self, scores: np.ndarray, name: str, draws: np.ndarray) -> None:
+        """Add up the scores for one made-up word per draw, a number from 0 to 1.
+
+        A draw picks a word as often as the word occurs, which is close to how often
+        questions use it. Finding real words in a sorted list takes a few microseconds
+        more.
+        """
+        starts, passages, parts = self._tables[name]
+        # Whole numbers, or numpy would first convert all of ``starts``.
+        words = np.searchsorted(starts, (draws * starts[-1]).astype(np.int64), "right")
+        first, end = starts[words - 1], starts[words]
+        kept = end - first <= TOO_COMMON * len(scores)
+        kept[np.argmin(end - first)] = True  # never skip the rarest word
+        spans = list(map(slice, first[kept].tolist(), end[kept].tolist()))
+        # One call for all words, because each one may have to wait for other threads.
+        np.add.at(
+            scores,
+            np.concatenate([passages[span] for span in spans]),
+            np.concatenate([parts[span] for span in spans]),
+        )
+
+
+def words_of(text: str) -> list[str]:
+    """Return the different words of ``text``. Hindi vowel signs stay in the word."""
+    text = unicodedata.normalize("NFD", text.lower()).translate(DROPPED)
+    return list(dict.fromkeys(WORD.findall(text)))
+
+
+def sound(word: str) -> str:
+    """Return a word's rough sound, the same for Hindi and Latin letters."""
+    if word.isdigit():
+        return word
+    if word.isascii():
+        word = LATIN_PARTS.sub(lambda part: LATIN_SOUNDS[part[0]], word)
+    else:
+        word = word.translate(HINDI_SOUNDS)
+    if word and word[0] in "eiou":
+        word = "a" + word[1:]
+    return REPEATED.sub(r"\1", QUIET.sub("", word))
 
 
 def unit(vectors: np.ndarray) -> np.ndarray:
@@ -291,19 +419,22 @@ def fetch(folder: Path, names: Iterable[str]) -> None:
 
 
 def make_questions() -> list[str]:
-    """Return the questions to ask, in a fixed mixed order.
+    """Return the questions to ask.
 
     One in five is a short reply. Memory searches for those together with the
-    caller's previous words and the start of the agent's answer, so they are longer.
+    caller's previous words and the first 150 characters of the agent's answer, so
+    they are longer. No passage has 150 characters, so the answer uses the next one too.
     """
-    plain = [(question, fact[0]) for fact in FACTS for question in fact[1:]]
+    plain = [
+        (question, f"{fact[0]} {after[0]}"[:150])
+        for fact, after in itertools.pairwise((*FACTS, FACTS[0]))
+        for question in fact[1:]
+    ]
     short = [
-        f"{question} {answer[:150]} {reply}"
+        f"{question} {answer} {reply}"
         for (question, answer), reply in zip(plain, itertools.cycle(SHORT_REPLIES))
     ]
-    mixed = [question for question, _ in plain] * 4 + short
-    np.random.default_rng(0).shuffle(mixed)
-    return mixed
+    return [question for question, _ in plain] * 4 + short
 
 
 def right_answers(embedder: Embedder) -> float:
@@ -329,15 +460,16 @@ def made_up_vectors(
     spread = real - centre
     mix = rng.standard_normal((count // 50, len(real)), np.float32)
     groups = centre + mix @ spread / len(real) ** 0.5
-    noise = rng.standard_normal((count, DIM), np.float32) * spread.std() * 0.7
+    # With 1.5, a search costs about as much as among 50,000 real passages.
+    noise = rng.standard_normal((count, DIM), np.float32) * spread.std() * 1.5
     return unit(groups[rng.integers(len(groups), size=count)] + noise)
 
 
 def write_index(path: Path, vectors: np.ndarray, rng: np.random.Generator) -> float:
     """Write the index and return how often it agrees with an exact scan."""
-    index = faiss.IndexHNSWFlat(DIM, 16, faiss.METRIC_INNER_PRODUCT)
-    index.hnsw.efConstruction = 40
-    index.hnsw.efSearch = 64
+    index = faiss.IndexHNSWFlat(DIM, LINKS, faiss.METRIC_INNER_PRODUCT)
+    index.hnsw.efConstruction = BUILD_EFFORT
+    index.hnsw.efSearch = SEARCH_EFFORT
     index.add(vectors)
     faiss.write_index(index, str(path))
     # The best match of a stored vector is itself, so it is left out.
@@ -365,6 +497,26 @@ def write_passages(path: Path, count: int, rng: np.random.Generator) -> None:
         db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?)", rows)
 
 
+def write_word_tables(folder: Path, count: int, rng: np.random.Generator) -> float:
+    """Write made-up word tables for ``count`` passages. Return their size in MB.
+
+    ``passages`` lists the passages that hold the first word, then those that hold the
+    second, and so on. ``starts`` says where each word begins, and ``scores`` what it
+    adds to the score of each passage.
+    """
+    for name, (words, common) in TABLES.items():
+        held = np.maximum(1, count / (1 + np.arange(words) / common)).astype(np.int64)
+        starts = np.concatenate([[0], np.cumsum(held)])
+        total = int(starts[-1])
+        # In order, and spread evenly over all passages.
+        place = np.arange(total) - np.repeat(starts[:-1], held) + rng.random(total)
+        passages = (place * np.repeat(count / held, held)).astype(np.int32)
+        arrays = (starts, passages, rng.random(total, np.float32))
+        for part, array in zip(TABLE_PARTS, arrays):
+            np.save(folder / f"{name}.{part}.npy", array)
+    return sum(path.stat().st_size for path in folder.glob("*.npy")) / 1e6
+
+
 async def audio_timer(late: list[float]) -> None:
     """Record how late each 20 ms tick is. A missed tick still counts."""
     due = time.perf_counter() + TICK_S
@@ -388,34 +540,49 @@ class Bench:
     """Sends bursts of questions to the memories and times each lookup.
 
     There are too few real questions to search for: the processor would still have
-    the answers in its cache. So a lookup embeds a real question, for the cost of it,
-    and then searches for the next of ``vectors``.
+    the answers in its cache. So a lookup embeds a real question and splits it into
+    words, for the cost of it. Then it searches for the next of ``vectors``, and for as
+    many made-up words as the question has.
     """
 
     def __init__(self, embedder: Embedder, vectors: np.ndarray) -> None:
         self._embedder = embedder
-        self._questions = itertools.cycle(make_questions())
+        self._rng = np.random.default_rng(1)
+        questions = make_questions()
+        # Mixed again each time. One order would repeat the same few bursts, and the
+        # slowest of those would decide the 99th percentile.
+        self._questions = (
+            questions[number]
+            for _ in itertools.count()
+            for number in self._rng.permutation(len(questions))
+        )
         self._vectors = itertools.cycle(vectors[:, None])
-        self._gaps = np.random.default_rng(1)
 
     def _work(
-        self, asked: float, question: str, vector: np.ndarray, memory: OpenMemory
+        self,
+        asked: float,
+        question: str,
+        vector: np.ndarray,
+        draws: np.ndarray | None,
+        memory: OpenMemory,
     ) -> tuple[float, float, float]:
         """Do one lookup on a worker thread."""
         started = time.perf_counter()
         self._embedder.embed(f"query: {question}")
         embedded = time.perf_counter()
-        memory.lookup(vector)
+        memory.lookup(vector, question, draws)
         done = time.perf_counter()
         return started - asked, embedded - started, done - embedded
 
     async def _ask(
-        self, pool: ThreadPoolExecutor, asked: float, memory: OpenMemory
+        self, pool: ThreadPoolExecutor, asked: float, memory: OpenMemory, words: bool
     ) -> tuple[float, float, float, float]:
         """Wait for one lookup, as an agent would. A timeout has no parts."""
         question, vector = next(self._questions), next(self._vectors)
+        # More draws than the longest question has words.
+        draws = self._rng.random((2, 64)) if words else None
         job = asyncio.get_running_loop().run_in_executor(
-            pool, self._work, asked, question, vector, memory
+            pool, self._work, asked, question, vector, draws, memory
         )
         try:
             parts = await asyncio.wait_for(job, TIME_LIMIT_S)
@@ -425,17 +592,22 @@ class Bench:
         return wait, embed, search, (time.perf_counter() - asked) * 1000
 
     async def _bursts(
-        self, pool: ThreadPoolExecutor, memories: list[OpenMemory], bursts: int, at: int
+        self,
+        pool: ThreadPoolExecutor,
+        memories: list[OpenMemory],
+        bursts: int,
+        at: int,
+        words: bool,
     ) -> Samples:
         samples = Samples()
         timer = asyncio.create_task(audio_timer(samples.late))
         for _ in range(bursts):
             # A random gap, so that bursts start anywhere between two ticks.
-            await asyncio.sleep(self._gaps.uniform(0, TICK_S))
+            await asyncio.sleep(self._rng.uniform(0, TICK_S))
             asked = time.perf_counter()
             samples.rows += await asyncio.gather(
                 *(
-                    self._ask(pool, asked, memories[number % len(memories)])
+                    self._ask(pool, asked, memories[number % len(memories)], words)
                     for number in range(at)
                 )
             )
@@ -444,13 +616,18 @@ class Bench:
         return samples
 
     def run(
-        self, memories: list[OpenMemory], bursts: int, at: int = 20, threads: int = 4
+        self,
+        memories: list[OpenMemory],
+        bursts: int,
+        at: int = 20,
+        threads: int = 4,
+        words: bool = True,
     ) -> Samples:
         """Send ``bursts`` bursts of ``at`` questions to ``threads`` threads."""
         with ThreadPoolExecutor(
             threads, initializer=faiss.omp_set_num_threads, initargs=(1,)
         ) as pool:
-            return asyncio.run(self._bursts(pool, memories, bursts, at))
+            return asyncio.run(self._bursts(pool, memories, bursts, at, words))
 
 
 @contextmanager
@@ -548,6 +725,7 @@ def table(runs: list[dict[str, Any]]) -> list[str]:
     lines = [
         "",
         "Times are in ms, typical / 99th percentile. Search includes reading the text.",
+        "All runs search by words too, except the one by meaning only.",
         "Wait, embed and search leave out lookups over 0.5 s. The total has them all.",
         "RAM is for the whole process, with the model and leftovers of the test data.",
         "",
@@ -594,22 +772,24 @@ def first_lookups(bench: Bench, folders: list[Path]) -> tuple[Samples, int]:
 
 
 def judge(
-    quiet: dict[str, Any], busy: dict[str, Any], same: float, right: float
+    quiet: dict[str, Any], busy: dict[str, dict[str, Any]], same: float, right: float
 ) -> dict[str, Any]:
-    """Compare the main run with its goals, and check that the answers are right."""
-    slowest = busy["total_ms"][1]
-    later = round(busy["audio_late_ms"][1] - quiet["audio_late_ms"][1], 2)
-    return {
-        "Speed goal": {
+    """Compare both main runs with the goals, and check that the answers are right."""
+    goals = {}
+    for name, run in busy.items():
+        slowest = run["total_ms"][1]
+        later = round(run["audio_late_ms"][1] - quiet["audio_late_ms"][1], 2)
+        goals[f"Speed goal, {name}"] = {
             "met": slowest < SPEED_GOAL_MS,
             "measured": f"99% of lookups finished within {slowest} ms. The goal is "
             f"under {SPEED_GOAL_MS:.0f} ms.",
-        },
-        "Audio goal": {
+        }
+        goals[f"Audio goal, {name}"] = {
             "met": later <= AUDIO_GOAL_MS,
             "measured": f"The 99th percentile is {later} ms later than with no "
             f"lookups. The goal is at most {AUDIO_GOAL_MS:.0f} ms.",
-        },
+        }
+    return goals | {
         "Index check": {
             "met": same >= INDEX_GOAL,
             "measured": f"The index agrees with an exact scan on {same:.1%} of the "
@@ -672,16 +852,20 @@ def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
     vectors = made_up_vectors(LOOKUPS + passages, real, rng)
     same = write_index(first / "index.faiss", vectors[LOOKUPS:], rng)
     write_passages(first / "passages.db", passages, rng)
+    tables_mb = write_word_tables(first, passages, rng)
 
     bench = Bench(embedder, vectors[:LOOKUPS].copy())
     del vectors
     memory = OpenMemory(first)
     quiet = summary("No lookups", asyncio.run(idle(1 if quick else 5)))
-    busy = summary("20 at once", bench.run([memory], bursts), 20, 4)
+    busy = {}
+    for name, words in (("meaning only", False), ("with words", True)):
+        samples = bench.run([memory], bursts, words=words)
+        busy[name] = summary(f"20 at once, {name}", samples, 20, 4)
     with only_cpus(2):
         two = bench.run([memory], bursts, 10, 2)
     cpus = "2 CPUs" if sys.platform == "linux" else "CPUs not limited"
-    runs = [quiet, busy, summary(f"2 threads, {cpus}", two, 10, 2)]
+    runs = [quiet, *busy.values(), summary(f"2 threads, {cpus}", two, 10, 2)]
     flood = bench.run([memory], bursts // 5, 60)
     runs.append(summary("60 at once", flood, 60, 4))
 
@@ -706,7 +890,8 @@ def measure(model_dir: Path, work: Path, quick: bool) -> dict[str, Any]:
     return {
         "facts": {
             **machine(),
-            "Passages": f"{passages:,} of 150 words",
+            "Passages": f"{passages:,} of 150 words, with {tables_mb:.0f} MB of word "
+            "tables",
             "Questions": f"{min(tokens)} to {max(tokens)} tokens, typically "
             f"{int(np.median(tokens))}",
         },
