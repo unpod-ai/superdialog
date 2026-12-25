@@ -103,6 +103,7 @@ can then disagree.
 | How often do callers accept an offer, and how often do they ask something new in a few words? | The language test on real questions | Change the rule for short replies. That does not change the memory file |
 | Does Hinglish that is mostly Hindi words reach 80%? In the stand-in test it reached 71 to 73% | The language test on real questions | Try having the agent's model write the search text in the language of the documents. Otherwise the goal must be changed before release |
 | Do the other languages stay above 80% with 50,000 passages and real callers? With 10,000 to 20,000 passages and no real callers, Hindi questions about English documents reached 80 to 88% | The language test on real questions | Test another multilingual model. It must pass both tests |
+| Should a call's own document always keep a place beside a memory with translations? With it, 40 made-up Hindi questions about such documents found the right one in 85% of cases, and 43% without. Public questions about the built memory lose 1 to 4 points, only in calls that bring documents | The author, then the language test on real questions | Remove the rule, which is six lines. That does not change the memory file |
 | How much should shared words count? | The language test on real questions | Keep the provisional weights. Changing them later does not change the memory file |
 
 Step 0 has given these answers. The speeds are for 4 CPUs and 20 questions at once, one in
@@ -303,7 +304,7 @@ word tables, made here and not in the zip  --->  <cache folder>/words-1/<content
     passage, that is 279 MB and 122 MB. Unzipping took 0.4 to 0.7 seconds on the test
     laptop, not counting the checksum check. The machine needs disk space for both.
 *   **Word tables:** making them takes an estimated 3 to 10 seconds of processor time for
-    50,000 passages without translations, and 17 to 40 with them, plus about 1 GB of RAM
+    50,000 passages without translations, and 17 to 40 with them, plus up to 1.3 GB of RAM
     while it runs. They need about 60 MB more on disk without translations and 175 MB with
     them. The number in `words-1` changes when the rules for making them change. They have a
     folder of their own, because a host can also pass a folder it unpacked itself.
@@ -375,24 +376,27 @@ memory.close()                                                when the call ends
 *   **Documents only:** for small sets from another service. They are indexed in RAM in
     the background, and the agent can find them once that finishes. At 40 to 60 ms each
     on one laptop thread, 200 passages take about 10 seconds. The module accepts up to
-    500 passages this way, about 25 seconds of work, and gives an error above that,
-    telling the host to build a memory zip. Calls that pass the same documents each repeat
-    the work, one passage at a time across the whole process. Knowledge that several calls
-    use belongs in a zip. These documents are not translated, because the call has already
-    started.
+    500 passages this way, repeated ones included. That is about 25 seconds of work.
+    Above that it gives an error that tells the host to build a memory zip. Calls that
+    pass the same documents each repeat the work, one passage at a time across the whole
+    process. Knowledge that several calls use belongs in a zip. These documents are not
+    translated, because the call has already started.
 *   **Both:** the folder and the documents are scored separately, then merged by score. A
-    call's own documents are visible to that call only.
+    call's own documents are visible to that call only. They have no translations, so beside
+    a memory with translations they would often lose every place. There, the best passage of
+    the call's own documents always keeps one of the four places. See Open Questions.
 
 `open` returns when the zip is unpacked, the word tables are there, the files are checked
 and open, the embedding model is loaded and the documents are counted. Two things continue
 after that: indexing the documents, and reading the index and word tables through once, so
 that the first lookups do not wait for the disk.
 
-Calls that open the same content share one open folder. It is closed when the last of
-them closes. There is no limit on how many organizations one process can open. Each one
-of 50,000 passages needs up to 90 MB of RAM for its index and up to 175 MB for its word
-tables while they are in use, so the host must allow for that. Both are read from disk, so
-the system can drop parts that are not in use.
+Calls that open the same content from the same folder share one open copy. A zip is
+always unpacked into the same folder, so all calls that open it share. The copy is
+closed when the last of them closes. There is no limit on how many organizations one
+process can open. Each one of 50,000 passages needs up to 90 MB of RAM for its index and
+up to 175 MB for its word tables while they are in use, so the host must allow for that.
+Both are read from disk, so the system can drop parts that are not in use.
 
 ### One caller turn
 
@@ -446,10 +450,15 @@ adds the scores.
     goes for Hindi script. Comparing across scripts did harm in the test.
 *   **Sounds** are compared across scripts. Each word is reduced to a rough sound, so that
     `kitab` and `किताब` match.
-*   **Hindi in Latin letters.** A rule writes every Hindi text in Latin letters as well.
-    With a Hindi translation, a Hinglish question can then find an English passage.
+*   **Hindi in Latin letters.** In a passage with a translation, a rule also writes the Hindi
+    in Latin letters. A Hinglish question can then find an English passage. Without a
+    translation it does harm: Hinglish questions with mostly English words found 46% on
+    Hindi documents with this rule and 64% without it.
+*   **Numbers.** "1,50,000", "150,000" and "150000" are the same word. So are "1 2 3 4" and
+    "1234", because callers read codes out digit by digit. With commas or hyphens between
+    the digits, a code is hardly ever found.
 *   **Common words are skipped:** those found in more than 10% of the passages, but never
-    the rarest word of a question.
+    the rarest word of a question, nor a word that only one passage has.
 
 A passage's score is its cosine similarity, plus up to 0.125 for shared words and up to
 0.125 for shared sounds. The 50 best passages of each search are compared in this way. That
@@ -797,7 +806,7 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 |---|---|---|---|---|---|
 | 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed goal on Intel and the audio goal are met with word search, before step 2 starts | Done. Draft pull request #21 |
 | 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes | Done. Draft pull request #23 |
-| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 4, 7, 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Being built |
+| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 4, 7, 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Built and reviewed. The speed test on servers is next |
 | 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass | Done. Draft pull request #22 |
 | 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Not started |
 | 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded | Not started |
@@ -852,7 +861,8 @@ Translator (protocol)
         one translation per text, or an empty string for a text that needs none.
         Called from one thread, with up to 32 texts at a time
 
-LookupReport(content_id: str | None, status: "ok" | "incomplete" | "failed" | "timeout",
+LookupReport(content_id: str | None,
+             status: "ok" | "incomplete" | "failed" | "timeout" | "cancelled",
              wait_ms, embed_ms, search_ms: float, passages: int, best_score: float | None)
 
 configure(threads=2, cache_dir=None, model_dir=None, max_unpacked_bytes=1_000_000_000,
@@ -967,22 +977,27 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 #### 2. `scripts/bench_memory.py` (Create)
 
 *   **Type / Scope**: Python speed test.
-*   **Proposed Changes**: Build 50,000 made-up passages, then send 100 bursts of 20
-    questions, 2,000 lookups per run. Report the typical time and the 99th percentile for
-    waiting, embedding, search and the total, plus RAM, thread count and processor type. A
-    timer that should fire every 20 ms stands in for audio and reports how late it is,
-    against an idle run. Run it with and without word search. The word tables are made up
-    too, with as many different words, and as many passages for each word, as in a real
-    memory with translations. The index uses the settings of item 5. Also run:
+*   **Proposed Changes**: Build a memory of 50,000 passages with translations, then send
+    100 bursts of 20 questions, 2,000 lookups per run. Report the typical time and the 99th
+    percentile for waiting, embedding, search and the total, plus RAM, thread count and
+    processor type. A timer that should fire every 20 ms stands in for audio and reports how
+    late it is, against an idle run. Also run:
+    *   20 questions at once while a call's own documents are indexed
+    *   long caller turns, of about 12 seconds of speech
+    *   5 calls that open with 90 documents each, for the audio timer only
     *   2 CPUs, 2 threads, 10 questions at once
     *   60 questions at once, to see how many pass the half-second limit
     *   10 memories open at once
-    *   the first lookups after the file has been dropped from RAM
+    *   the first lookups after the files have been dropped from RAM
 
-    In step 0 it calls FAISS and ONNX Runtime directly. In step 2 it uses the real module.
-    From then on, it fails for the speed goal only on Intel, and reports the times on ARM.
-    A separate mode, `--check-model`, compares the compressed model with the full one on
-    public questions.
+    In step 0 it called FAISS and ONNX Runtime directly, with made-up word tables. From step
+    2 on it uses the real module. The passages are real words from public texts in any order,
+    so that each word is in as many passages as usual. The questions are real public ones.
+    The model runs for each question, but the vector that is searched for is made up, because
+    there are too few real questions: the processor would still have the answers in its
+    cache. It fails for the speed goal only on Intel, for the run with 20 questions at once,
+    and for the audio goal everywhere. A separate mode, `--check-model`, compares the
+    compressed model with the full one on public questions.
 *   **Why**: It decides whether to continue, and catches slowdowns later.
 
 #### 3. `src/superdialog/memory/__init__.py` (Extend) and `errors.py` (Create)
@@ -1087,22 +1102,32 @@ a problem with it, the fallback is our own copy with 7-bit weights.
     sets `ORT_DISABLE_TELEMETRY=1` before it imports ONNX Runtime, unless the host has set
     the variable. Opening without the model raises `MemoryModelMissing`, which names the
     `fetch-model` command.
+
+    `settings.py` holds what `configure` sets, because this file, `folder.py` and `live.py`
+    all need it. So `build`, `unpack`, `verify` and `fetch_model` use the same folders and the
+    same size limit as calls.
 *   **Why**: The model can change without touching the file or call code.
 
 #### 7. `src/superdialog/memory/live.py` (Create)
 
 *   **Type / Scope**: Memory during a call.
 *   **Proposed Changes**:
-    *   **Shared folders:** a process-wide table keyed by content ID, with a count of users.
-        `close()` can be called twice safely. When the last user closes, lookups already on
-        a thread finish first, then the folder is released.
+    *   **Shared folders:** a process-wide table keyed by the folder's real path and content
+        ID, with a count of users. Not by content ID alone: only a zip is compared with its
+        checksums, and a damaged folder that a host passes must not reach other calls. Links
+        are followed once, on opening, so a link that is moved to a new version is for new
+        calls only. `close()` can be called twice safely. When the last user closes, lookups
+        already on a thread finish first, then the folder is released.
     *   **Opening:** after the checks, a background thread reads the index and word tables
         through once.
-    *   **Threads:** one queue and a fixed number of worker threads. Each worker has its own
-        read-only SQLite connection per open folder and calls `faiss.omp_set_num_threads(1)`
-        when it starts.
+    *   **Threads:** one queue and a fixed number of worker threads. Each worker calls
+        `faiss.omp_set_num_threads(1)` when it starts. Each lookup opens a read-only SQLite
+        connection, which takes less than 0.1 ms.
     *   **Cancelling:** a queued lookup is removed. One already on a thread finishes and its
-        result is dropped.
+        result is dropped. It is reported as `timeout` if the agent's time limit passed, and
+        as `cancelled` for any other reason.
+    *   **Forked processes** open their own memory. One that the parent opened raises an
+        error there, because a fork copies no threads.
     *   **`search`:** returns the best 4 passages. It takes the best 50 by vector and the
         best 50 of each word table, reads the stored vectors of all of them, and adds the
         scores as described above. If `text` has fewer than four words separated by spaces,
@@ -1113,7 +1138,12 @@ a problem with it, the fallback is our own copy with 7-bit weights.
     *   **`recall`:** for a greeting, returns `None` without searching.
         Otherwise calls `search` and lists each passage as its title and text.
     *   **Documents:** split as in `build`. More than 500 passages raises `TooManyDocuments`.
-        Their word tables are made once, before embedding starts. One background thread for
+        Their word tables are made once, before embedding starts. Splitting and making tables
+        is plain Python work, which would make audio late. So only one call works at a time,
+        calls take turns after each passage, and there is a rest of 0.1 ms between turns. In
+        a test on a laptop, 5 calls with 20 long documents or 20 calls with 100 short ones
+        made the audio timer at most 1.5 ms later at the 99th percentile. A call with one
+        short document opened within 0.03 seconds beside them. One background thread for
         the whole process embeds one passage at a time, taking turns between calls. The
         vectors go into a plain array, and a lookup compares all that are there. So few
         passages need no index. Until the end, results have `complete=False`.
@@ -1341,28 +1371,31 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 *   **Type / Scope**: Word search.
 *   **Proposed Changes**:
     *   **Text to words:** lower case. Punctuation becomes a space, and apostrophes and
-        invisible joining characters are removed. Accents are removed from Latin letters.
-        Vowel signs stay in every script.
+        invisible characters are removed. Accents are removed from Latin letters. Vowel signs
+        stay in every script. Commas inside a number such as 1,50,000 are removed, and single
+        digits with single spaces between them become one number.
     *   **Two rules for Hindi:** one writes a word in Latin letters, and one reduces a word
         in either script to a rough sound. Both are under "Word rules, as tested".
     *   **Script:** the one that most of a text's letters are in. A script with under 1% of
         the texts joins the largest one.
     *   **Tables:** one table of words for each script, and one of sounds for Latin and Hindi
         script. A passage has one row in each script's table, holding its title, text and
-        translation in that script. The Latin table also holds any Hindi text in Latin
-        letters.
+        translation in that script. In a passage with a translation, the Latin table also
+        holds the Hindi text in Latin letters.
     *   **Scores:** BM25 with k1 = 1.2, b = 0.75 and a rarity of
-        `max(ln((N - n + 0.5) / (n + 0.5)), 0.000001)`, for a word in `n` of `N` passages.
+        `ln(1 + (N - n + 0.5) / (n + 0.5))`, for a word in `n` of `N` passages.
     *   **On disk:** each table is four arrays: sorted 64-bit hashes of the words, where each
         word's list starts, the passage numbers and the score parts. They are read in place,
         so processes share one copy. A small JSON file with their sizes is written last.
     *   **Searching:** the question's words in the table of its own script, and its sounds in
         the table of the other. Each score is divided by the best score found. For sounds,
         the divisor is at least 0.7 of the score for matching every word, which is the sum of
-        the rarities. A sound that no passage has counts as `ln(2N + 1)`.
-    *   **Making tables:** `python -m superdialog.memory.words` in a separate process. It
-        writes to a temporary folder in the cache, then renames it into place, as for
-        unpacking.
+        the rarities. A sound that no passage has counts as `ln(2N + 2)`.
+    *   **Making tables:** `python -m superdialog.memory.words` in a separate process, which
+        may take 10 minutes at most. It first compares the memory with its checksums, because
+        every memory with that content ID uses the tables. It writes to a temporary folder in
+        the cache and waits until the files are on the disk, then renames it into place, as
+        for unpacking. A process makes the tables of one memory at a time.
     *   **Limits:** other scripts get a word table but no sounds. Languages written without
         spaces are searched by meaning only.
 *   **Why**: The rules will change after the test on real questions. Keeping them in one
@@ -1384,7 +1417,7 @@ No files are deleted.
 *   **Coverage**: `uv run --extra dev pytest tests/memory --cov=superdialog.memory
     --cov-fail-under=85`.
 *   **Speed**: `scripts/bench_memory.py` in a container limited to 4 CPUs, on a
-    server processor. In each of three runs, the audio timer's 99th percentile is at most
+    server processor. Its own tests are in `tests/memory/`. In each of three runs, the audio timer's 99th percentile is at most
     5 ms worse than idle. On Intel, at least 99% of lookups also finish in under 50 ms. On
     ARM, the times are recorded.
 *   **Different CPUs**: build a memory from the public test passages on one type of server
