@@ -1012,7 +1012,10 @@ tool, so it holds wherever the tool runs:
   else the latest one, and a step asks again before it makes the same booking.
   If no clear answer came to the cancellation, the booking counts as unknown.
   The two wait for each other: a cancellation goes out once a pipeline that
-  books has finished, its slow last tool included. The tool may not change a
+  books has finished, its slow last tool included. When the caller leaves a step
+  that cancels in `on_enter` during its slow look-up and books again, the new
+  booking waits for that cancellation, which is about the older booking. The
+  tool may not change a
   detail it `requires` through its `slot_updates`. A later tool of the step
   should not either: the booking would go out again when the call comes back to
   the step. Store the value in another slot.

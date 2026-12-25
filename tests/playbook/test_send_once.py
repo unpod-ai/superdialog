@@ -4,6 +4,8 @@ Regression: a side question, a second webhook or a retry after a timeout sent
 the same booking again, and a request nobody answered was reported as failed.
 """
 
+from functools import partial
+
 import anyio
 import httpx
 import pytest
@@ -1300,6 +1302,9 @@ def _untrue(rt) -> bool:
 
 _COMPENSATED = "tier: irreversible\n    compensate: cancel"
 CRM = _tool("crm", ", slot_updates: {name: id}")
+_BYE = "when: bye, judge: llm"
+_THEN_MAIL = "[{tool: create_booking}, {tool: mail}]"
+_BOOK_THEN_MAIL = "on_enter: [create_booking]\n        pipeline: mail\n"
 THEN_CRM = "[{tool: create_booking}, {tool: crm}]"
 
 
@@ -1312,6 +1317,58 @@ async def test_a_tools_own_detail_does_not_hide_what_the_caller_changed() -> Non
     assert _untrue(rt)
     _write(rt, "date", "2027-01-05")
     assert not _untrue(rt)
+
+
+async def test_a_detail_rewritten_before_the_booking_is_not_the_callers_change() -> (
+    None
+):
+    steps = "[{tool: crm}, {tool: create_booking}]"
+    rt, _ = await _booking(_stays_open(_step_runs(YAML, steps, CRM)))
+    assert not _untrue(rt)
+    _write(rt, "date", "2027-01-06")
+    assert _untrue(rt)
+    _write(rt, "date", "2027-01-05")
+    assert not _untrue(rt)
+
+
+async def test_a_detail_cleared_before_the_booking_is_not_the_callers_change() -> None:
+    times = _tool("times", ", slot_updates: {free: id}")
+    steps = "[{tool: times}, {tool: create_booking}]"
+    free = "free: {type: str, gate: soft, invalidates: [date]}"
+    yaml = _swap(YAML, "slots:\n", f"slots:\n          {free}\n")
+    rt, http = await _booking(_stays_open(_step_runs(yaml, steps, times)))
+    assert http.sent == ["times", "book"] and "date" not in rt.state.slots
+    assert not _untrue(rt)
+
+
+async def test_a_run_cut_off_after_the_booking_does_not_hide_a_new_date() -> None:
+    async def new_date() -> None:
+        _write(rt, "date", "2027-01-07")
+        await anyio.sleep_forever()
+
+    yaml = _swap(ON_ENTER_YAML, 'when: "results.booking.ok", judge: expr', _BYE)
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + _tool("mail"))
+    yaml = _swap(yaml, "[{tool: create_booking}]", _THEN_MAIL)
+    http = During(mail=new_date)
+    rt, _ = await _booking(yaml, http)
+    _write(rt, "date", "2027-01-06")
+    with anyio.move_on_after(0.05):
+        await rt.on_external(PAID)
+    assert http.sent == ["book", "book", "mail"] and _untrue(rt)
+
+
+async def test_booking_cancelled_while_another_pipeline_runs() -> None:
+    yaml = _swap(_cancellable(), "pipeline: book\n", _BOOK_THEN_MAIL)
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + _tool("mail"))
+    mail = "pipelines:\n  - {id: mail, steps: [{tool: mail}]}\n"
+    yaml = _swap(_stays_open(yaml), "pipelines:\n", mail)
+    http = During(mail=lambda: rt.on_external(OFF))
+    rt, _ = _rt(yaml, http=http)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "mail", "cancel"] and _untrue(rt)
 
 
 async def test_a_looked_up_detail_does_not_hide_what_the_caller_changed() -> None:
@@ -1437,8 +1494,8 @@ async def test_reused_booking_is_not_announced_for_a_date_changed_meanwhile() ->
 
 
 @pytest.mark.parametrize("on_enter", [False, True])
-async def test_a_step_left_cancels_after_the_booking_of_the_next(on_enter) -> None:
-    """It holds a refund ready itself, and must still wait for what is being sent."""
+async def test_the_next_booking_waits_for_a_cancellation_to_come(on_enter) -> None:
+    """The last wish counts, and the cancellation is about the older booking."""
 
     async def wait() -> None:
         await anyio.sleep(0.03)
@@ -1464,11 +1521,11 @@ async def test_a_step_left_cancels_after_the_booking_of_the_next(on_enter) -> No
             tg.start_soon(rt.redirect, "b.move", "cancel and refund")
             await anyio.sleep(0.01)
             tg.start_soon(rt.redirect, "b.confirm", "book it after all")
-    assert http.sent == ["look", "book", "cancel"]
-    assert logged == [1] and not rt.state.sent
+    assert http.sent == ["look", "cancel", "book"]
+    assert logged == [0] and len(rt.state.sent) == 1
 
 
-async def test_a_step_left_that_holds_nothing_waits_for_the_next_booking() -> None:
+async def test_two_steps_with_a_look_up_do_not_wait_for_each_other() -> None:
     async def wait() -> None:
         await anyio.sleep(0.03)
 
@@ -1486,8 +1543,83 @@ async def test_a_step_left_that_holds_nothing_waits_for_the_next_booking() -> No
             await anyio.sleep(0.01)
             http.callbacks["look"] = slow = lambda: anyio.sleep(0.06)
             tg.start_soon(rt.redirect, "b.again", "book it after all")
-    assert slow and http.sent == ["look", "look", "book", "cancel"]
-    assert not rt.state.sent
+    assert slow and http.sent == ["look", "look", "cancel", "book"]
+    assert len(rt.state.sent) == 1
+
+
+@pytest.mark.parametrize("refund", [False, True])
+@pytest.mark.parametrize("book_takes", [0, 0.08])
+@pytest.mark.parametrize("date", ["2027-01-05", "2027-01-06"])
+async def test_moved_booking_is_not_the_one_cancelled(refund, book_takes, date) -> None:
+    """The cancel body is filled in late: it must not name the new booking."""
+
+    class Desk(Http):
+        live: dict[str, str] = {}
+
+        async def __call__(self, *, url, body, **kw):
+            _, answer = await super().__call__(url=url, body=body, **kw)
+            await anyio.sleep({"look": 0.03, "book": book_takes}.get(self.sent[-1], 0))
+            if self.sent[-1] == "book":
+                self.live[answer["id"]] = body["date"]
+            if "id" in (body or {}):
+                self.live.pop(body["id"], None)
+            return 200, answer
+
+    tools = LOOK + _tool("refund", ", tier: irreversible, requires: [name]")
+    yaml = _cancellable(", body: {id: '{{ results.booking.data.id }}'}")
+    yaml = _swap(_stays_open(yaml), "tools:\n", "tools:\n" + tools)
+    entry = "[look, cancel, refund]" if refund else "[look, cancel]"
+    move = f"      - {{id: move, goal: g, on_enter: {entry}}}\n"
+    yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
+    http = Desk()
+    http.live = {}
+    rt, _ = await _booking(yaml, http)
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "cancel it")
+            await anyio.sleep(0.01)
+            _write(rt, "date", date)
+            tg.start_soon(rt.redirect, "b.confirm", "no, book this one")
+    if date == "2027-01-05":  # asks before the same booking is made again
+        assert "book" not in http.sent[1:] and _untrue(rt)
+    else:
+        assert list(http.live.values()) == [date]
+
+
+async def test_a_rewind_wakes_the_step_that_waits() -> None:
+    async def wait() -> None:
+        await anyio.sleep(0.05)
+
+    yaml = _swap(_cancellable(), "pipeline: book\n", "on_enter: [create_booking]\n")
+    yaml = _swap(_stays_open(yaml), "tools:\n", "tools:\n" + LOOK)
+    move = "      - {id: move, goal: g, on_enter: [look, cancel]}\n"
+    yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
+    rt, http = _rt(yaml, http=During(look=wait))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "cancel it")
+            await anyio.sleep(0.01)
+            version = rt.log.version
+            tg.start_soon(rt.redirect, "b.confirm", "book it after all")
+            await anyio.sleep(0.01)
+            tg.start_soon(partial(rt.rewind, version, "undo", confirmed=True))
+    assert http.sent == ["look", "cancel"] and not rt._in_flight
+
+
+async def test_a_line_during_the_look_up_does_not_wait_for_the_cancellation() -> None:
+    yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
+    move = "      - {id: move, goal: g, on_enter: [look, cancel]}\n"
+    yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
+    rt, http = await _booking(_stays_open(yaml), During(look=lambda: anyio.sleep(0.2)))
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.move", "cancel it")
+        await anyio.sleep(0.01)
+        await rt.on_user_text("hello?")
+        assert http.sent == ["book", "look"]
+    assert http.sent == ["book", "look", "cancel"]
 
 
 async def _note(logged: list[int], rt) -> None:
@@ -1540,6 +1672,11 @@ def test_loader_warns_about_details_that_do_not_tell_requests_apart(caplog) -> N
     yaml = _swap(YAML, body, body + ', guests: "{{ slots.guests or 2 }}"')
     Playbook.from_yaml(yaml)
     assert "sends ['guests'], not listed in its `requires`" in caplog.text
+    caplog.clear()
+    free = body + ', at: "{{ results.slots.data.first }}"'
+    yaml = _swap(YAML, "https://api.test/book", "https://slots.example.com/book")
+    Playbook.from_yaml(_swap(yaml, body, free))
+    assert "not listed" not in caplog.text
 
 
 @pytest.mark.parametrize("before", [False, True])

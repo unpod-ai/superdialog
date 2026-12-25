@@ -893,7 +893,7 @@ class Playbook(BaseModel):
         """What an irreversible tool sends once is told apart by ``requires``."""
         tools = {t.id: t for t in self.tools if t.tier == "irreversible" and t.requires}
         for t in tools.values():
-            used = set(re.findall(r"\bslots\.(\w+)", str([t.url, t.body])))
+            used = set(re.findall(r"(?<![\w./-])slots\.(\w+)", str([t.url, t.body])))
             if unlisted := sorted(used - set(t.requires)):
                 _log.warning(
                     "[playbook] tool %r sends %s, not listed in its `requires`: when "

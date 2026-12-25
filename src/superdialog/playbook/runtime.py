@@ -548,6 +548,7 @@ class PlaybookRuntime:
                 by=by,
             )
         )
+        self._wake()  # another entry is the current one now
         if repair_note:
             self.log.append(
                 SteeringNoteEvent(
@@ -665,9 +666,11 @@ class PlaybookRuntime:
         return state.ended or state.checkpoint_entered_version != entered
 
     def _sending(self) -> bool:
-        """The current step has a tool in flight."""
+        """The current step has a tool in flight, other than a cancellation."""
         entered = self.state.checkpoint_entered_version
-        return any(e == entered for e, _ in self._in_flight)
+        return any(
+            e == entered and set(ids) - self._cancel_tools for e, ids in self._in_flight
+        )
 
     def _busy(self) -> bool:
         """As ``_sending``, or a risky tool the step is about to run is still
@@ -696,9 +699,13 @@ class PlaybookRuntime:
             yield
         finally:
             self._in_flight.remove(flight)
-            if self._landed is not None:
-                self._landed.set()
-                self._landed = None
+            self._wake()
+
+    def _wake(self) -> None:
+        """Let everyone who waits for a tool look again."""
+        if self._landed is not None:
+            self._landed.set()
+            self._landed = None
 
     @contextmanager
     def _listen(self, heard: list[str] | None = None) -> Iterator[list[str]]:
@@ -882,9 +889,9 @@ class PlaybookRuntime:
             if left and tools[0].requires:
                 break  # entered again meanwhile: that entry waits for this one
             flights = [f for f in self._in_flight if f[0] != own]
-            if left and len(flights) < len(self._in_flight):
-                # ... and for all this one still marks, so neither may wait for
-                # ever: wait only for what is being sent.
+            if left:
+                # ... and for the cancellation this one still marks, so neither
+                # may wait for ever: wait only for what is being sent.
                 for flight in self._reserved:
                     if flight in flights:
                         flights.remove(flight)
@@ -902,7 +909,9 @@ class PlaybookRuntime:
     def _entry_flight(self, cp: Checkpoint, entered: int) -> Iterator[None]:
         """Mark the step's guarded on_enter tools for the whole run, as for a
         pipeline: an earlier one may be a slow look-up."""
-        due = [t.id for t in unsent_tools(self._pb, self.state) if t.id in cp.on_enter]
+        unsent = {t.id for t in unsent_tools(self._pb, self.state)}
+        # A cancellation too: a booking of the next step must not overtake it.
+        due = [t for t in cp.on_enter if t in unsent | self._cancel_tools]
         if not due:
             yield
             return

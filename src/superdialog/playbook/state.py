@@ -279,6 +279,10 @@ class ConversationState(BaseModel):
             for t in (playbook.tools if playbook else ())
             if t.tier == "irreversible" and t.requires
         }
+        steps = {
+            p.id: {step.tool for step in p.steps}
+            for p in (playbook.pipelines if playbook else ())
+        }
         if playbook:
             for journey in playbook.journeys.values():
                 for cp in journey.checkpoints:
@@ -309,6 +313,10 @@ class ConversationState(BaseModel):
                 call = sending.get(e.tool)
                 if call is not None and call.details is None:  # an older log
                     sending[e.tool] = call.model_copy(update={"details": now})
+                elif call is not None:  # a tool of the same run may have changed one
+                    for k, v in call.details.items():
+                        if k not in s.slots or s.slots[k].by == "tool":
+                            now[k] = v
             # Before the revert check: a revert does not un-send a request.
             freed = track_sent(s.sent, sending, e, cancelled_by, s.slots)
             s.freed_tools.update(dict.fromkeys(freed, e.version))
@@ -321,7 +329,8 @@ class ConversationState(BaseModel):
                 refused = not e.ok and 400 <= (e.status or 0) < 500
                 for tool, done in s.visit.items():
                     if e.store_as == "pipeline":
-                        done.moved = done.key not in s.sent
+                        if cancelled_by.get(tool) in steps.get(e.tool, ()):
+                            done.moved = done.key not in s.sent
                     elif cancelled_by.get(tool) == e.tool and not refused:
                         done.moved = False  # cancelled anew
             if isinstance(e, SpeechCorrectionEvent):
