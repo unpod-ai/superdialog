@@ -17,6 +17,7 @@ from urllib.request import urlopen
 import numpy as np
 from tokenizers import Tokenizer
 
+from . import settings
 from .errors import MemoryModelMissing
 
 # Recent versions of ONNX Runtime, such as 1.32, send usage data to Microsoft unless
@@ -71,8 +72,9 @@ class Embedder(Protocol):
 
 def _model_folder(model_dir: str | Path | None) -> Path:
     """The folder of this model. Another version of it gets a folder of its own."""
+    folder = model_dir or settings.current.model_dir or "~/.cache/superdialog/models"
     try:
-        return Path(model_dir or "~/.cache/superdialog/models").expanduser() / _MODEL
+        return Path(folder).expanduser() / _MODEL
     except RuntimeError as exc:
         raise MemoryModelMissing(f"{exc} Pass a full path as model_dir") from exc
 
@@ -89,9 +91,9 @@ def _is_right(path: Path, sha256: str) -> bool:
 def fetch_model(model_dir: str | Path | None = None) -> Path:
     """Download the embedding model if it is not there yet, and return ``model_dir``.
 
-    That is the folder for all models, ``~/.cache/superdialog/models`` by default. A
-    damaged file is replaced. Raises ``MemoryModelMissing`` when the download fails or
-    is not the expected file.
+    That is the folder for all models: the one that ``configure`` set, or else
+    ``~/.cache/superdialog/models``. A damaged file is replaced. Raises
+    ``MemoryModelMissing`` when the download fails or is not the expected file.
     """
     folder = _model_folder(model_dir)
     try:

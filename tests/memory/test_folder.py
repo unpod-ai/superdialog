@@ -37,6 +37,7 @@ from superdialog.memory import (
     MemoryModelMissing,
     SearchMemoryError,
     build,
+    configure,
     unpack,
     verify,
 )
@@ -47,6 +48,7 @@ from superdialog.memory.folder import (
     open_folder,
     split_documents,
 )
+from superdialog.memory.settings import Settings
 
 from .conftest import FakeEmbedder
 
@@ -262,7 +264,7 @@ def test_no_text_is_lost_or_changed(seed: int) -> None:
 @pytest.mark.parametrize("text", ["word " * 60_000, "x" * 300_000, "a. " * 100_000])
 def test_a_long_document_is_not_counted_whole_again_and_again(text: str) -> None:
     embedder = LetterEmbedder()
-    split_documents([Document(text)], embedder)
+    list(split_documents([Document(text)], embedder))
     assert embedder.counted < 40 * len(text)
 
 
@@ -279,7 +281,7 @@ def test_few_texts_are_counted_for_each_passage(space: str) -> None:
 
     embedder = Counting()
     text = space.join(f"{words(n, 20)}." for n in range(0, 40_000, 20))
-    rows = split_documents([Document(text)], embedder)
+    rows = list(split_documents([Document(text)], embedder))
     assert len(rows) > 200
     assert embedder.asked < 8 * len(rows)
 
@@ -289,7 +291,7 @@ def test_an_embedder_that_counts_too_much_does_not_hang() -> None:
         def count_tokens(self, text: str) -> int:
             return 1000 * len(text)
 
-    assert len(split_documents([Document("abc", "")], Strict())) == 3
+    assert len(list(split_documents([Document("abc", "")], Strict()))) == 3
 
 
 def test_no_piece_is_too_long_when_a_better_end_costs_more_tokens() -> None:
@@ -473,8 +475,9 @@ def test_a_path_that_exists_is_refused(
 
 
 def test_the_default_model_is_asked_for_first(tmp_path: Path) -> None:
+    configure(model_dir=tmp_path / "models")
     with pytest.raises(MemoryModelMissing):
-        build(DOCS, tmp_path / "out.zip", model_dir=tmp_path / "models")
+        build(DOCS, tmp_path / "out.zip")
     assert not (tmp_path / "out.zip").exists()
 
 
@@ -534,16 +537,17 @@ def test_a_memory_over_the_limit_is_not_built(
 ) -> None:
     size = sum(len(content) for content in files_of(acme).values())
     out = tmp_path / "out.zip"
+    configure(max_unpacked_bytes=size - 1)
     with pytest.raises(SearchMemoryError, match=f"{size} bytes.*max_unpacked_bytes"):
-        build(DOCS, out, embedder=embedder, max_unpacked_bytes=size - 1)
+        build(DOCS, out, embedder=embedder)
     assert list(tmp_path.iterdir()) == [acme]
-    build(DOCS, out, embedder=embedder, max_unpacked_bytes=size)
+    configure(max_unpacked_bytes=size)
+    build(DOCS, out, embedder=embedder)
 
 
 def test_the_limit_is_one_gigabyte_by_default() -> None:
-    for function in (build, build_memory, unpack, verify):
-        limit = inspect.signature(function).parameters["max_unpacked_bytes"]
-        assert limit.default == 1_000_000_000
+    limit = inspect.signature(configure).parameters["max_unpacked_bytes"]
+    assert limit.default == Settings().max_unpacked_bytes == 1_000_000_000
 
 
 # ---- translations ------------------------------------------------------------
@@ -729,14 +733,9 @@ def test_the_limit_also_holds_for_the_previous_version(
     tmp_path: Path, embedder: FakeEmbedder
 ) -> None:
     build(many_documents(100), tmp_path / "v1.zip", embedder=embedder)
+    configure(max_unpacked_bytes=100_000)
     with pytest.raises(SearchMemoryError, match=r"v1\.zip.*max_unpacked_bytes"):
-        build(
-            DOCS,
-            tmp_path / "v2.zip",
-            previous=tmp_path / "v1.zip",
-            embedder=embedder,
-            max_unpacked_bytes=100_000,
-        )
+        build(DOCS, tmp_path / "v2.zip", tmp_path / "v1.zip", embedder)
 
 
 def test_a_missing_previous_version_is_an_error(
@@ -1171,14 +1170,21 @@ def test_a_compression_that_python_expands_in_ram_is_refused(
 
 def test_a_memory_over_the_limit_is_not_unpacked(acme: Path, cache: Path) -> None:
     size = sum(len(content) for content in files_of(acme).values())
-    for use in (
-        lambda: unpack(acme, cache, max_unpacked_bytes=size - 1),
-        lambda: verify(acme, max_unpacked_bytes=size - 1),
-    ):
+    configure(cache_dir=cache, max_unpacked_bytes=size - 1)
+    for use in (unpack, verify):
         with pytest.raises(SearchMemoryError, match="max_unpacked_bytes"):
-            use()
+            use(acme)
     assert not cache.exists() or list(cache.iterdir()) == []
-    unpack(acme, cache, max_unpacked_bytes=size)
+    configure(cache_dir=cache, max_unpacked_bytes=size)
+    assert unpack(acme).parent == cache
+
+
+def test_a_folder_that_is_given_comes_before_the_one_configured(
+    acme: Path, tmp_path: Path
+) -> None:
+    configure(cache_dir=tmp_path / "configured")
+    assert unpack(acme, tmp_path / "given").parent == tmp_path / "given"
+    assert not (tmp_path / "configured").exists()
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,12 @@ import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
 import superdialog.memory
-from superdialog.memory import MemoryModelMissing, SearchMemoryError, fetch_model
+from superdialog.memory import (
+    MemoryModelMissing,
+    SearchMemoryError,
+    configure,
+    fetch_model,
+)
 from superdialog.memory import embed as embed_module
 from superdialog.memory.embed import Embedder, default_embedder
 
@@ -241,6 +246,15 @@ def test_the_default_folder_is_in_the_home_folder(
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     assert fetch_model() == tmp_path / "home/.cache/superdialog/models"
+
+
+def test_configure_sets_the_default_folder(source: Path, tmp_path: Path) -> None:
+    configure(model_dir=tmp_path / "models")
+    with pytest.raises(MemoryModelMissing, match=str(tmp_path / "models")):
+        default_embedder()
+    assert fetch_model() == tmp_path / "models"
+    assert default_embedder().dim == 384
+    assert fetch_model(tmp_path / "other") == tmp_path / "other"
 
 
 def test_a_user_without_a_home_folder_is_told_to_name_one(

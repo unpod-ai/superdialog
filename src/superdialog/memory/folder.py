@@ -29,6 +29,7 @@ import faiss
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
+from . import settings
 from .embed import Embedder, default_embedder
 from .errors import (
     MemoryFileDamaged,
@@ -55,7 +56,6 @@ _BUILD_EFFORT = 200
 _SEARCH_EFFORTS = (64, 128, 256)
 _MIN_AGREEMENT = 0.95
 
-_MAX_UNPACKED_BYTES = 1_000_000_000
 _MAX_MANIFEST_BYTES = 100_000
 
 #: Where a text may be cut: at the end of a paragraph, else of a sentence or a line,
@@ -193,11 +193,11 @@ def _reading(path: Path) -> Iterator[None]:
         raise MemoryFileDamaged(f"{path} is damaged: {exc!r}") from exc
 
 
-def _check_size(name: str | Path, size: int, max_unpacked_bytes: int) -> None:
-    if size > max_unpacked_bytes:
+def _check_size(name: str | Path, size: int) -> None:
+    limit = settings.current.max_unpacked_bytes
+    if size > limit:
         raise SearchMemoryError(
-            f"{name} unpacks to {size} bytes, and max_unpacked_bytes is "
-            f"{max_unpacked_bytes}"
+            f"{name} unpacks to {size} bytes, and max_unpacked_bytes is {limit}"
         )
 
 
@@ -251,14 +251,14 @@ def _split(
 
 def split_documents(
     documents: Iterable[Document], embedder: Embedder
-) -> list[PassageRow]:
+) -> Iterator[PassageRow]:
     """The passages of ``documents``, in order.
 
     A text that appears again is left out, because its copies would take the places of
     other passages in a result. Raises ``ValueError`` for a document without text, or
     no documents at all.
     """
-    rows: dict[str, PassageRow] = {}
+    seen: set[str] = set()
     for number, document in enumerate(documents, 1):
         # Half an emoji, left by a service that cut its text, cannot be stored.
         text, title, source = (
@@ -270,10 +270,11 @@ def split_documents(
         title = next(_split(title, _MAX_TITLE_TOKENS, embedder, [_WORD_ENDS]), "")
         for piece in _split(text, _MAX_PASSAGE_TOKENS, embedder, _ENDS):
             row = PassageRow(piece, title, source)
-            rows.setdefault(row.fingerprint, row)
-    if not rows:
+            if row.fingerprint not in seen:
+                seen.add(row.fingerprint)
+                yield row
+    if not seen:
         raise ValueError("There are no documents to build a memory from")
-    return list(rows.values())
 
 
 # ---- building ----------------------------------------------------------------
@@ -371,10 +372,9 @@ def _reusable(
     embedder: Embedder,
     translator: Translator | None,
     work: Path,
-    max_unpacked_bytes: int,
 ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
     """The vectors and translations of ``previous`` that still fit, by fingerprint."""
-    with _checked(Path(previous), max_unpacked_bytes, work) as old:
+    with _checked(Path(previous), work) as old:
         with _reading(old.path / _PASSAGES), closing(old.connect()) as db:
             query = "SELECT fingerprint, translation FROM passages ORDER BY id"
             rows: list[tuple[str, str]] = db.execute(query).fetchall()
@@ -456,8 +456,6 @@ def build_memory(
     embedder: Embedder | None = None,
     translator: Translator | None = None,
     threads: int = 1,
-    model_dir: str | Path | None = None,
-    max_unpacked_bytes: int = _MAX_UNPACKED_BYTES,
 ) -> BuildReport:
     """``build``, for a caller that wants to know more than the content ID."""
     out = Path(out)
@@ -468,20 +466,18 @@ def build_memory(
     if translator is not None and not translator.label:
         raise ValueError("The translator needs a label")
     if embedder is None:
-        embedder = default_embedder(model_dir)
+        embedder = default_embedder()
     with (
         ThreadPoolExecutor(threads) as pool,
         tempfile.TemporaryDirectory(dir=out.parent, prefix="build-") as temp,
     ):
         work = Path(temp)
-        rows = split_documents(documents, embedder)
+        rows = list(split_documents(documents, embedder))
         texts = {row.fingerprint: row.embedded for row in rows}
         vectors: dict[str, np.ndarray] = {}
         translations: dict[str, str] = {}
         if previous is not None:
-            vectors, translations = _reusable(
-                previous, embedder, translator, work, max_unpacked_bytes
-            )
+            vectors, translations = _reusable(previous, embedder, translator, work)
         reused = sum(row.fingerprint in vectors for row in rows)
 
         if translator is not None:
@@ -514,7 +510,7 @@ def build_memory(
             },
         )
         size = sum(path.stat().st_size for path in (work / "memory").iterdir())
-        _check_size(out, size, max_unpacked_bytes)
+        _check_size(out, size)
         # What cannot be opened must not get a name, whatever the cause.
         open_folder(work / "memory", embedder)
         with ZipFile(work / "memory.zip", "w", ZIP_DEFLATED) as archive:
@@ -531,8 +527,6 @@ def build(
     embedder: Embedder | None = None,
     translator: Translator | None = None,
     threads: int = 1,
-    model_dir: str | Path | None = None,
-    max_unpacked_bytes: int = _MAX_UNPACKED_BYTES,
 ) -> str:
     """Build a memory from ``documents`` as the zip ``out``; return its content ID.
 
@@ -543,16 +537,10 @@ def build(
     folder does not, and ``ValueError`` for a document without text or a wrong answer
     from ``embedder`` or ``translator``. An index that misses too many matches, or files
     longer than ``max_unpacked_bytes`` together, raise ``SearchMemoryError``.
+    ``configure`` sets that limit, and where the default model is.
     """
     return build_memory(
-        documents,
-        out,
-        previous,
-        embedder,
-        translator,
-        threads,
-        model_dir,
-        max_unpacked_bytes,
+        documents, out, previous, embedder, translator, threads
     ).content_id
 
 
@@ -710,11 +698,11 @@ def _zipped_manifest(archive: ZipFile) -> tuple[Manifest, bytes]:
     return manifest, raw
 
 
-def _unzip(archive: ZipFile, folder: Path, max_unpacked_bytes: int) -> OpenFolder:
+def _unzip(archive: ZipFile, folder: Path) -> OpenFolder:
     """Unpack the memory into a new ``folder`` and check every byte of it."""
     manifest, raw = _zipped_manifest(archive)
     size = len(raw) + sum(file.bytes for file in manifest.files.values())
-    _check_size(archive.filename or "", size, max_unpacked_bytes)
+    _check_size(archive.filename or "", size)
     folder.mkdir()
     for name, file in manifest.files.items():
         with (folder / name).open("wb") as unpacked:
@@ -728,9 +716,7 @@ def _unzip(archive: ZipFile, folder: Path, max_unpacked_bytes: int) -> OpenFolde
 
 
 @contextmanager
-def _checked(
-    path: Path, max_unpacked_bytes: int, work: Path | None = None
-) -> Iterator[OpenFolder]:
+def _checked(path: Path, work: Path | None = None) -> Iterator[OpenFolder]:
     """The memory at ``path``, a zip or a folder, after checking every byte.
 
     A zip is unpacked into a temporary folder, inside ``work`` if it is given.
@@ -743,30 +729,34 @@ def _checked(
         _writing(work or Path("the temporary folder")),
         tempfile.TemporaryDirectory(dir=work, prefix="unpack-") as temp,
     ):
-        yield _unzip(archive, Path(temp) / "memory", max_unpacked_bytes)
+        yield _unzip(archive, Path(temp) / "memory")
 
 
-def unpack(
-    zip_path: str | Path,
-    cache_dir: str | Path | None = None,
-    max_unpacked_bytes: int = _MAX_UNPACKED_BYTES,
-) -> Path:
+def cache_folder(cache_dir: str | Path | None = None) -> Path:
+    """The folder for unpacked memories and their word tables."""
+    folder = cache_dir or settings.current.cache_dir or "~/.cache/superdialog/memory"
+    try:
+        return Path(folder).expanduser()
+    except RuntimeError as exc:
+        raise SearchMemoryError(f"{exc} Pass a full path as cache_dir") from exc
+
+
+def unpack(zip_path: str | Path, cache_dir: str | Path | None = None) -> Path:
     """Unpack a memory zip into the cache, once, and return its folder.
 
-    ``cache_dir`` is ``~/.cache/superdialog/memory`` by default. The folder is named
-    after the content ID, which is read from the zip each time. A damaged folder in
-    the cache is an error and is not repaired: another process may be using it.
+    ``cache_dir`` is the one that ``configure`` set, or else
+    ``~/.cache/superdialog/memory``. The folder is named after the content ID, which is
+    read from the zip each time. A damaged folder in the cache is an error and is not
+    repaired: another process may be using it. This makes no word tables. The ``unpack``
+    command does, or else the first call to open the memory has to wait for them.
 
     ``SearchMemoryError`` itself means that no damage was found: a file cannot be read,
-    the cache cannot be written, or the files are longer than ``max_unpacked_bytes``
-    together.
+    the cache cannot be written, or the files are longer together than the
+    ``max_unpacked_bytes`` of ``configure``.
     """
     if os.path.isdir(zip_path):
         raise SearchMemoryError(f"{zip_path} is a folder. Only a zip can be unpacked")
-    try:
-        cache = Path(cache_dir or "~/.cache/superdialog/memory").expanduser()
-    except RuntimeError as exc:
-        raise SearchMemoryError(f"{exc} Pass a full path as cache_dir") from exc
+    cache = cache_folder(cache_dir)
     with _open_zip(Path(zip_path)) as archive:
         content_id = _zipped_manifest(archive)[0].content_id
         folder = cache / content_id
@@ -775,7 +765,7 @@ def unpack(
                 cache.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(dir=cache, prefix="unpack-") as temp:
                     unpacked = Path(temp) / content_id
-                    _unzip(archive, unpacked, max_unpacked_bytes)
+                    _unzip(archive, unpacked)
                     try:
                         unpacked.rename(folder)
                     except OSError:
@@ -798,12 +788,12 @@ def unpack(
     return folder
 
 
-def verify(path: str | Path, max_unpacked_bytes: int = _MAX_UNPACKED_BYTES) -> None:
+def verify(path: str | Path) -> None:
     """Check every byte of a memory zip or folder. Raises what is wrong with it.
 
     It needs no model, so it does not say whether the memory fits the one in use.
     """
-    with _checked(Path(path), max_unpacked_bytes):
+    with _checked(Path(path)):
         pass
 
 
@@ -816,6 +806,7 @@ __all__ = [
     "Translator",
     "build",
     "build_memory",
+    "cache_folder",
     "open_folder",
     "read_manifest",
     "split_documents",

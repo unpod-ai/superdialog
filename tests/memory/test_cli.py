@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -13,8 +14,10 @@ from typing import Any
 import pytest
 
 from superdialog.cli.main import main
-from superdialog.memory import MemoryModelMissing, build, unpack
+from superdialog.memory import Document, MemoryModelMissing, build, unpack
 from superdialog.memory import folder as folder_module
+from superdialog.memory import live as live_module
+from superdialog.memory import settings as settings_module
 from superdialog.memory.embed import default_embedder
 from superdialog.memory.folder import open_folder
 
@@ -28,17 +31,24 @@ class Command:
     def __init__(self, capsys: pytest.CaptureFixture[str]) -> None:
         self._capsys = capsys
 
+    def _run(self, args: tuple[str | Path, ...]) -> tuple[int, str, str]:
+        code = main(["memory", *map(str, args)])
+        # As at the end of the program. The next command is a program of its own.
+        if live_module._process is not None:
+            live_module._process.stop()
+        live_module._process = None
+        settings_module.current = settings_module.Settings()
+        return code, *self._capsys.readouterr()
+
     def ok(self, *args: str | Path) -> str:
         """What a command that works prints."""
-        code = main(["memory", *map(str, args)])
-        out, err = self._capsys.readouterr()
+        code, out, err = self._run(args)
         assert (code, err) == (0, ""), err
         return out.removesuffix("\n")
 
     def error(self, *args: str | Path) -> str:
         """The one line that a command that fails prints."""
-        code = main(["memory", *map(str, args)])
-        out, err = self._capsys.readouterr()
+        code, out, err = self._run(args)
         assert (code, out) == (1, "")
         assert err.startswith("Error: ") and err.count("\n") == 1
         return err
@@ -51,7 +61,8 @@ def command(
     embedder: FakeEmbedder,
 ) -> Command:
     """The commands, with the fake embedder in place of the model."""
-    monkeypatch.setattr(folder_module, "default_embedder", lambda model_dir: embedder)
+    for module in (folder_module, live_module):
+        monkeypatch.setattr(module, "default_embedder", lambda: embedder)
     return Command(capsys)
 
 
@@ -98,6 +109,9 @@ def test_a_memory_is_built_verified_and_unpacked(
     folder = command.ok("unpack", tmp_path / "v1.zip", "--cache-dir", tmp_path / "c")
     assert folder == str(tmp_path / "c" / content_id)
     assert command.ok("verify", folder) == "OK"
+    # Its word tables too, or the first call would have to make them.
+    made = tmp_path / "c" / "words-1" / content_id
+    assert sorted(path.name for path in made.iterdir()) == ["tables.bin", "tables.json"]
 
     # A new version embeds only the document that changed.
     write(docs, {"pool.txt": "The pool is closed today.\n"})
@@ -111,6 +125,57 @@ def test_a_memory_is_built_verified_and_unpacked(
         embedder.embedded.clear()
 
 
+def test_only_word_tables_are_made_for_a_folder(
+    command: Command, docs: Path, tmp_path: Path, embedder: FakeEmbedder
+) -> None:
+    build([Document("The pool is open.")], tmp_path / "v1.zip", embedder=embedder)
+    folder = unpack(tmp_path / "v1.zip", tmp_path / "elsewhere")
+    cache = tmp_path / "cache"
+    assert command.ok("unpack", folder, "--cache-dir", cache) == str(folder)
+    assert [path.name for path in cache.iterdir()] == ["words-1"]
+    assert [path.name for path in cache.glob("words-1/*")] == [folder.name]
+    assert [path.name for path in folder.parent.iterdir()] == [folder.name]
+
+
+@pytest.mark.parametrize("kind", ["zip", "folder"])
+def test_search_prints_what_an_agent_would_find(
+    command: Command, tmp_path: Path, embedder: FakeEmbedder, kind: str
+) -> None:
+    documents = [
+        Document("The pool is open\nfrom 9 am.", "Pool", "pool.md"),
+        Document("Rooms cost 500 rupees.", "Prices"),
+        Document("कमरा शाम तक मिल जाएगा।", source="rooms.md"),
+        Document("Parking is free."),
+        Document("Pets stay at home."),
+    ]
+    memory, cache = tmp_path / "v1.zip", tmp_path / "cache"
+    build(documents, memory, embedder=embedder)
+    if kind == "folder":
+        memory = unpack(memory, tmp_path / "elsewhere")
+
+    def search(question: str) -> list[str]:
+        printed = command.ok("search", memory, question, "--cache-dir", cache)
+        return printed.split("\n\n")
+
+    found = search("the pool is open")
+    # All words are shared, which adds 0.125 to the cosine.
+    pool, question = embedder.embed(
+        ["Pool\nThe pool is open\nfrom 9 am.", "the pool is open"], "query"
+    )
+    score = f"{pool @ question + 0.125:.3f}"
+    assert found[0] == f"{score} Pool (pool.md)\nThe pool is open\nfrom 9 am."
+    scores = [float(passage.split()[0]) for passage in found]
+    assert len(scores) == 4 and scores == sorted(scores, reverse=True)
+
+    # Without a title or a source, there is nothing in their place.
+    for question, rest in {
+        "rooms cost 500 rupees": "Prices\nRooms cost 500 rupees.",
+        "कमरा शाम तक मिल जाएगा।": "(rooms.md)\nकमरा शाम तक मिल जाएगा।",
+    }.items():
+        assert search(question)[0].split(" ", 1)[1] == rest
+    assert re.fullmatch(r"1\.\d{3}\nParking is free\.", search("parking is free.")[0])
+
+
 def test_the_model_is_fetched_and_used_from_a_folder(
     command: Command, docs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -120,16 +185,18 @@ def test_the_model_is_fetched_and_used_from_a_folder(
     folder = command.ok("fetch-model", "--model-dir", tmp_path / "models")
     assert folder == str(tmp_path / "models")
 
-    used: list[str] = []
+    used: list[Any] = []
 
-    def load(model_dir: str) -> FakeEmbedder:
-        used.append(model_dir)
+    def load() -> FakeEmbedder:
+        used.append(settings_module.current.model_dir)
         return FakeEmbedder()
 
     monkeypatch.setattr(folder_module, "default_embedder", load)
-    out = tmp_path / "out.zip"
+    monkeypatch.setattr(live_module, "default_embedder", load)
+    out, cache = tmp_path / "out.zip", tmp_path / "cache"
     command.ok("build", docs, out, "--model-dir", folder)  # as a script passes it on
-    assert used == [str(tmp_path / "models")]
+    command.ok("search", out, "pool", "--model-dir", folder, "--cache-dir", cache)
+    assert used == [str(tmp_path / "models")] * 2
 
 
 @pytest.mark.parametrize("kind", ["zip", "folder"])
@@ -385,6 +452,7 @@ def test_a_missing_or_damaged_memory_is_named(
         assert str(path) in command.error("verify", path)
         cache = tmp_path / "cache"
         assert str(path) in command.error("unpack", path, "--cache-dir", cache)
+        assert str(path) in command.error("search", path, "a", "--cache-dir", cache)
         out = tmp_path / "out.zip"
         assert str(path) in command.error("build", docs, out, "--previous", path)
         assert not out.exists()
@@ -399,11 +467,10 @@ def test_a_missing_or_damaged_memory_is_named(
 def test_a_missing_model_says_how_to_get_it(
     capsys: pytest.CaptureFixture[str], docs: Path, tmp_path: Path
 ) -> None:
-    models = tmp_path / "models"
-    error = Command(capsys).error(
-        "build", docs, tmp_path / "out.zip", "--model-dir", models
-    )
-    assert f"superdialog memory fetch-model --model-dir '{models}'" in error
+    out, models = tmp_path / "out.zip", tmp_path / "models"
+    for args in (["build", docs, out], ["search", out, "pool"]):
+        error = Command(capsys).error(*args, "--model-dir", models)
+        assert f"superdialog memory fetch-model --model-dir '{models}'" in error
 
 
 @pytest.mark.parametrize("problem", [RuntimeError("odd"), KeyboardInterrupt()])
@@ -414,7 +481,7 @@ def test_no_error_shows_a_traceback(
     monkeypatch: pytest.MonkeyPatch,
     problem: BaseException,
 ) -> None:
-    def fail(model_dir: str | None) -> None:
+    def fail() -> None:
         raise problem
 
     monkeypatch.setattr(folder_module, "default_embedder", fail)
@@ -456,7 +523,9 @@ def test_the_program_starts_without_loading_the_extra() -> None:
         ["fetch-model"],
         ["build", "docs", "out.zip"],
         ["unpack", "a.zip"],
+        ["unpack", "."],
         ["verify", "a.zip"],
+        ["search", "a.zip", "pool"],
     ],
 )
 def test_the_commands_ask_for_the_extra(args: list[str]) -> None:
@@ -481,17 +550,16 @@ def test_the_real_model_builds_a_memory_that_answers(
 ) -> None:
     """Needs the model: run ``superdialog memory fetch-model`` first."""
     try:
-        model = default_embedder()
+        default_embedder()
     except MemoryModelMissing as exc:
         pytest.skip(str(exc))
     command, out = Command(capsys), tmp_path / "out.zip"
     command.ok("build", docs, out)
-    memory = open_folder(command.ok("unpack", out, "--cache-dir", tmp_path), model)
-    sources = [source for (source,) in rows_of(memory, "source")]
     questions = {
         "How much is a room?": "prices.md",
         "swimming timings kya hain": "pool.txt",
         "मुझे कमरा कब मिलेगा?": "hindi/rooms.md",
     }
-    found = memory.index.search(model.embed(list(questions), "query"), 1)[1]
-    assert [sources[row] for (row,) in found] == list(questions.values())
+    for question, source in questions.items():
+        first = command.ok("search", out, question, "--cache-dir", tmp_path / "cache")
+        assert f"({source})" in first.splitlines()[0]
