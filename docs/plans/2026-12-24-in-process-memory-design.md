@@ -284,7 +284,9 @@ word tables, made here and not in the zip  --->  <cache folder>/words-1/<content
     names the folder. Unpacking stops at a fixed limit, 1 GB unless the host changes it,
     whatever size the zip claims.
 *   **A damaged cached folder is an error, not a silent repair,** since another process
-    may be using it. The error names the folder to delete.
+    may be using it. The error names the folder and says to delete it if `verify` finds
+    damage too, because a process with too many open files can also fail to open a healthy
+    copy. A file that cannot be read is reported as that, not as damage.
 *   **Cleaning up is the host's job.** A version can be deleted once no call that could
     use it is still running. Temporary folders older than an hour were left by a crash
     and can be deleted.
@@ -476,6 +478,11 @@ a container image. The module never downloads anything during a call.
 A memory should be built and searched with the same version of ONNX Runtime. Another version
 can give slightly different vectors from the same model file.
 
+Recent versions of ONNX Runtime, such as 1.32, send usage data to Microsoft by default: a
+device ID, the computer model, the process name and similar details. The module switches this
+off before loading it. If the host's own code loads ONNX Runtime first, the host must set
+`ORT_DISABLE_TELEMETRY=1` itself.
+
 A host can supply its own function for turning text into vectors, with its own model
 label.
 
@@ -488,6 +495,7 @@ the machine's CPUs instead of the container's limit.
 | Problem | What happens |
 |---|---|
 | Zip or folder missing, incomplete, damaged or from another model | Opening it raises a specific error. The host decides whether to start the call without memory |
+| A file of the memory cannot be read, for example without permission | Opening it raises an error that names the file or folder and the cause. It does not say to delete anything |
 | Model file missing | An error when the host opens the memory, not on the first question |
 | Lookup fails, or passes the time limit (0.5 seconds by default) | It is logged and counted, and the agent replies without passages |
 | Too many questions at once | They wait in the queue until the time limit, then count as timed out |
@@ -780,7 +788,7 @@ build(documents, out, previous=None, embedder=None, translator=None, threads=1)
     -> content ID
 unpack(zip_path, cache_dir=None) -> folder path
 verify(path) -> None, or raises
-fetch_model(model_dir=None) -> folder path
+fetch_model(model_dir=None) -> model_dir, the folder that holds all models
 
 Memory (implements TurnMemory)
     await Memory.open(path=None, documents=(), embedder=None) -> Memory
@@ -826,8 +834,13 @@ Defaults: `cache_dir` is `~/.cache/superdialog/memory` and `model_dir` is
 Errors are all kinds of `SearchMemoryError`: `MemoryFileMissing`,
 `MemoryFileDamaged`, `MemoryFormatUnsupported`, `MemoryModelMismatch`,
 `MemoryModelMissing` and `TooManyDocuments`. `SearchMemoryError` itself is raised for the
-rest: a cache folder that cannot be written, a memory over the size limit, and an index that
-fails its check. Input that `build` refuses raises `ValueError`.
+rest: a file that cannot be read, a cache folder that cannot be written, a memory over the
+size limit, whether it is being built or unpacked, and an index that fails its check. No
+error quotes a passage.
+
+`build` raises `FileExistsError` if `out` exists and `FileNotFoundError` if its folder does
+not. It raises `ValueError` for documents without text and for a wrong answer from the
+translator or embedder.
 
 ### File format, version 1
 
@@ -862,7 +875,8 @@ fails its check. Input that `build` refuses raises `ValueError`.
 *   **Fingerprint:** the SHA-256 of the exact text that is embedded, which is the title, a
     line break and the passage text. Without a title there is no line break. Passages with
     the same fingerprint are stored once, with the first source. Otherwise, one text that
-    appears in several documents could fill all 4 places.
+    appears in several documents could fill all 4 places. The same text under another title
+    is a passage of its own, because the title can change what it means, as with a price.
 *   **`index.faiss`:** an `IndexHNSWFlat` using inner product. Vectors have length 1, so
     this equals cosine similarity.
 
@@ -949,9 +963,13 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 *   **Type / Scope**: Building, zipping, unpacking, checking and opening.
 *   **Proposed Changes**:
     *   `build`: split documents into passages of up to 256 tokens, counted with the
-        embedder, at paragraph ends, then sentence ends (`.`, `!`, `?` or `।`), then words.
-        Whole paragraphs are joined until the next one does not fit. Passages do not
-        overlap. Cut titles at 64 tokens. Reuse vectors from `previous` where the
+        embedder, at paragraph ends, then sentence ends, then words. Whole paragraphs are
+        joined until the next one does not fit. Passages do not overlap.
+        The end of a Markdown heading (a line that starts with 1 to 6 number signs and a
+        space) is not a paragraph end, because the heading says what the text below it is
+        about. A sentence ends at `.`, `!`, `?` or `…` followed by a space, at `।` or `॥`,
+        and at the end of a line. A full stop before a digit does not count, so that
+        `Rs. 500` stays together. Cut titles at 64 tokens. Reuse vectors from `previous` where the
         fingerprint and model label match, and translations where the fingerprint and
         translator label match. Without a translator, no translation is stored, not even
         from `previous`. Write the three files, then the zip. Refuse an `out` path that
@@ -981,7 +999,8 @@ a problem with it, the fallback is our own copy with 7-bit weights.
     text at a time, and each lookup uses one thread. The label is
     `multilingual-e5-small@614241f6/qint8-vnni/384/title-text-1`. `fetch_model` downloads
     the model and the tokenizer from the original repository, at a fixed revision, and
-    checks them against SHA-256 values stored in this file:
+    checks them against SHA-256 values stored in this file. It reads no more than the known
+    size of each file:
 
     ```text
     revision        614241f622f53c4eeff9890bdc4f31cfecc418b3
@@ -990,8 +1009,9 @@ a problem with it, the fallback is our own copy with 7-bit weights.
     ```
 
     The files go into a subfolder named after the model and revision, so two versions of
-    superdialog can share a folder. Nothing else in the module uses
-    the network. Opening without the model raises `MemoryModelMissing`, which names the
+    superdialog can share a folder. Nothing else in the module uses the network: this file
+    sets `ORT_DISABLE_TELEMETRY=1` before it imports ONNX Runtime, unless the host has set
+    the variable. Opening without the model raises `MemoryModelMissing`, which names the
     `fetch-model` command.
 *   **Why**: The model can change without touching the file or call code.
 
@@ -1033,7 +1053,7 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 
     | Command | Prints |
     |---|---|
-    | `fetch-model [--model-dir DIR]` | The folder |
+    | `fetch-model [--model-dir DIR]` | The folder to pass as `--model-dir` |
     | `build SOURCE OUT.zip [--previous ZIP_OR_FOLDER] [--threads N] [--model-dir DIR]` | Passage count, vectors reused, index agreement, content ID |
     | `unpack ZIP_OR_FOLDER [--cache-dir DIR]` | The unpacked folder. In step 1 it accepts only a zip |
     | `verify ZIP_OR_FOLDER` | "OK", after checking full checksums |
@@ -1233,8 +1253,8 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 *   **Type / Scope**: User guide and existing documentation.
 *   **Proposed Changes**: The guide covers a quick start, the file format, settings, limits,
     how to plug in another memory, and the host's duties: unpack first, delete old versions,
-    open only its own files, load only trusted documents, and confirm irreversible actions
-    in code. The other files link to it and list the new names. Add a decision: search
+    open only its own files, load only trusted documents, confirm irreversible actions in
+    code, and set `ORT_DISABLE_TELEMETRY=1` if the host loads ONNX Runtime itself. The other files link to it and list the new names. Add a decision: search
     memory is in the library, while fetching and storing files belongs to the host.
 *   **Why**: The host has duties that the module cannot enforce. Decision 13 keeps session
     storage outside the library, and the difference should be written down.
