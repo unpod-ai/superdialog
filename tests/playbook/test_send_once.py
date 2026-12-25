@@ -1744,16 +1744,19 @@ async def test_a_refund_waits_while_the_cancellation_waits_for_the_booking(
     assert http.sent == ["book", "cancel", "refund"] and not rt._in_flight
 
 
+@pytest.mark.parametrize("tier", ["", ", tier: compensable"])
 @pytest.mark.parametrize("busy", [False, True])
 async def test_only_a_step_with_more_to_do_waits_after_its_cancellation(
-    busy: bool,
+    busy: bool, tier: str
 ) -> None:
     """A refund may need what the slow tool finds; a note keeps nobody waiting."""
     pay_back = "  - {id: pay_back, steps: [{tool: refund}]}\n"
     step = "on_enter: [cancel, crm]" + (", pipeline: pay_back" if busy else "")
     tools = [_tool("crm"), _tool("refund", ", tier: compensable")]
     slow = During(crm=lambda: anyio.sleep(0.05))
-    rt, http = await _booking(_cancelling_step(step, pay_back, *tools), slow)
+    yaml = _cancelling_step(step, pay_back, *tools)
+    yaml = _swap(yaml, "https://api.test/cancel'", f"https://api.test/cancel'{tier}")
+    rt, http = await _booking(yaml, slow)
     landed: list[bool] = []
     async with anyio.create_task_group() as tg:
         tg.start_soon(rt.redirect, "b.move", "cancel it")
@@ -1771,6 +1774,8 @@ async def test_moving_a_booking_away_and_back_as_the_guide_says() -> None:
         async def __call__(self, *, url, body, **kw):
             _, answer = await super().__call__(url=url, body=body, **kw)
             if self.sent[-1] == "book":
+                if body["date"] == "2027-01-07":
+                    return 409, {}  # taken: the old booking is gone by now
                 self.live[answer["id"]] = body["date"]
                 _write(rt, "old_id", answer["id"])  # as the look-up would find it
             elif self.live.pop(body["id"], None) is None:
@@ -1787,11 +1792,12 @@ async def test_moving_a_booking_away_and_back_as_the_guide_says() -> None:
     http.live = {}
     await rt.start()
     _write(rt, "name", "Asha")
-    for date in ("2027-01-05", "2027-01-06", "2027-01-05"):
+    for day in (5, 6, 5, 7, 8):
+        date = f"2027-01-0{day}"
         _write(rt, "date", date)
         rt.log.append(AgreementEvent(given=True, tools=["create_booking"]))
         await rt.redirect("b.confirm", "go")
-        assert list(http.live.values()) == [date]
+        assert list(http.live.values()) == ([] if date == "2027-01-07" else [date])
 
 
 async def test_a_goodbye_does_not_drop_a_booking_that_waits() -> None:

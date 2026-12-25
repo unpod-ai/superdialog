@@ -1028,13 +1028,15 @@ tool, so it holds wherever the tool runs:
   then books) can do both once more when the call comes back to it, so leave it
   on `pipeline.ok`. Put both tools in a pipeline, not in `on_enter`: only there
   does one "yes" cover cancelling and booking the same details again.
-- Cancel the old booking first, and look up before the step that the new day is
-  free. A cancellation counts for the booking with the current details, so one
-  that comes last is taken for the new booking's. A caller who then moves back to
-  the earlier day ends up with no booking, and with unchanged details the only
-  booking is cancelled. If there may be no old booking, give the cancelling tool a
-  `when` on its id (`when: "slots.old_id"`) and its pipeline step
-  `on: {http_404: continue}`: the id stays in the slot when the new day is refused.
+- Cancel the old booking first. Before the step, look up its id and whether the new
+  day is free, each time: an id kept from an earlier move may be out of date. A
+  cancellation counts for the booking with the current details, so one that comes
+  last is taken for the new booking's. A caller who then moves back to the earlier
+  day ends up with no booking, and with unchanged details the only booking is
+  cancelled. If there may be no old booking, give the cancelling tool a `when` on
+  its id (`when: "slots.old_id"`) and its pipeline step `on: {http_404: continue}`:
+  the id stays in the slot when the new day is refused. Leave `run_once` off the
+  cancelling tool, or a second move does not cancel.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
   caller now wants it. It is not sent again: the call goes to `on_failure`, not
