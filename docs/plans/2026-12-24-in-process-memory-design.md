@@ -1,8 +1,9 @@
 # In-Process Memory for superdialog
 
-*   **Status:** Draft. The speed test and the prompt agent hook are in their own draft
-    pull requests. The rest is not built yet
-*   **Date:** 2026-12-24, updated 2026-12-25 with the results of step 0
+*   **Status:** Draft. The speed test (#21), the prompt agent hook (#22) and the memory
+    files (#23) are in their own draft pull requests. Search during calls is being built
+*   **Date:** 2026-12-24, updated 2026-12-25 with the results of step 0 and the decision on
+    ARM servers
 
 --------------------------------------------------------------------------------
 
@@ -59,9 +60,10 @@ can then disagree.
     model once. After that no server, account or network connection is needed.
 *   **Accepts a zip or documents.** A host can pass either, through one interface that
     works the same for playbook agents and prompt agents.
-*   **At least 99% of lookups finish in under 50 ms,** with 50,000 passages and 20
-    questions arriving at the same instant, on 4 CPUs. The time includes turning the
-    question into a vector and searching by words.
+*   **At least 99% of lookups finish in under 50 ms on Intel servers,** with 50,000
+    passages and 20 questions arriving at the same instant, on 4 CPUs. The time includes
+    turning the question into a vector and searching by words. ARM servers are slower. For
+    them the design gives measured times, not a promise. See "Speed on ARM servers".
 *   **Audio stays on time.** In 99% of cases, audio timing is no more than 5 ms later
     than when no lookups run.
 *   **Calls share an organization's memory.** Calls in one process that open the same
@@ -97,7 +99,6 @@ can then disagree.
 
 | Question | Settled by | If the answer is no |
 |---|---|---|
-| What does the speed goal promise on ARM servers? With 20 questions at once, a Neoverse-N2 needs 59 to 67 ms, and Intel 35 to 43 ms | A decision by the author. Most of the time goes into ordinary questions, so shorter search texts cannot fix it | Step 2 does not start. Step 1 can go on, because the memory file does not depend on the answer |
 | How long are callers' turns? With about 3 turns in 100 of 35 to 70 words, a simulation gave 54 ms on a Neoverse-V3 and 41 ms on Intel. The speed test has no such turns | Counting words in real calls, then adding such turns to the speed test | Use at most the last 64 tokens of a long turn for the vector. In a first test, that found the right passage 2 to 3 points less often |
 | How often do callers accept an offer, and how often do they ask something new in a few words? | The language test on real questions | Change the rule for short replies. That does not change the memory file |
 | Does Hinglish that is mostly Hindi words reach 80%? In the stand-in test it reached 71 to 73% | The language test on real questions | Try having the agent's model write the search text in the language of the documents. Otherwise the goal must be changed before release |
@@ -110,15 +111,20 @@ five of them a short reply:
 *   **Speed.** 99% of lookups finished within the times below. The goal is 50 ms. Audio met
     its goal in every run.
 
-    | Processor | Search text after a short reply | Runs | By meaning only | With word search | Goal |
+    | Processor | Search text after a short reply | Runs | By meaning only | With word search | Under 50 ms |
     |---|---|---|---|---|---|
-    | Intel Xeon 6975P-C | Shorter, as in this design | 3 | 27 to 28 ms | 35, 37 and 43 ms | Met |
-    | ARM Neoverse-N2 | Shorter, as in this design | 6 | 53 to 56 ms | 59 to 67 ms | **Missed** |
-    | Intel Xeon 6975P-C | Longer, first version | 3 | 34 ms | 40, 40 and 48 ms | Met |
-    | ARM Neoverse-V3 | Longer, first version | 3 | 56 to 57 ms | 59 to 62 ms | **Missed** |
+    | Intel Xeon 6975P-C | Shorter, as in this design | 3 | 27 to 28 ms | 35, 37 and 43 ms | Yes |
+    | ARM Neoverse-N2 | Shorter, as in this design | 6 | 53 to 56 ms | 59 to 67 ms | **No** |
+    | Intel Xeon 6975P-C | Longer, first version | 3 | 34 ms | 40, 40 and 48 ms | Yes |
+    | ARM Neoverse-V3 | Longer, first version | 3 | 56 to 57 ms | 59 to 62 ms | **No** |
 
     GitHub chooses the processor, and gave a slower ARM one for the later runs. So the
     shorter text has not been measured on the Neoverse-V3. A simulation gives 46 ms there.
+*   **Speed on ARM servers.** The author decided on 25 December 2026 that the 50 ms goal
+    covers Intel servers only. ARM servers work and keep the audio goal, but a host on ARM
+    should expect the times above, or plan for fewer calls on each server. Only one Intel
+    processor has been measured, and it is a recent one. No AMD processor has. A host with
+    another processor should run the speed test on it first.
 *   **Where the time goes on ARM.** The Neoverse-N2 takes 8 ms to turn a typical question
     into a vector, and the Neoverse-V3 took 6 ms. Intel takes 4 ms. With 20 questions on 4
     threads, five wait in line for each thread.
@@ -131,6 +137,11 @@ five of them a short reply:
     200 lookups on ARM passed the half-second limit, and 2 to 31 on Intel. In two of fifteen
     runs, both on ARM, the audio timer was also 11 and 49 ms later than idle. So `open` must
     read the index and the word tables through once.
+*   **A memory built on another type of server.** Memories of 240 passages were built on
+    Intel, AMD and ARM servers, and searched on AMD and ARM ones. The right passage was in
+    the top 4 for 98.9 to 99.2% of English questions and 97.9 to 98.2% of Hindi ones. A
+    memory from another type of server was never more than 0.1 points worse. Searching on
+    an Intel server has not been part of this check yet, because GitHub chooses the server.
 *   **The compressed model.** When question and documents share a language, it finds the
     right passage at most 0.5 points less often than the full one, on both servers, in a
     small memory of 240 passages. In larger laptop tests, by meaning only, it was 1 point
@@ -155,7 +166,8 @@ five of them a short reply:
 
 *   **Given**: A memory zip with 50,000 passages, and 20 calls in one process.
 *   **When**: All 20 callers ask a question at the same instant.
-*   **Then**: The speed and audio goals above are met, and the memory is opened once.
+*   **Then**: The audio goal is met, and on an Intel server the speed goal too. The memory
+    is opened once.
 
 ### CUJ 3: A price changes during a call
 
@@ -194,22 +206,40 @@ five of them a short reply:
 ### How it fits together
 
 ```text
- AHEAD OF TIME (host)                    IN THE PROCESS THAT RUNS superdialog
+ BEFORE CALLS, by the host                 DURING CALLS, in the host's process
 
- documents                      +--------------------------------------------------+
-    |                           |  call 1    call 2    call 3    agents            |
-    v                           |    |         |         |       with the hook     |
- build command                  |    v         v         v                          |
-    | (host's translator,       |  +----------------------------+                  |
-    v  if it has one)           |  | memory module              |                  |
- memory zip  ----- path ---->   |  |  question -> vector, words |  shared by calls:|
-   (unpacked once per machine)  |  |  both -> best passages     |  one model,      |
-   manifest.json                |  |  passages -> text          |  one open folder,|
-   index.faiss, passages.db     |  +----------------------------+  a few threads   |
-                                |       ^                                          |
- a few documents -- at start ---|-------+  indexed in RAM for that call only       |
-                                +--------------------------------------------------+
+ documents                                 caller 1     caller 2     caller 3
+    |                                         |            |            |
+    v                                         v            v            v
++------------------------------+           +------------------------------------------+
+| build                   (#23)|           | agents with the hook                     |
+|  split into passages         |           |  prompt agent (#22)                      |
+|  translate, if the host has  |           |  playbook agent (step 4)                 |
+|  a translator                |           |  one lookup per caller turn, waits half  |
+|  model: passage -> vector    |           |  a second at most                        |
++------------------------------+           +------------------------------------------+
+    |                                         | question                  ^ best 4
+    v                                         v                           | passages
+ memory zip                                +------------------------------------------+
+    manifest.json                          | memory module                    (step 2)|
+    index.faiss    vectors                 |  a queue and a few threads               |
+    passages.db    text, translations      |  1. model: question -> vector            |
+    |                                      |  2. search by meaning, words and sounds  |
+    v                                      |  3. add the scores, read the best 4      |
++------------------------------+           +------------------------------------------+
+| unpack, once per machine     |              | reads in place            | reads in RAM
+|                         (#23)|              v                           v
++------------------------------+           +-------------------------+  +-------------+
+    |                                      | open folder, one copy   |  | a call's own|
+    v                                      | for all calls and       |  | documents,  |
+ cache folder                              | processes on the machine|  | up to 500   |
+    <content ID>/          the 3 files --> |                         |  | passages    |
+    words-1/<content ID>/  word tables --> |                         |  |             |
+                           (step 2)        +-------------------------+  +-------------+
 ```
+
+The numbers are draft pull requests, and the steps are those under "Order of work". The
+model is the same file on both sides, because vectors from two models cannot be compared.
 
 There are three parts:
 
@@ -563,7 +593,8 @@ when the call ends. The organization's folder stays read-only.
 
 | Risk | What reduces it | If it still happens |
 |---|---|---|
-| Lookups take over 50 ms on ARM servers. They do today, on both tested | The shorter search text after a short reply. It is not enough on a Neoverse-N2 | A promise for each processor type, or fewer questions at once. See "Open Questions" |
+| Lookups take over 50 ms on ARM servers. They do today, on both tested | The goal covers Intel only, and the ARM times are published. The shorter search text after a short reply helps, but not enough | The host plans fewer calls on each ARM server, or uses Intel |
+| Other Intel or AMD servers are slower than the one tested | The speed test runs on any server | The host plans fewer calls on each server |
 | Hinglish that is mostly Hindi words stays below 80% | Translations and matching by sound. The test on real questions reports this group separately | Try letting the agent's model write the search text, or change the goal |
 | Word search ranks a wrong passage first because it shares small words | The weights are set again with real questions, and compared with search by meaning alone | Lower the weights |
 | A bad translation leads to the wrong passage | The agent sees only the original text, so it cannot repeat a wrong translation | The host corrects the translation and rebuilds |
@@ -762,17 +793,17 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 
 ### Order of work
 
-| Step | Work | Items | Needs | Continue when |
-|---|---|---|---|---|
-| 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed and audio goals are met with word search, before step 2 starts |
-| 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes |
-| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 4, 7, 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module |
-| 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass |
-| 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass |
-| 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded |
+| Step | Work | Items | Needs | Continue when | State |
+|---|---|---|---|---|---|
+| 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed goal on Intel and the audio goal are met with word search, before step 2 starts | Done. Draft pull request #21 |
+| 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes | Done. Draft pull request #23 |
+| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 4, 7, 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Being built |
+| 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass | Done. Draft pull request #22 |
+| 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Not started |
+| 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded | Not started |
 
-Step 3 is in a draft pull request and can ship on its own, because the hook needs none of
-the search code. Steps 1 and 2 start from its branch, which already has the package folder
+Step 3 can ship on its own, because the hook needs none of the search code. Steps 1 and 2
+start from its branch, which already has the package folder
 and `protocol.py`.
 
 Folders unpacked in step 1 stay valid in step 2, because opening one makes its missing word
@@ -789,8 +820,8 @@ follow-ups. A question passes if one of the top 4 passages contains the right an
 Results are given for each language, separately for Hinglish that is mostly Hindi words, and
 separately for names, codes and prices.
 
-Each step is at least one pull request. If the speed test misses the speed or audio goal on
-4 CPUs, stop and return to the design.
+Each step is at least one pull request. If the speed test misses the speed goal on an Intel
+server, or the audio goal on any server, stop and return to the design.
 
 ### Interfaces
 
@@ -949,9 +980,9 @@ a problem with it, the fallback is our own copy with 7-bit weights.
     *   the first lookups after the file has been dropped from RAM
 
     In step 0 it calls FAISS and ONNX Runtime directly. In step 2 it uses the real module.
+    From then on, it fails for the speed goal only on Intel, and reports the times on ARM.
     A separate mode, `--check-model`, compares the compressed model with the full one on
-    public questions. In step 1 it also searches a memory that the other type of server
-    built.
+    public questions.
 *   **Why**: It decides whether to continue, and catches slowdowns later.
 
 #### 3. `src/superdialog/memory/__init__.py` (Extend) and `errors.py` (Create)
@@ -1353,12 +1384,14 @@ No files are deleted.
 *   **Coverage**: `uv run --extra dev pytest tests/memory --cov=superdialog.memory
     --cov-fail-under=85`.
 *   **Speed**: `scripts/bench_memory.py` in a container limited to 4 CPUs, on a
-    server processor. In each of three runs, at least 99% of lookups finish in under
-    50 ms, and the audio timer's 99th percentile is at most 5 ms worse than idle.
+    server processor. In each of three runs, the audio timer's 99th percentile is at most
+    5 ms worse than idle. On Intel, at least 99% of lookups also finish in under 50 ms. On
+    ARM, the times are recorded.
 *   **Different CPUs**: build a memory from the public test passages on one type of server
     and search it on the other, by meaning only, in English and Hindi. The right passage is
     in the top 4 at most 1 point less often than with a memory built on the same server.
-    Item 2 does this as part of its model check.
+    `scripts/check_memory_files.py` does this, in a workflow that also runs the memory tests
+    on Linux.
 *   **Language**: the results of the test described under "Order of work" meet the language
     goal.
 *   **By hand**: `superdialog chat --memory` answers from a sample folder, and says so when
