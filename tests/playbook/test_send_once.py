@@ -1371,6 +1371,22 @@ async def test_booking_cancelled_while_another_pipeline_runs() -> None:
     assert http.sent == ["book", "mail", "cancel"] and _untrue(rt)
 
 
+async def test_a_new_date_during_a_move_that_reuses_the_booking() -> None:
+    async def new_date() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    steps = "[{tool: create_booking}, {tool: cancel}]"
+    yaml = _stays_open(_step_runs(_cancellable(), steps))
+    rt, http = _rt(yaml, http=During())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
+    http.callbacks["cancel"] = new_date
+    await rt.redirect("b.confirm", "go")
+    assert _untrue(rt)
+
+
 async def test_a_looked_up_detail_does_not_hide_what_the_caller_changed() -> None:
     look = _tool("look", ", tier: reversible, slot_updates: {doctor: id}")
     yaml = _swap(ON_ENTER_YAML, "tools:\n", "tools:\n" + look)
