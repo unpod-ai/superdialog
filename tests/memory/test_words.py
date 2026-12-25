@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -424,6 +425,30 @@ def test_incomplete_tables_are_made_again(
     assert [path.name for path in cache.iterdir()] == [f"words-{RULES}"]
 
 
+def test_a_long_list_of_numbers_takes_no_time() -> None:
+    started = time.monotonic()
+    assert words_module._words_of("1" + ",11" * 20_000)[-1] == "11"
+    assert time.monotonic() - started < 1  # and not 3 seconds
+
+
+def test_tables_are_on_the_disk_before_they_get_their_name(
+    memory: OpenFolder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Else a crash of the machine could leave some zeros in them, and wrong scores.
+    cache = tmp_path / "other"
+    sizes: list[int] = []
+
+    def sync(file: int) -> None:
+        assert not list(cache.glob("words-*/*"))
+        sizes.append(os.fstat(file).st_size)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    words_module._make(memory, cache)
+    [folder] = cache.glob("words-*/*")
+    names = "tables.bin", "tables.json"
+    assert sizes == [(folder / name).stat().st_size for name in names]
+
+
 def test_tables_made_by_other_rules_are_made_again(
     memory: OpenFolder, cache: Path
 ) -> None:
@@ -526,9 +551,13 @@ def break_a_page(passages: Path) -> None:
         file.write(b"\xff" * 4096)
 
 
+def one_word(passages: Path) -> None:
+    passages.write_bytes(passages.read_bytes().replace(b"Room 7", b"Pool 7"))
+
+
 @pytest.mark.parametrize(
     ("damage", "reason"),
-    [(delete_a_row, "rows are missing"), (break_a_page, "malformed")],
+    [(delete_a_row, "checksum"), (break_a_page, "checksum"), (one_word, "checksum")],
 )
 def test_a_damaged_memory_gets_no_tables(
     tmp_path: Path, embedder: FakeEmbedder, damage: Any, reason: str

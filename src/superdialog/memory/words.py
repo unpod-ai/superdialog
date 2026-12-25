@@ -33,7 +33,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .errors import MemoryFileDamaged, SearchMemoryError
-from .folder import OpenFolder, open_folder
+from .folder import OpenFolder, _open_verified
 
 #: Part of the name of the folder that holds the tables. Raise it when the rules for
 #: making them change: every machine then makes them again.
@@ -76,8 +76,8 @@ class _Cleaning(dict[int, str | None]):
 _CLEANING = _Cleaning()
 _ACCENTS = re.compile("[\u0300-\u0331]")
 #: What is not said of a number: the commas of 1,50,000, and the spaces of a code that
-#: was read out as "4 5 2 1".
-_IN_NUMBER = re.compile(r"(?<=\d),(?=(?:\d\d,)*\d{3}(?!\d))|(?<=\b\d) (?=\d\b)")
+#: was read out as "4 5 2 1". Without a limit, a long list of numbers would take minutes.
+_IN_NUMBER = re.compile(r"(?<=\d),(?=(?:\d\d,){0,6}\d{3}(?!\d))|(?<=\b\d) (?=\d\b)")
 
 
 def _words_of(text: str) -> list[str]:
@@ -507,13 +507,19 @@ class WordTables:
 
     def _write(self, folder: Path) -> None:
         """Write the tables into ``folder``, the sizes last."""
-        sizes = {}
-        with (folder / _ARRAYS).open("wb") as file:
-            for name, (rows, *arrays) in self._tables.items():
-                sizes[name] = [rows, len(arrays[0]), len(arrays[2])]
-                for part in arrays:
-                    file.write(part.tobytes())
-        (folder / _SIZES).write_text(json.dumps(sizes), encoding="utf-8")
+        sizes, parts = {}, []
+        for name, (rows, *arrays) in self._tables.items():
+            sizes[name] = [rows, len(arrays[0]), len(arrays[2])]
+            parts += arrays
+        for name, contents in (
+            (_ARRAYS, (part.tobytes() for part in parts)),
+            (_SIZES, [json.dumps(sizes).encode()]),
+        ):
+            with (folder / name).open("wb") as file:
+                file.writelines(contents)
+                file.flush()
+                # Or a crash of the machine could leave holes that nobody notices.
+                os.fsync(file.fileno())
 
 
 def _read(folder: Path, passages: int) -> WordTables | None:
@@ -646,15 +652,13 @@ def open_tables(memory: OpenFolder, cache_dir: Path) -> WordTables:
 
 
 def _make(memory: OpenFolder, cache_dir: Path) -> None:
-    """Make the tables of ``memory`` in ``cache_dir``."""
+    """Make the tables of ``memory``, which was verified, in ``cache_dir``."""
     folder = _folder(memory, cache_dir)
     folder.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache_dir, prefix="tables-") as temp:
         with closing(memory.connect()) as db:
             query = "SELECT text, title, translation FROM passages ORDER BY id"
             tables = tables_of(db.execute(query))
-        if tables._passages != memory.manifest.passages:
-            raise MemoryFileDamaged(f"{memory.path} is damaged: rows are missing")
         made = Path(temp) / folder.name
         made.mkdir()
         tables._write(made)
@@ -674,7 +678,8 @@ def _main(args: list[str]) -> None:
     """Make tables, or print one line that says what went wrong."""
     try:
         memory, cache_dir = map(Path, args)
-        _make(open_folder(memory), cache_dir)
+        # Every byte is compared, because all memories with this content ID use them.
+        _make(_open_verified(memory), cache_dir)
     except (MemoryFileDamaged, sqlite3.Error) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         sys.exit(_DAMAGED)

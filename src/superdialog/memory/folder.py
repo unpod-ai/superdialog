@@ -254,11 +254,9 @@ def split_documents(
 ) -> Iterator[PassageRow]:
     """The passages of ``documents``, in order.
 
-    A text that appears again is left out, because its copies would take the places of
-    other passages in a result. Raises ``ValueError`` for a document without text, or
-    no documents at all.
+    Raises ``ValueError`` for a document without text, or no documents at all.
     """
-    seen: set[str] = set()
+    number = 0
     for number, document in enumerate(documents, 1):
         # Half an emoji, left by a service that cut its text, cannot be stored.
         text, title, source = (
@@ -269,12 +267,20 @@ def split_documents(
             raise ValueError(f"Document {number} ({source or title!r}) has no text")
         title = next(_split(title, _MAX_TITLE_TOKENS, embedder, [_WORD_ENDS]), "")
         for piece in _split(text, _MAX_PASSAGE_TOKENS, embedder, _ENDS):
-            row = PassageRow(piece, title, source)
-            if row.fingerprint not in seen:
-                seen.add(row.fingerprint)
-                yield row
-    if not seen:
+            yield PassageRow(piece, title, source)
+    if not number:
         raise ValueError("There are no documents to build a memory from")
+
+
+def without_repeats(rows: Iterable[PassageRow]) -> list[PassageRow]:
+    """The first of all ``rows`` with the same title and text.
+
+    Its copies would take the places of other passages in a result.
+    """
+    first: dict[str, PassageRow] = {}
+    for row in rows:
+        first.setdefault(row.fingerprint, row)
+    return list(first.values())
 
 
 # ---- building ----------------------------------------------------------------
@@ -472,7 +478,7 @@ def build_memory(
         tempfile.TemporaryDirectory(dir=out.parent, prefix="build-") as temp,
     ):
         work = Path(temp)
-        rows = list(split_documents(documents, embedder))
+        rows = without_repeats(split_documents(documents, embedder))
         texts = {row.fingerprint: row.embedded for row in rows}
         vectors: dict[str, np.ndarray] = {}
         translations: dict[str, str] = {}
@@ -812,4 +818,5 @@ __all__ = [
     "split_documents",
     "unpack",
     "verify",
+    "without_repeats",
 ]

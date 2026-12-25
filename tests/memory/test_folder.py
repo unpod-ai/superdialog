@@ -47,6 +47,7 @@ from superdialog.memory.folder import (
     build_memory,
     open_folder,
     split_documents,
+    without_repeats,
 )
 from superdialog.memory.settings import Settings
 
@@ -319,7 +320,7 @@ def test_a_text_that_appears_in_several_documents_is_stored_once(
         Document("Open daily.", "Gym", "b"),
         Document(" Open daily. ", "Pool", "c"),
     ]
-    rows = split_documents(documents, embedder)
+    rows = without_repeats(split_documents(documents, embedder))
     assert [(row.title, row.source) for row in rows] == [("Pool", "a"), ("Gym", "b")]
 
 
@@ -1322,7 +1323,7 @@ def test_a_copy_under_the_wrong_content_id_is_refused(
     verify(right)  # finds nothing, so the error must not ask for it
     with pytest.raises(MemoryFileDamaged, match="Delete") as caught:
         unpack(acme, cache)
-    assert "verify" not in str(caught.value)
+    assert "verify" not in str(caught.value).replace(str(tmp_path), "")
 
 
 def test_a_cache_that_cannot_be_made_is_reported(acme: Path, tmp_path: Path) -> None:

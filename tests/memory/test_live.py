@@ -6,6 +6,8 @@ import asyncio
 import gc
 import logging
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -269,6 +271,22 @@ async def test_a_lookup_after_the_end_is_an_error(
     assert [report.status for report in reports] == ["failed"]
 
 
+async def test_a_folder_that_was_changed_does_not_reach_other_calls(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    shutil.copytree(unpack(acme), other)
+    passages = other / "passages.db"
+    passages.write_bytes(passages.read_bytes().replace(b"9 am", b"3 am"))
+    changed = await Memory.open(other, embedder=embedder)
+    memory = await Memory.open(acme, embedder=embedder)
+    assert "3 am" in texts(await changed.search("the pool is open"))[0]
+    assert texts(await memory.search("the pool is open"))[0] == POOL.text
+    changed.close()
+    memory.close()
+    await until(lambda: users() == [])
+
+
 async def test_calls_can_open_and_close_the_same_content_at_any_moment(
     acme: Path, tables: QuickTables
 ) -> None:
@@ -337,7 +355,7 @@ async def test_a_zip_that_is_replaced_while_it_is_opened(
     monkeypatch.setattr(live_module, "read_manifest", read_then_replace)
     memory = await Memory.open(acme, embedder=embedder)
     assert memory._shared is not None
-    assert list(process().folders) == [memory._shared.folder.manifest.content_id]
+    assert list(process().folders) == [memory._shared.folder.path]
     assert texts(await memory.search("is parking free for guests")) == [PARKING.text]
     memory.close()
     await until(lambda: users() == [])
@@ -349,11 +367,12 @@ async def test_a_zip_that_is_replaced_while_it_is_opened(
 async def test_an_unpacked_folder_can_be_opened_too(
     acme: Path, tmp_path: Path, embedder: FakeEmbedder
 ) -> None:
-    folder = unpack(acme, tmp_path / "elsewhere")
-    from_folder = await Memory.open(folder, embedder=embedder)
+    elsewhere = await Memory.open(unpack(acme, tmp_path / "other"), embedder=embedder)
+    in_the_cache = await Memory.open(unpack(acme), embedder=embedder)
     from_zip = await Memory.open(str(acme), embedder=embedder)
-    assert from_folder._shared is from_zip._shared
-    assert texts(await from_folder.search("the pool is open"))[0] == POOL.text
+    assert elsewhere._shared is not from_zip._shared is in_the_cache._shared
+    for memory in (elsewhere, in_the_cache):
+        assert texts(await memory.search("the pool is open"))[0] == POOL.text
 
 
 async def test_a_failed_open_leaves_nothing_open(
@@ -703,12 +722,25 @@ async def test_the_501st_passage_is_refused(
 
     monkeypatch.setattr(live_module, "split_documents", count)
     documents = [Document(f"Room {number}") for number in range(1000)]
-    with pytest.raises(TooManyDocuments, match="more than 500 passages"):
+    with pytest.raises(TooManyDocuments, match="more than 500 passages") as refused:
         await Memory.open(acme, documents, embedder)
     assert len(split) == 501, "the others would only take time"
     assert users() == []
-    memory = await Memory.open(documents=documents[:500], embedder=embedder)
+    # While the error is kept, so is the generator that had the turn of this call.
+    assert refused.value.__traceback__
+    async with asyncio.timeout(10):
+        memory = await Memory.open(documents=documents[:500], embedder=embedder)
     assert texts(await (await indexed(memory)).search("room 499"))[0] == "Room 499"
+
+
+async def test_a_repeated_passage_is_found_once_but_counts_each_time(
+    embedder: FakeEmbedder,
+) -> None:
+    # The repeats take time too, and could otherwise be any number.
+    memory = await Memory.open(documents=[POOL] * 500, embedder=embedder)
+    assert texts(await (await indexed(memory)).search("pool")) == [POOL.text]
+    with pytest.raises(TooManyDocuments):
+        await Memory.open(documents=[POOL] * 501, embedder=embedder)
 
 
 async def test_a_call_rests_after_each_passage_of_a_long_document(
@@ -726,29 +758,39 @@ async def test_a_call_rests_after_each_passage_of_a_long_document(
     long = Document(" ".join(f"word{number}" for number in range(2000)))
     memory = await Memory.open(documents=[long], embedder=embedder)
     assert memory._documents is not None
-    assert len(rests) == 2 * len(memory._documents.rows) == 16
+    # Before and in each turn, to split and to make tables. The last turns are empty.
+    assert len(rests) == 4 * (len(memory._documents.rows) + 1) == 36
 
 
-async def test_the_documents_of_one_call_at_a_time_are_prepared(
+async def test_calls_take_turns_while_their_documents_are_prepared(
     embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Each thread that does this makes audio a little later.
-    preparing = threading.Lock()
+    # With several calls at work at once, audio would be late. If a call kept its turn
+    # until it is ready, a small one would wait for all that came before it.
+    working = threading.Lock()
 
-    def split(*args: Any) -> Iterator[Any]:
-        assert preparing.acquire(blocking=False)
-        time.sleep(0.01)
-        yield from split_documents(*args)
+    def work(rows: Any) -> Iterator[Any]:
+        for row in rows:
+            assert working.acquire(blocking=False)
+            time.sleep(0.002)
+            working.release()
+            yield row
 
-    def make_tables(passages: Any) -> WordTables:
-        tables = tables_of(passages)
-        preparing.release()
-        return tables
-
-    monkeypatch.setattr(live_module, "split_documents", split)
-    monkeypatch.setattr(live_module.words, "tables_of", make_tables)
-    opening = [Memory.open(documents=[PARKING], embedder=embedder) for _ in range(5)]
-    assert len(await asyncio.gather(*opening)) == 5
+    monkeypatch.setattr(
+        live_module, "split_documents", lambda *args: work(split_documents(*args))
+    )
+    monkeypatch.setattr(
+        live_module.words, "tables_of", lambda rows: tables_of(work(rows))
+    )
+    long = Document(" ".join(f"word{number}" for number in range(10_000)))
+    large = [
+        asyncio.create_task(Memory.open(documents=[long], embedder=embedder))
+        for _ in range(3)
+    ]
+    await asyncio.sleep(0.05)
+    await Memory.open(documents=[PARKING], embedder=embedder)
+    assert not any(opening.done() for opening in large)
+    assert len(await asyncio.gather(*large)) == 3
 
 
 async def test_the_title_of_an_own_document_counts(embedder: FakeEmbedder) -> None:
@@ -766,7 +808,7 @@ def test_a_passage_that_is_indexed_during_a_lookup_may_be_missed(
     embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rows = list(split_documents([PARKING], embedder))
-    documents = live_module._Documents(rows, embedder)
+    documents = live_module._Documents(rows, embedder, threading.Lock())
 
     def search(vector: np.ndarray, text: str) -> list[Passage]:
         documents.index_next()
@@ -1044,6 +1086,7 @@ def fork_after_opening(zip_path: str, cache_dir: str) -> None:
     live_module.words._making.acquire()
     if child := os.fork():
         sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+    signal.alarm(30)  # or it would stay for ever if it hangs
     asyncio.run(ask())
     assert not live_module.words._making.locked()
     with pytest.raises(RuntimeError, match="before a fork"):

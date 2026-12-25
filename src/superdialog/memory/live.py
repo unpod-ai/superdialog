@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -39,6 +39,7 @@ from .folder import (
     read_manifest,
     split_documents,
     unpack,
+    without_repeats,
 )
 from .protocol import TIME_LIMIT_PASSED, MemoryQuery, MemoryResult
 
@@ -159,26 +160,37 @@ class _SharedFolder:
             return {number: row for number, *row in db.execute(query, ids)}
 
 
-def _pausing[T](items: Iterable[T]) -> Iterator[T]:
-    """``items``, with a very short rest before each one.
+def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
+    """``items``, each made and used in a ``turn`` that all calls share, after a rest.
 
-    While a thread runs Python code without one, the event loop is 10 to 20 ms late.
+    While threads run Python code without a rest, the event loop is 10 to 40 ms late.
+    Several that rest fill each other's rests, so only one works at a time. Close this
+    after use, or an error in between would keep the turn.
     """
-    for item in items:
-        time.sleep(0.0001)
-        yield item
+    remaining = iter(items)
+    while True:
+        time.sleep(0.0001)  # or another call would hardly ever get a turn
+        with turn:
+            time.sleep(0.0001)
+            try:
+                item = next(remaining)
+            except StopIteration:
+                return
+            yield item
 
 
 class _Documents:
     """A call's own documents, in RAM. Only the first ``indexed`` ``rows`` are found."""
 
-    def __init__(self, rows: list[PassageRow], embedder: Embedder) -> None:
+    def __init__(
+        self, rows: list[PassageRow], embedder: Embedder, turn: threading.Lock
+    ) -> None:
         self.rows = rows
         self.indexed = 0
         self.closed = False
-        self._tables = words.tables_of(
-            (row.text, row.title, "") for row in _pausing(rows)
-        )
+        texts = ((row.text, row.title, "") for row in rows)
+        with closing(_in_turns(texts, turn)) as passages:
+            self._tables = words.tables_of(passages)
         self._embedder = embedder
         self._vectors = np.empty((len(rows), embedder.dim), np.float32)
 
@@ -278,11 +290,11 @@ class _Process:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()  # for ``folders`` and their users
-        self.folders: dict[str, _SharedFolder] = {}
+        self.folders: dict[Path, _SharedFolder] = {}
         self.stopped = False  # no thread takes work any more
         self._opening: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._loading = threading.Lock()
-        self._preparing = threading.Lock()
+        self._preparing = threading.Lock()  # for one passage of a call at a time
         self._lookups: SimpleQueue[tuple[Future[Any], _Work]] = SimpleQueue()
         self._not_indexed: SimpleQueue[_Documents | None] = SimpleQueue()
         targets = [self._look_up] * settings.current.threads + [self._index]
@@ -333,18 +345,15 @@ class _Process:
                 embedder = default_embedder()
         own = shared = None
         if documents or path is None:
-            # One call at a time: with several, the rests of one are filled by others,
-            # and audio is late.
-            with self._preparing:
-                passages = _pausing(split_documents(documents, embedder))
+            split = split_documents(documents, embedder)
+            with closing(_in_turns(split, self._preparing)) as passages:
                 rows = list(islice(passages, _MAX_OWN_PASSAGES + 1))
-                if len(rows) > _MAX_OWN_PASSAGES:
-                    raise TooManyDocuments(
-                        f"The documents have more than {_MAX_OWN_PASSAGES} passages, "
-                        "which is the most a call can bring. Build a memory from them "
-                        "instead"
-                    )
-                own = _Documents(rows, embedder)
+            if len(rows) > _MAX_OWN_PASSAGES:
+                raise TooManyDocuments(
+                    f"The documents have more than {_MAX_OWN_PASSAGES} passages, which "
+                    "is the most a call can bring. Build a memory from them instead"
+                )
+            own = _Documents(without_repeats(rows), embedder, self._preparing)
         if path is not None:  # last, because no error may follow once it is counted
             shared = self._share(Path(path), embedder)
         if own is not None:
@@ -360,12 +369,13 @@ class _Process:
         # memory and makes its word tables.
         with opening:
             folder = open_folder(path if path.is_dir() else unpack(path), embedder)
-            content_id = folder.manifest.content_id  # the zip may just have changed
             cache = cache_folder()
             tables = words.open_tables(folder, cache)
             with self.lock:
+                # Not by content ID: only a zip was compared with its checksums. A
+                # damaged folder that a host passes must not reach other calls.
                 shared = self.folders.setdefault(
-                    content_id, _SharedFolder(folder, tables)
+                    folder.path, _SharedFolder(folder, tables)
                 )
                 shared.users += 1
                 is_new = shared.users == 1
@@ -467,7 +477,7 @@ class Memory:
     ) -> Memory:
         """Open the memory at ``path``, a zip or an unpacked folder, for one call.
 
-        ``documents`` are for this call only, 500 passages at most, or
+        ``documents`` are for this call only, 500 passages at most with any repeats, or
         ``TooManyDocuments`` is raised. They are indexed after this returns, and results
         are incomplete until then. ``embedder`` is the default model unless it is given.
 
@@ -528,7 +538,7 @@ class Memory:
             if shared is not None:
                 shared.users -= 1
                 if not shared.users:
-                    del self._process.folders[shared.folder.manifest.content_id]
+                    del self._process.folders[shared.folder.path]
 
     async def _look_up(self, said: tuple[str, str, str]) -> tuple[list[Passage], bool]:
         """Queue a lookup, wait for it and report it."""
