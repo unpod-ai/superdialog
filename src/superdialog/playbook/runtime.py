@@ -911,12 +911,15 @@ class PlaybookRuntime:
         """Yield the step's on_enter tools to run. The guarded ones are marked for
         the whole run, as for a pipeline: an earlier one may be a slow look-up. A
         cancellation is marked until it had its turn: a booking of the next step
-        must not overtake it, nor wait for the tools after it."""
+        must not overtake it, nor wait for the tools after it. If the step also
+        does something else, such as a refund, that waits for the whole run."""
         unsent = {t.id for t in unsent_tools(self._pb, self.state)}
         cancels = self._cancel_tools - unsent
         marks: list[tuple[int | None, tuple[str, ...]]] = [
             (entered, (t,)) for t in cp.on_enter if t in cancels
         ]
+        others = {t.id for t in self._pb.step_tools(cp) if t.tier in _RISKY}
+        busy = bool(marks and others - self._cancel_tools)
         if due := tuple(t for t in cp.on_enter if t in unsent):
             marks.append((entered, due))
 
@@ -934,7 +937,8 @@ class PlaybookRuntime:
         self._reserved += marks
         self._in_flight += marks
         try:
-            yield tools()
+            with self._flight(entered) if busy else nullcontext():
+                yield tools()
         finally:
             for mark in list(marks):
                 drop(mark)

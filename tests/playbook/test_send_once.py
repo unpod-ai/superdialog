@@ -12,6 +12,7 @@ import pytest
 
 from superdialog.playbook import toolexec
 from superdialog.playbook.events import (
+    AdvanceEvent,
     AgreementEvent,
     EventLog,
     ExternalEvent,
@@ -1715,23 +1716,124 @@ async def test_a_refund_waits_for_the_answer_to_the_cancellation(
     assert answered == [True] and http.sent.count("cancel") == 1
 
 
+@pytest.mark.parametrize("by_webhook", [False, True])
+@pytest.mark.parametrize("tier", ["", ", run_once: true", ", tier: compensable"])
+async def test_a_refund_waits_while_the_cancellation_waits_for_the_booking(
+    tier: str, by_webhook: bool
+) -> None:
+    refund = _tool("refund", ", tier: irreversible, requires: [name]")
+    pay_back = "  - {id: pay_back, steps: [{tool: refund}]}\n"
+    step = "on_enter: [cancel], pipeline: pay_back"
+    yaml = _cancelling_step(step, pay_back, refund)
+    yaml = _swap(yaml, "https://api.test/cancel'", f"https://api.test/cancel'{tier}")
+    slow = During(book=lambda: anyio.sleep(0.05), cancel=lambda: anyio.sleep(0.02))
+    rt, http = _rt(yaml, http=slow)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            if by_webhook:
+                tg.start_soon(rt.on_external, PAID)
+            else:
+                tg.start_soon(rt.redirect, "b.confirm", "go")
+            await anyio.sleep(0.01)
+            tg.start_soon(rt.redirect, "b.move", "cancel it")
+            await anyio.sleep(0.01)
+            tg.start_soon(rt.on_user_text, "yes")
+    assert http.sent == ["book", "cancel", "refund"] and not rt._in_flight
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_only_a_step_with_more_to_do_waits_after_its_cancellation(
+    busy: bool,
+) -> None:
+    """A refund may need what the slow tool finds; a note keeps nobody waiting."""
+    pay_back = "  - {id: pay_back, steps: [{tool: refund}]}\n"
+    step = "on_enter: [cancel, crm]" + (", pipeline: pay_back" if busy else "")
+    tools = [_tool("crm"), _tool("refund", ", tier: compensable")]
+    slow = During(crm=lambda: anyio.sleep(0.05))
+    rt, http = await _booking(_cancelling_step(step, pay_back, *tools), slow)
+    landed: list[bool] = []
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.redirect, "b.move", "cancel it")
+        await anyio.sleep(0.01)
+        await rt.on_user_text("okay")
+        landed.append("crm" in rt.state.tools_called)
+    assert landed == [busy]
+    assert http.sent == ["book", "cancel", "crm", *(["refund"] if busy else [])]
+
+
+async def test_moving_a_booking_away_and_back_as_the_guide_says() -> None:
+    class Desk(Http):
+        live: dict[str, str] = {}
+
+        async def __call__(self, *, url, body, **kw):
+            _, answer = await super().__call__(url=url, body=body, **kw)
+            if self.sent[-1] == "book":
+                self.live[answer["id"]] = body["date"]
+                _write(rt, "old_id", answer["id"])  # as the look-up would find it
+            elif self.live.pop(body["id"], None) is None:
+                return 404, {}
+            return 200, answer
+
+    steps = "[{tool: cancel, on: {http_404: continue}}, {tool: create_booking}]"
+    old = ", when: slots.old_id, body: {id: '{{ slots.old_id }}'}"
+    yaml = _stays_open(_step_runs(_cancellable(old), steps))
+    yaml = _swap(
+        yaml, "slots:\n", "slots:\n          old_id: {type: str, gate: soft}\n"
+    )
+    rt, http = _rt(yaml, http=Desk())
+    http.live = {}
+    await rt.start()
+    _write(rt, "name", "Asha")
+    for date in ("2027-01-05", "2027-01-06", "2027-01-05"):
+        _write(rt, "date", date)
+        rt.log.append(AgreementEvent(given=True, tools=["create_booking"]))
+        await rt.redirect("b.confirm", "go")
+        assert list(http.live.values()) == [date]
+
+
+async def test_a_goodbye_does_not_drop_a_booking_that_waits() -> None:
+    yaml = _cancelling_step("on_enter: [cancel]")
+    last = "      - {id: last, on_enter: [create_booking], terminal: true}\n"
+    yaml = _swap(yaml, "      - id: close\n", last + "      - id: close\n")
+    yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.last}]\n"
+    rt, http = await _booking(yaml, During(cancel=lambda: anyio.sleep(0.05)))
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "cancel it")
+            await anyio.sleep(0.01)
+            _write(rt, "date", "2027-01-06")
+            tg.start_soon(rt.redirect, "b.last", "no, the 6th, and bye")
+            await anyio.sleep(0.01)
+            goodbye = AdvanceEvent(
+                from_checkpoint="b.last",
+                to_checkpoint="b.last",
+                rule="interrupt:goodbye",
+                by="director",
+            )
+            tg.start_soon(rt._apply_with_entry, [goodbye], [])
+    assert http.sent == ["book", "cancel", "book"] and rt.state.ended
+
+
 @pytest.mark.parametrize("skipped", [False, True])
 async def test_a_new_booking_does_not_wait_for_what_follows_the_cancellation(
     skipped: bool,
 ) -> None:
-    yaml = _cancelling_step("on_enter: [cancel, crm]", "", _tool("crm"))
+    yaml = _cancelling_step("on_enter: [look, cancel, crm]", "", _tool("crm"))
     if skipped:
         yaml = _swap(yaml, "{id: cancel, ", "{id: cancel, when: 'not slots.date', ")
-    rt, http = await _booking(yaml, During(crm=lambda: anyio.sleep(0.2)))
+    slow = During(look=lambda: anyio.sleep(0.05), crm=lambda: anyio.sleep(0.3))
+    rt, http = await _booking(yaml, slow)
     async with anyio.create_task_group() as tg:
         tg.start_soon(rt.redirect, "b.move", "cancel it")
         await anyio.sleep(0.01)
         _write(rt, "date", "2027-01-06")
-        rt.log.append(AgreementEvent(given=True, tools=["create_booking"]))
-        with anyio.fail_after(0.1):
+        with anyio.fail_after(0.2):
             await rt.redirect("b.confirm", "no, the 6th")
     cancelled = [] if skipped else ["cancel"]
-    assert http.sent == ["book", *cancelled, "crm", "book"]
+    assert http.sent == ["book", "look", *cancelled, "crm", "book"]
 
 
 async def _note(logged: list[int], rt) -> None:
