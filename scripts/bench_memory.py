@@ -63,9 +63,12 @@ from typing import Any
 
 import faiss  # type: ignore[import]
 import numpy as np  # type: ignore[import]
-import onnxruntime as ort  # type: ignore[import]
 import psutil
 from tokenizers import Tokenizer
+
+# Recent versions send usage data to Microsoft unless this is set before they start.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+import onnxruntime as ort  # type: ignore[import]
 
 MODEL_URL = (
     "https://huggingface.co/intfloat/multilingual-e5-small/resolve/"
