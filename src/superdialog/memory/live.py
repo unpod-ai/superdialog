@@ -131,6 +131,15 @@ class _SharedFolder:
     tables: words.WordTables
     users: int = 0
 
+    @property
+    def key(self) -> tuple[Path, str]:
+        """What calls must have in common to share this.
+
+        The content ID is not enough: only a zip was compared with its checksums, and a
+        damaged folder that a host passes must not reach other calls.
+        """
+        return self.folder.path, self.folder.manifest.content_id
+
     def search(self, vector: np.ndarray, text: str) -> list[Passage]:
         """The best passages for ``vector`` and the words of ``text``."""
         index = self.folder.index
@@ -290,7 +299,7 @@ class _Process:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()  # for ``folders`` and their users
-        self.folders: dict[Path, _SharedFolder] = {}
+        self.folders: dict[tuple[Path, str], _SharedFolder] = {}
         self.stopped = False  # no thread takes work any more
         self._opening: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._loading = threading.Lock()
@@ -372,11 +381,8 @@ class _Process:
             cache = cache_folder()
             tables = words.open_tables(folder, cache)
             with self.lock:
-                # Not by content ID: only a zip was compared with its checksums. A
-                # damaged folder that a host passes must not reach other calls.
-                shared = self.folders.setdefault(
-                    folder.path, _SharedFolder(folder, tables)
-                )
+                opened = _SharedFolder(folder, tables)
+                shared = self.folders.setdefault(opened.key, opened)
                 shared.users += 1
                 is_new = shared.users == 1
         if is_new:
@@ -538,7 +544,7 @@ class Memory:
             if shared is not None:
                 shared.users -= 1
                 if not shared.users:
-                    del self._process.folders[shared.folder.path]
+                    del self._process.folders[shared.key]
 
     async def _look_up(self, said: tuple[str, str, str]) -> tuple[list[Passage], bool]:
         """Queue a lookup, wait for it and report it."""

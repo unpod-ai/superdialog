@@ -271,6 +271,20 @@ async def test_a_lookup_after_the_end_is_an_error(
     assert [report.status for report in reports] == ["failed"]
 
 
+async def test_a_link_to_a_new_version_is_for_new_calls_only(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path
+) -> None:
+    build([PARKING], tmp_path / "new.zip", embedder=embedder)
+    link = tmp_path / "current"
+    link.symlink_to(unpack(acme))
+    old = await Memory.open(link, embedder=embedder)
+    link.unlink()
+    link.symlink_to(unpack(tmp_path / "new.zip"))
+    new = await Memory.open(link, embedder=embedder)
+    assert texts(await old.search("the pool is open"))[0] == POOL.text
+    assert texts(await new.search("the pool is open")) == [PARKING.text]
+
+
 async def test_a_folder_that_was_changed_does_not_reach_other_calls(
     acme: Path, embedder: FakeEmbedder, tmp_path: Path
 ) -> None:
@@ -355,7 +369,7 @@ async def test_a_zip_that_is_replaced_while_it_is_opened(
     monkeypatch.setattr(live_module, "read_manifest", read_then_replace)
     memory = await Memory.open(acme, embedder=embedder)
     assert memory._shared is not None
-    assert list(process().folders) == [memory._shared.folder.path]
+    assert list(process().folders) == [memory._shared.key]
     assert texts(await memory.search("is parking free for guests")) == [PARKING.text]
     memory.close()
     await until(lambda: users() == [])

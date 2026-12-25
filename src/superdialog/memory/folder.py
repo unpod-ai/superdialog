@@ -601,7 +601,8 @@ def open_folder(path: str | Path, embedder: Embedder | None = None) -> OpenFolde
     size unchanged: ``verify`` does. ``embedder`` is the one the memory will be
     searched with.
     """
-    folder = Path(path).absolute()
+    # Not through a link, which may lead to a new version while a call uses this one.
+    folder = Path(os.path.realpath(path))
     manifest = _read_manifest(folder)
     if embedder is not None and (manifest.model, manifest.dim) != (
         embedder.label,
