@@ -892,7 +892,7 @@ silent (no pass-through speech is fabricated for an absent listener).
 | `handover` | `bool = False` | Inject the handover-summary instruction at this step |
 | `pipeline` | `str \| None` | Pipeline run once per entry; routes on `pipeline.ok` / `pipeline.failed` |
 | `on_enter` | `list[str] = []` | Tool ids executed on entry; failures are data, not exceptions |
-| `on_failure` | `str \| None` | Route on pipeline failure or turn-budget exhaustion |
+| `on_failure` | `str \| None` | Route on pipeline failure, turn-budget exhaustion, or an `irreversible` `on_enter` tool whose result is unknown |
 | `terminal` | `bool = False` | Entering ends the session (`SessionEndEvent`) |
 | `outcome` | `str \| None` | Outcome label recorded when the terminal checkpoint ends the session |
 | `turn_budget` | `int \| None` | User turns before a wrap-up steering note; 2 grace turns later, route to `on_failure` |
@@ -999,7 +999,8 @@ pipelines:
   `error_context`, and lets the checkpoint's `on_failure` route.
 - An `irreversible` tool whose result is unknown stops the pipeline without a
   retry. The checkpoint's `on_failure` routes, whatever `on` says; without one,
-  the `failed` branch (or its `on_exhaust`) does.
+  the `failed` branch (or its `on_exhaust`) does. A branch that says `continue`
+  is followed only for a tool without `requires`; with `requires` the run stops.
 
 #### `MiddlewareSpec`
 

@@ -987,9 +987,9 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- An `on_enter` tool that was sent and failed does not hold the script back (a
-  failed pipeline does), so
-  route on its result and keep it off terminal steps.
+- An `on_enter` tool that failed, or was turned away by `run_once`, does not hold
+  the script back (a failed pipeline does), so route on its result and keep it
+  off terminal steps.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open. Give the collecting step before it an `on_failure`
   too: its turn budget otherwise moves the call into the booking step, which
@@ -1013,19 +1013,28 @@ tool, so it holds wherever the tool runs:
   If no clear answer came to the cancellation, the booking counts as unknown.
   The two wait for each other: a cancellation goes out once a pipeline that
   books has finished, its slow last tool included. The tool may not change a
-  detail it `requires` through its `slot_updates`.
+  detail it `requires` through its `slot_updates`. A later tool of the step
+  should not either: the booking would go out again when the call comes back to
+  the step. Store the value in another slot.
+- A slot that the request sends but `requires` does not list, such as an optional
+  number of guests, does not make it a new request. When only that changes,
+  nothing is sent and the earlier result counts as a success. List it (the step
+  then asks for it), or change the booking with another tool.
 - A step does not ask again about a booking already made with these details,
   unless it would also repeat something without `requires`, such as a charge, or
   cancels that booking first. A step that moves a booking (cancels the old one,
   then books) can do both once more when the call comes back to it, so leave it
-  on `pipeline.ok`. To cancel and book the same details again on one "yes", put
-  both tools in a pipeline, not in `on_enter`.
+  on `pipeline.ok`. Put both tools in a pipeline, not in `on_enter`: only there
+  does one "yes" cover cancelling and booking the same details again, and does
+  the script still count as true when the old booking is cancelled last.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
   caller now wants it. It is not sent again: the call goes to `on_failure`, not
   to the retry or its `on_exhaust`, and the Talker says it could not be
   confirmed. Write that step's script to match. A 4xx is a plain failure and may
-  be retried.
+  be retried. An `irreversible` tool without `requires` is not retried after a
+  timeout or 5xx either. If it is optional, run it in a pipeline with
+  `on: {failed: continue}`: the steps after it then still run.
 - A booking that is on its way cannot be stopped. If the caller says "stop" and
   then asks for it again, an `irreversible` one is not sent again; a
   `compensable` one is, unless it has `run_once: true`.
@@ -1043,7 +1052,8 @@ tool, so it holds wherever the tool runs:
 
 Loading fails on an unknown key, on a key only the same pipeline sets, or on
 `requires` without a risky tier. It warns about a risky tool that would run
-with nothing to check. Not checked: a tool run as `middleware.refresh_with`
+with nothing to check, one that sends a slot it does not list, and a later tool
+that changes a detail of an earlier one. Not checked: a tool run as `middleware.refresh_with`
 or as another tool's `compensate`.
 
 ### Loop 2 — the Supervisor (opt-in)

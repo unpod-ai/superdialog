@@ -7,7 +7,7 @@ import logging
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
-from typing import Any, ContextManager, Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -142,6 +142,8 @@ class PlaybookRuntime:
         # Tools being checked or sent, by the entry of the step they run for
         # (None: a webhook handler's).
         self._in_flight: list[tuple[int | None, tuple[str, ...]]] = []
+        # Those of them that an entry only holds ready, and may itself still wait.
+        self._reserved: list[tuple[int | None, tuple[str, ...]]] = []
         #: Details some tool lists in ``requires``; empty: nothing is held back.
         self.guarded = {k for t in playbook.tools for k in t.requires}
         # Caller lines still to be judged, by version; set when that is over.
@@ -879,14 +881,14 @@ class PlaybookRuntime:
             left = own != -1 and self._left(own)
             if left and tools[0].requires:
                 break  # entered again meanwhile: that entry waits for this one
-            # ... and for all this one still marks, so neither may wait for ever.
-            # A webhook's run (None) waits for nobody once it has marked its own.
-            holds = left and any(at == own for at, _ in self._in_flight)
-            if not any(
-                (once if holds and at is not None else once | pair) & set(ids)
-                for at, ids in self._in_flight
-                if at != own
-            ):
+            flights = [f for f in self._in_flight if f[0] != own]
+            if left and len(flights) < len(self._in_flight):
+                # ... and for all this one still marks, so neither may wait for
+                # ever: wait only for what is being sent.
+                for flight in self._reserved:
+                    if flight in flights:
+                        flights.remove(flight)
+            if not any((once | pair) & set(ids) for _, ids in flights):
                 break
             waited = True
             await self._next_landing()
@@ -896,11 +898,21 @@ class PlaybookRuntime:
         for heard in self._listening:
             heard.extend(speech)
 
-    def _entry_flight(self, cp: Checkpoint, entered: int) -> ContextManager[None]:
+    @contextmanager
+    def _entry_flight(self, cp: Checkpoint, entered: int) -> Iterator[None]:
         """Mark the step's guarded on_enter tools for the whole run, as for a
         pipeline: an earlier one may be a slow look-up."""
         due = [t.id for t in unsent_tools(self._pb, self.state) if t.id in cp.on_enter]
-        return self._flight(entered, *due) if due else nullcontext()
+        if not due:
+            yield
+            return
+        flight = (entered, tuple(due))
+        self._reserved.append(flight)
+        try:
+            with self._flight(entered, *due):
+                yield
+        finally:
+            self._reserved.remove(flight)
 
     async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""

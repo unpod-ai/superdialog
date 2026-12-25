@@ -61,10 +61,11 @@ def _ekey(entity: str, key: str) -> str:
 def sent_key(tool: str, details: dict[str, Any]) -> str:
     """Identifies a request by what was agreed to. Text is compared loosely: a
     detail heard again as "asha" is not a second booking."""
-    same = {
-        k: v.strip().casefold() if isinstance(v, str) else v for k, v in details.items()
-    }
-    return canonical_json([tool, same])
+    return canonical_json([tool, {k: _same(v) for k, v in details.items()}])
+
+
+def _same(value: Any) -> Any:
+    return value.strip().casefold() if isinstance(value, str) else value
 
 
 class SlotValue(BaseModel):
@@ -88,6 +89,16 @@ class ToolResult(BaseModel):
     unknown: bool = False
     details: dict[str, Any] | None = None  # of an entry in ``sent``
     version: int
+
+
+class Visit(BaseModel):
+    """The last request of a tool that succeeded, or was reused, on this visit."""
+
+    key: str  # its ``sent_key``; "" when it was not about the current details
+    # The current details, without what a tool changed since: that is still about
+    # the same request, a caller's change is not.
+    details: dict[str, Any]
+    moved: bool = False  # the step's own run then cancelled a booking like it
 
 
 def cancels(playbook: Playbook | None) -> dict[str, str]:
@@ -231,6 +242,7 @@ class ConversationState(BaseModel):
     # ``sent_key``. Kept across a rewind: that does not un-send them.
     sent: dict[str, ToolResult] = Field(default_factory=dict)
     tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
+    visit: dict[str, Visit] = Field(default_factory=dict)  # tool -> its request
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
     scratchpad: list[str] = Field(default_factory=list)
     steering_note: str | None = None
@@ -262,6 +274,11 @@ class ConversationState(BaseModel):
         specs: dict[str, SlotSpec] = {}
         interrupt_resume: dict[str, bool] = {}
         cancelled_by = cancels(playbook)
+        guarded = {
+            t.id: t.requires
+            for t in (playbook.tools if playbook else ())
+            if t.tier == "irreversible" and t.requires
+        }
         if playbook:
             for journey in playbook.journeys.values():
                 for cp in journey.checkpoints:
@@ -283,9 +300,30 @@ class ConversationState(BaseModel):
                 calls.append(e)
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
+            now: dict[str, Any] = {}
+            if isinstance(e, ToolResultEvent) and e.ok and e.tool in guarded:
+                now = {
+                    k: s.slots[k].value if k in s.slots else None
+                    for k in guarded[e.tool]
+                }
+                call = sending.get(e.tool)
+                if call is not None and call.details is None:  # an older log
+                    sending[e.tool] = call.model_copy(update={"details": now})
             # Before the revert check: a revert does not un-send a request.
             freed = track_sent(s.sent, sending, e, cancelled_by, s.slots)
             s.freed_tools.update(dict.fromkeys(freed, e.version))
+            if isinstance(e, ToolResultEvent) and now:
+                keys = [k for k, r in s.sent.items() if r.version == e.version]
+                key = keys[0] if keys else sent_key(e.tool, now)
+                key = key if key in s.sent else ""
+                s.visit[e.tool] = Visit(key=key, details=now)
+            if isinstance(e, ToolResultEvent) and not e.reused:
+                refused = not e.ok and 400 <= (e.status or 0) < 500
+                for tool, done in s.visit.items():
+                    if e.store_as == "pipeline":
+                        done.moved = done.key not in s.sent
+                    elif cancelled_by.get(tool) == e.tool and not refused:
+                        done.moved = False  # cancelled anew
             if isinstance(e, SpeechCorrectionEvent):
                 # Speech-record fact, like utterances: applies even when its
                 # version is superseded — a revert must not un-hear what the
@@ -362,6 +400,16 @@ class ConversationState(BaseModel):
                 ):
                     continue  # never downgrade (except a caller correction)
                 unchanged = existing is not None and existing.value == e.value
+                if e.by != "tool":
+                    stale = spec.invalidates if spec and not unchanged else ()
+                    new = {_ekey(e.entity, dep): None for dep in stale}
+                    new.pop(skey, None)
+                    if existing is None or _same(existing.value) != _same(e.value):
+                        new[skey] = e.value
+                    for done in s.visit.values():
+                        done.details.update(
+                            {k: v for k, v in new.items() if k in done.details}
+                        )
                 s.slots[skey] = SlotValue(
                     value=copy.deepcopy(e.value),
                     status=e.status,
@@ -409,6 +457,7 @@ class ConversationState(BaseModel):
                     s.resume_stack_seq = s.resume_stack_seq[1:]
                 s.checkpoint_id = e.to_checkpoint
                 s.checkpoint_entered_version = e.version
+                s.visit = {}
                 s.entered_rule = e.rule
                 s.user_turns_in_checkpoint = 0
                 s.silence_count = 0

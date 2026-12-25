@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
-from .state import ConversationState, _ekey, sent_key
+from .state import ConversationState, _ekey, cancels, sent_key
 from .toolexec import details_of, skips
 
 #: Prefix of every note that holds a tool back.
@@ -176,28 +176,25 @@ def script_untrue(pb: Playbook, state: ConversationState) -> bool:
     tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
     if unsent_tools(pb, state) or (failed and any(t.requires for t in tools)):
         return True
-    done = {t for t in state.tools_called if t not in state.failed_tools}
-    anew = {t.compensate for t in tools if t.id in done}
+    cancelling = set(cancels(pb).values())
+    anew = {t.compensate for t in tools if t.id in state.visit}
     for tool in tools:  # done on this visit, but cancelled, changed or in doubt since
-        details = details_of(tool, state)
-        if details is None or tool.id not in done:
+        done = state.visit.get(tool.id)
+        if done is None:
             continue
-        booked = state.sent.get(sent_key(tool.id, details))
-        if booked is None and tool.id in anew:
-            continue  # a cancellation is forgotten once it is booked anew
-        if booked is None and _rewritten(tool, state):
-            mine = [r for r in state.sent.values() if r.tool == tool.id]
-            booked = mine[-1] if mine else None
-        if booked is None or not booked.ok:
+        now = state.sent.get(sent_key(tool.id, details_of(tool, state) or {}))
+        if now is not None and now.ok:
+            continue  # what they want now is booked, whichever run did it
+        booked = state.sent.get(done.key)
+        if booked is None and not done.moved and tool.id not in anew:
+            return True  # (a cancellation is forgotten once it is booked anew)
+        if booked is not None and not booked.ok:
+            return True
+        if tool.id in cancelling:
+            continue  # it stands, whatever they ask for next
+        if sent_key(tool.id, done.details) != done.key:
             return True
     return False
-
-
-def _rewritten(tool: ToolSpec, state: ConversationState) -> bool:
-    """A tool, not the caller, changed one of its details on this visit."""
-    slots = [state.slots[key] for key in tool.requires if key in state.slots]
-    since = state.checkpoint_entered_version
-    return any(s.by == "tool" and s.version > since for s in slots)
 
 
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:

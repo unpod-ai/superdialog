@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import warnings
+from itertools import combinations
 from typing import Any, Literal, Union
 
 import yaml
@@ -885,7 +886,39 @@ class Playbook(BaseModel):
                     t.id,
                     t.tier,
                 )
+        self._warn_details()
         return self
+
+    def _warn_details(self) -> None:
+        """What an irreversible tool sends once is told apart by ``requires``."""
+        tools = {t.id: t for t in self.tools if t.tier == "irreversible" and t.requires}
+        for t in tools.values():
+            used = set(re.findall(r"\bslots\.(\w+)", str([t.url, t.body])))
+            if unlisted := sorted(used - set(t.requires)):
+                _log.warning(
+                    "[playbook] tool %r sends %s, not listed in its `requires`: when "
+                    "only that changes, it is not sent again",
+                    t.id,
+                    unlisted,
+                )
+        runs = {p.id: [s.tool for s in p.steps] for p in self.pipelines}
+        steps = [
+            [*cp.on_enter, *runs.get(cp.pipeline or "", ())]
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+        ]
+        later = {p for run in [*runs.values(), *steps] for p in combinations(run, 2)}
+        for first, then in sorted(later):
+            if first in tools and (
+                own := self.tool(then).slot_updates.keys() & tools[first].requires
+            ):
+                _log.warning(
+                    "[playbook] tool %r changes %s, which %r before it requires: it "
+                    "would be sent again; store it in another slot",
+                    then,
+                    sorted(own),
+                    first,
+                )
 
     # -- io -------------------------------------------------------------------
     @classmethod

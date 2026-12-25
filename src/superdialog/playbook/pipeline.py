@@ -157,7 +157,8 @@ class PipelineRunner:
                 target = step.on.get(key)
                 if target is None:
                     target = step.on.get("ok" if last.ok else "failed")
-                if last.unknown:
+                guarded = bool(self._pb.tool(step.tool).requires)
+                if last.unknown and (guarded or target != "continue"):
                     if isinstance(target, RetrySpec):
                         target = target.on_exhaust
                     result.ok, result.unknown = False, True

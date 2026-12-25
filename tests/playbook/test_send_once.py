@@ -14,6 +14,7 @@ from superdialog.playbook.events import (
     EventLog,
     ExternalEvent,
     RevertEvent,
+    ToolCallEvent,
 )
 from superdialog.playbook.holds import awaits_yes, script_untrue
 from superdialog.playbook.models import Playbook
@@ -1283,3 +1284,267 @@ async def test_a_step_left_still_cancels_after_the_webhook_that_books() -> None:
             await anyio.sleep(0.01)
             tg.start_soon(rt.redirect, "b.collect", "wait")
     assert http.sent == ["book", "sms", "look", "cancel"] and not rt.state.sent
+
+
+# -- the script goes by what this visit sent --------------------------------
+
+
+def _tool(tool_id: str, more: str = "") -> str:
+    url = f"https://api.test/{tool_id}"
+    return f"  - {{id: {tool_id}, method: POST, url: '{url}'{more}}}\n"
+
+
+def _untrue(rt) -> bool:
+    return script_untrue(rt._pb, rt.state)
+
+
+_COMPENSATED = "tier: irreversible\n    compensate: cancel"
+CRM = _tool("crm", ", slot_updates: {name: id}")
+THEN_CRM = "[{tool: create_booking}, {tool: crm}]"
+
+
+async def test_a_tools_own_detail_does_not_hide_what_the_caller_changed() -> None:
+    rt, _ = await _booking(_stays_open(_step_runs(YAML, THEN_CRM, CRM)))
+    assert not _untrue(rt)  # the name was rewritten: still that booking
+    _write(rt, "name", "B2")  # and the caller takes it up
+    assert not _untrue(rt)
+    _write(rt, "date", "2027-01-06")
+    assert _untrue(rt)
+    _write(rt, "date", "2027-01-05")
+    assert not _untrue(rt)
+
+
+async def test_a_looked_up_detail_does_not_hide_what_the_caller_changed() -> None:
+    look = _tool("look", ", tier: reversible, slot_updates: {doctor: id}")
+    yaml = _swap(ON_ENTER_YAML, "tools:\n", "tools:\n" + look)
+    yaml = _swap(yaml, "[create_booking]", "[look, create_booking]")
+    needs = "    requires: [name, date"
+    yaml = _swap(yaml, needs, needs + ", doctor")
+    yaml = _swap(yaml, 'when: "results.booking.ok", judge: expr', "when: a, judge: llm")
+    rt, http = await _booking(yaml)
+    assert http.sent == ["look", "book"] and not _untrue(rt)
+    _write(rt, "date", "2027-01-06")
+    assert _untrue(rt)
+
+
+@pytest.mark.parametrize("cancelled, again", [(200, 409), (504, 200)])
+async def test_script_after_a_cancellation_and_a_failed_rebooking(
+    cancelled: int, again: int
+) -> None:
+    rt, http = await _booking(_stays_open(_cancellable()), Http(200, cancelled, again))
+    await rt.on_external(OFF)
+    assert _untrue(rt)
+    await rt.on_external(PAID)
+    assert http.sent == ["book", "cancel", "book"][: 3 if again == 409 else 2]
+    assert _untrue(rt)
+
+
+async def test_moved_booking_is_announced_when_the_old_one_is_cancelled_last() -> None:
+    steps = "[{tool: create_booking}, {tool: cancel}]"
+    rt, http = await _booking(_stays_open(_step_runs(_cancellable(), steps)))
+    assert http.sent == ["book", "cancel"] and not _untrue(rt)
+    _write(rt, "date", "2027-01-06")
+    assert _untrue(rt)
+
+
+@pytest.mark.parametrize("tier", CANCEL_TIERS)
+@pytest.mark.parametrize("answer", [200, 409, 504])
+async def test_moved_booking_that_is_cancelled_too(tier: str, answer: int) -> None:
+    steps = "[{tool: create_booking}, {tool: cancel}]"
+    yaml = _stays_open(_step_runs(_cancellable(tier), steps))
+    rt, http = await _booking(yaml, Http(200, 200, answer))
+    again = OFF.model_copy()
+    await rt.on_external(again)
+    sent_anew = http.sent == ["book", "cancel", "cancel"]
+    assert _untrue(rt) is (sent_anew and answer != 409)
+
+
+async def test_script_stands_when_the_caller_goes_back_to_an_earlier_booking() -> None:
+    rt, http = await _booked_by_webhook(_stays_open(YAML))
+    _write(rt, "date", "2027-01-06")
+    await rt.redirect("b.confirm", "go")
+    _write(rt, "date", "2027-01-05")
+    assert http.sent == ["book", "book"] and not _untrue(rt)
+
+
+@pytest.mark.parametrize("tier", CANCEL_TIERS)
+async def test_script_of_a_step_that_cancels_and_books_on_entry(tier: str) -> None:
+    yaml = _swap(ON_ENTER_YAML, "tier: irreversible", _COMPENSATED)
+    yaml = _swap(yaml, "tools:\n", "tools:\n" + _tool("cancel", tier))
+    yaml = _swap(yaml, "[create_booking]", "[cancel, create_booking]")
+    rt, http = _rt(yaml, http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == ["cancel", "book"] and "Booked for Asha." in said
+
+
+async def test_tool_that_clears_a_detail_does_not_hide_the_booking() -> None:
+    times = _tool("times", ", slot_updates: {free: id}")
+    steps = "[{tool: create_booking}, {tool: times}]"
+    yaml = _stays_open(_step_runs(YAML, steps, times))
+    free = "slots:\n          free: {type: str, gate: soft, invalidates: [date]}\n"
+    rt, _ = await _booking(_swap(yaml, "slots:\n", free))
+    assert "date" not in rt.state.slots and not _untrue(rt)
+
+
+async def test_caller_who_clears_a_detail_has_not_booked_that() -> None:
+    who = "name: {type: str, required: true"
+    yaml = _swap(YAML, who, who + ", invalidates: [date]")
+    rt, _ = _rt(_stays_open(yaml), http=Http())
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert not _untrue(rt)
+    _write(rt, "name", "Ravi")
+    _write(rt, "name", "Asha")
+    assert "date" not in rt.state.slots and _untrue(rt)
+
+
+async def test_an_earlier_booking_does_not_stand_in_for_a_cancelled_one() -> None:
+    yaml = _stays_open(_step_runs(_cancellable(), THEN_CRM, CRM))
+    rt, http = await _booked_by_webhook(yaml)
+    _write(rt, "name", "Ravi")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "book", "crm"] and not _untrue(rt)
+    await rt.on_external(OFF)
+    assert len(rt.state.sent) == 1 and _untrue(rt)
+
+
+async def test_cancellation_stands_when_the_caller_names_a_new_day() -> None:
+    yaml = _cancellable(", tier: irreversible, requires: [name, date]")
+    undo = "      - {id: undo, on_enter: [cancel], say_verbatim: 'Cancelled.'}\n"
+    yaml = _swap(yaml, "      - id: close\n", undo + "      - id: close\n")
+    rt, http = await _booked_by_webhook(yaml)
+    await rt.redirect("b.undo", "cancel it")
+    _write(rt, "date", "2027-01-06")
+    assert http.sent == ["book", "cancel"] and not _untrue(rt)
+
+
+async def test_reused_booking_is_not_announced_for_a_date_changed_meanwhile() -> None:
+    async def moves_on() -> None:
+        _write(rt, "date", "2027-01-06")
+
+    steps = "[{tool: create_booking}, {tool: sms}]"
+    http = During()
+    yaml = _stays_open(_step_runs(YAML, steps, _tool("sms")))
+    rt, _ = await _booked_by_webhook(yaml, http)
+    http.callbacks["sms"] = moves_on
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book", "sms"] and _untrue(rt)
+
+
+@pytest.mark.parametrize("on_enter", [False, True])
+async def test_a_step_left_cancels_after_the_booking_of_the_next(on_enter) -> None:
+    """It holds a refund ready itself, and must still wait for what is being sent."""
+
+    async def wait() -> None:
+        await anyio.sleep(0.03)
+
+    async def slow() -> None:
+        await anyio.sleep(0.08)
+
+    refund = _tool("refund", ", tier: irreversible, requires: [name]")
+    yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK + refund)
+    if on_enter:
+        yaml = _swap(yaml, "pipeline: book\n", "on_enter: [create_booking]\n")
+        yaml = _swap(yaml, '"pipeline.ok"', '"results.booking.ok"')
+    move = "      - {id: move, on_enter: [look, cancel, refund]}\n"
+    yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
+    rt, http = _rt(yaml, http=During(look=wait, book=slow))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    logged = []
+    http.callbacks["cancel"] = lambda: _note(logged, rt)
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "cancel and refund")
+            await anyio.sleep(0.01)
+            tg.start_soon(rt.redirect, "b.confirm", "book it after all")
+    assert http.sent == ["look", "book", "cancel"]
+    assert logged == [1] and not rt.state.sent
+
+
+async def test_a_step_left_that_holds_nothing_waits_for_the_next_booking() -> None:
+    async def wait() -> None:
+        await anyio.sleep(0.03)
+
+    yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
+    steps = "      - {id: move, on_enter: [look, cancel]}\n"
+    steps += "      - {id: again, on_enter: [look, create_booking]}\n"
+    yaml = _swap(yaml, "      - id: close\n", steps + "      - id: close\n")
+    rt, http = _rt(yaml, http=During(look=wait))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    with anyio.fail_after(3):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(rt.redirect, "b.move", "cancel it")
+            await anyio.sleep(0.01)
+            http.callbacks["look"] = slow = lambda: anyio.sleep(0.06)
+            tg.start_soon(rt.redirect, "b.again", "book it after all")
+    assert slow and http.sent == ["look", "look", "book", "cancel"]
+    assert not rt.state.sent
+
+
+async def _note(logged: list[int], rt) -> None:
+    logged.append(len(rt.state.sent))
+
+
+# -- other tools, older logs, and what the loader says ----------------------
+
+
+@pytest.mark.parametrize("requires", [False, True])
+async def test_continue_after_no_answer_only_without_requires(requires: bool) -> None:
+    sms = ", tier: irreversible" + (", requires: [name]" if requires else "")
+    steps = "[{tool: sms, on: {failed: continue}}, {tool: create_booking}]"
+    yaml = _step_runs(YAML, steps, _tool("sms", sms))
+    rt, http = _rt(yaml, http=Http(503))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    said = await rt.redirect("b.confirm", "go")
+    assert http.sent == (["sms"] if requires else ["sms", "book"])
+    assert ("Booked for Asha." in said) is not requires
+
+
+@pytest.mark.parametrize("once", [False, True])
+async def test_booking_in_a_log_without_details_is_known(once: bool) -> None:
+    """Logged before requests carried their details."""
+    yaml = _stays_open(YAML)
+    if once:
+        needs = "    requires: [name, date]\n"
+        yaml = _swap(yaml, needs, needs + "    run_once: true\n")
+    rt, _ = await _booking(yaml)
+    old = EventLog()
+    for e in _restored(rt.log).events:
+        if isinstance(e, ToolCallEvent):
+            e = e.model_copy(update={"details": None, "matches": None})
+        old.append(e.model_copy(update={"version": 0}))
+    rt, http = _rt(yaml, http=Http())
+    rt.log = old
+    assert not _untrue(rt)
+    await rt.redirect("b.collect", "wait")
+    await rt.redirect("b.confirm", "go on")
+    assert http.sent == [] and rt.state.tool_results["booking"].ok
+    assert not _untrue(rt)
+
+
+def test_loader_warns_about_details_that_do_not_tell_requests_apart(caplog) -> None:
+    Playbook.from_yaml(_step_runs(YAML, "[{tool: create_booking}]"))
+    assert "not listed" not in caplog.text
+    body = 'date: "{{ slots.date }}"'
+    yaml = _swap(YAML, body, body + ', guests: "{{ slots.guests or 2 }}"')
+    Playbook.from_yaml(yaml)
+    assert "sends ['guests'], not listed in its `requires`" in caplog.text
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_loader_warns_when_a_later_tool_rewrites_a_detail(before, caplog) -> None:
+    steps = "[{tool: crm}, {tool: create_booking}]" if before else THEN_CRM
+    Playbook.from_yaml(_step_runs(YAML, steps, CRM))
+    warned = "'crm' changes ['name'], which 'create_booking' before it" in caplog.text
+    assert warned is not before
