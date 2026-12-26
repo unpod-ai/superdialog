@@ -13,7 +13,12 @@ from pydantic import BaseModel, Field
 
 from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._canon import canonical_json
-from ._guidelines import DATE_DISCIPLINE, datetime_anchor_line, normalize_date
+from ._guidelines import (
+    DATE_DISCIPLINE,
+    datetime_anchor_line,
+    names_value,
+    normalize_date,
+)
 from .events import (
     AdvanceEvent,
     AgreementEvent,
@@ -79,6 +84,8 @@ class DirectorDecision(BaseModel):
     exit_open: bool = False
     #: Known details the caller (or just the model) gave again: no event.
     repeated: list[str] = Field(default_factory=list)
+    #: Details they gave in a form that cannot be used: also not a yes to the old.
+    unclear: list[str] = Field(default_factory=list)
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -1257,6 +1264,11 @@ class Director:
         )
         if decision.degraded:
             return decision
+        if {e.key for e in promoted if isinstance(e, SlotWriteEvent)} & set(
+            decision.unclear
+        ):  # "yes, Monday the 5th" when it is a Tuesday: read it back again
+            stay = [e for e in decision.events if not isinstance(e, AdvanceEvent)]
+            return decision.model_copy(update={"events": stay})
         events = list(promoted) + list(decision.events)
         if not any(isinstance(e, (AdvanceEvent, SteeringNoteEvent)) for e in events):
             # The read-back is done: drop the now-stale "still need
@@ -1342,11 +1354,12 @@ class Director:
         """The "yes" to a read-back the Talker gave before it was told to.
 
         The Director took it for ``rule``. Only for details of an irreversible
-        tool, known before the Talker spoke: the permission check still judges
+        tool that the Talker's last line named: the permission check still judges
         the go-ahead for exactly these before anything is sent.
         """
         slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in rule.requires}
         heard = max(state.checkpoint_entered_version, state.disagreed_at)
+        lines = [m.text for m in state.transcript if m.role == "assistant"]
         return [
             SlotWriteEvent(
                 key=key,
@@ -1360,6 +1373,7 @@ class Director:
             and slot.value is not None
             and slot.status == "provisional"
             and self._pb.read_back(key, cp)
+            and names_value(lines[-1] if lines else "", slot.value)
             and state.spoke_from_version >= max(heard, slot.version)
             and self._said_yes(state, {_ekey(cp.entity, key)}, judged=True)
             and self._line_can_ask(key, cp, state)
@@ -1491,6 +1505,7 @@ class Director:
             spans = {}
         events: list[Event] = []
         repeated: list[str] = []
+        unclear: list[str] = []
         for key, value in (verdict.get("slots") or {}).items():
             slot_spec = cp.slots.get(key)
             if slot_spec is None and not self._pb.multi_entity:
@@ -1534,6 +1549,8 @@ class Director:
                 continue
             coerced = _coerce_slot(value, slot_spec, state.now)
             if coerced is _INVALID:
+                if not agrees(_whole_answer(state)):  # else the model repeats it
+                    unclear.append(key)
                 continue  # bad cast / enum miss: treat as not extracted
             if slot_spec.resolve_from is not None and str(
                 coerced
@@ -1772,7 +1789,9 @@ class Director:
                             kind="steer",
                         )
                     )
-                    return DirectorDecision(events=events, repeated=repeated)
+                    return DirectorDecision(
+                        events=events, repeated=repeated, unclear=unclear
+                    )
                 events.append(
                     AdvanceEvent(
                         from_checkpoint=cp_ref,
@@ -1801,7 +1820,9 @@ class Director:
                             kind="steer",
                         )
                     )
-                return DirectorDecision(events=events, repeated=repeated)
+                return DirectorDecision(
+                    events=events, repeated=repeated, unclear=unclear
+                )
 
         target = verdict.get("advance")
         if target:
@@ -1828,6 +1849,7 @@ class Director:
             if rule is None and same_target:
                 rule = same_target[0]
                 changed = {e.key for e in said if isinstance(e, SlotWriteEvent)}
+                changed.update(unclear)
                 agreed = self._agreed_unasked(rule, cp, state)
                 if not (held or changed & set(rule.requires)):
                     settled = _with_slot_writes(self._pb, peek, agreed)
@@ -1855,7 +1877,9 @@ class Director:
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
-                        return DirectorDecision(events=events, repeated=repeated)
+                        return DirectorDecision(
+                            events=events, repeated=repeated, unclear=unclear
+                        )
                     # What the caller just said made an authored rule true: it is
                     # the deterministic reading of their answer, the target only
                     # a guess.
@@ -1970,7 +1994,7 @@ class Director:
             events.append(
                 SteeringNoteEvent(text=" ".join(str(note).split())[:200], kind="steer")
             )
-        return DirectorDecision(events=events, repeated=repeated)
+        return DirectorDecision(events=events, repeated=repeated, unclear=unclear)
 
     def _steer_text(
         self,

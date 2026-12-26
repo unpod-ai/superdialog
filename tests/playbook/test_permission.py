@@ -12,6 +12,7 @@ from superdialog.playbook.events import (
     EventLog,
     ExternalEvent,
     PermissionEvent,
+    SlotWriteEvent,
     SpeechCorrectionEvent,
     SteeringNoteEvent,
     ToolCallEvent,
@@ -329,6 +330,11 @@ async def test_a_correction_keeps_the_caller_in_only_once(date: str) -> None:
         ("okay great, please go ahead and book it", True),
         ("sounds good", True),
         ("haan ji, book kar dijiye", True),
+        ("yes, the first of January please", True),
+        ("yes, first of all tell me the price", False),
+        ("yes, can you make it for five", False),
+        ("yes, first check the price", False),
+        ("okay, that is the wrong day", False),
         ("yes, but on the 6th", False),
         ("Okay, and is there parking?", False),
         ("yes, actually no", False),
@@ -409,6 +415,94 @@ async def test_the_agent_is_told_when_a_date_could_not_be_read() -> None:
     note = rt.state.steering_note or ""
     assert rt.state.checkpoint_id == "b.collect"
     assert "said for date was not clear" in note and "name" not in note
+
+
+@pytest.mark.parametrize(
+    "line, step",
+    [
+        ("Thanks, Asha. Shall I book it?", "collect"),  # which day?
+        ("Will you need parking?", "collect"),
+        ("Asha, on the fifth of January, right?", "confirm"),
+        ("Asha, on the sixth of January, right?", "collect"),
+    ],
+)
+async def test_an_unprompted_read_back_has_to_name_the_details(
+    line: str, step: str
+) -> None:
+    rt, _ = _rt(YAML, [_said("b.confirm")], http=Http(), intercept_llm=Judge(YES))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", "provisional")
+    _speak(rt, line)
+    await rt.on_user_text("yes, that's right")
+    assert _status(rt, "date") == ("confirmed" if step == "confirm" else "provisional")
+
+
+@pytest.mark.parametrize("step", ["collect", "confirm"])
+async def test_a_yes_with_a_date_that_cannot_be_read_settles_nothing(
+    step: str,
+) -> None:
+    """5 January 2027 is a Tuesday: do they mean Monday the 4th?"""
+    http = Http()
+    monday = _said("b.confirm", date="Monday, January 5th 2027")
+    rt, _ = _rt(YAML, [monday], http=http, intercept_llm=Judge(YES))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", "provisional")
+    if step == "confirm":
+        await rt.redirect("b.confirm", "go")
+    _speak(rt, ASK)
+    await rt.on_user_text("yes, Monday the 5th")
+    assert http.sent == [] and _status(rt, "date") == "provisional"
+    _speak(rt, ASK)
+    await rt.on_user_text("yes")  # the Director still repeats the odd date
+    assert _status(rt, "date") == "confirmed"
+
+
+async def test_yes_to_shall_i_leave_it_does_not_book_a_compensable_tool() -> None:
+    """No permission check guards it: the Director's exit is looked at instead."""
+    yaml = _swap(DECLINE_YAML, "tier: irreversible", "tier: compensable")
+    for answer, sent in ((NO, []), (YES, ["book"]), (RuntimeError("down"), ["book"])):
+        rt, http, _ = await _asked(answer, yaml=yaml, verdicts=[_DECLINE])
+        assert http.sent == []
+        _speak(rt, "Asha, 5 January. Or shall I leave it?")
+        await rt.on_user_text("yes")
+        assert http.sent == sent
+
+
+async def test_no_to_a_changed_own_detail_does_not_deny_the_booking() -> None:
+    """The step counts the booking as due again: the text message is repeated."""
+    sms = "tools:\n  - {id: sms, method: POST, url: 'https://api.test/sms'}\n"
+    own = "        gate: hard\n" + OWN.replace(" SLOT", ", gate: hard")
+    yaml = _swap(YAML, "        pipeline: book\n", own + "        pipeline: book\n")
+    yaml = _swap(yaml, "        gate: hard\n", "")
+    yaml = _swap(yaml, "tools:\n", sms)
+    steps = "[{tool: create_booking}, {tool: sms}]"
+    yaml = _swap(yaml, "[{tool: create_booking}]", steps)
+    route = '{when: "pipeline.ok", judge: expr, to: b.close}'
+    yaml = _swap(yaml, route, '{when: "is done", judge: llm, to: b.close}')
+    rt, http, _ = await _asked(
+        YES, YES, NO, yaml=yaml, verdicts=[_IDLE], date="confirmed"
+    )
+    _write(rt, "diet", "vegan")
+    _speak(rt, ASK)
+    await rt.on_user_text("yes")
+    assert http.sent == ["book", "sms"]
+    await rt.redirect("b.collect", "back")
+    rt.log.append(
+        SlotWriteEvent(
+            key="diet",
+            value="vegetarian",
+            status="provisional",
+            by="director",
+            correction=True,
+        )
+    )
+    await rt.redirect("b.confirm", "go")
+    for _ in range(3):
+        _speak(rt, f"Vegetarian. {ASK}")
+        await rt.on_user_text("no, forget it")
+    assert rt.state.checkpoint_id == "b.confirm" and http.sent == ["book", "sms"]
 
 
 async def test_a_yes_that_asks_for_something_else_still_moves_the_call() -> None:

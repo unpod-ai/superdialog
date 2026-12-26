@@ -1137,10 +1137,30 @@ class PlaybookRuntime:
                 after.slots[key].status = "confirmed"
             due = unpermitted(self._pb, after)
         if not due:
+            if move is not None and hold is None and await self._declines(after):
+                return False
             return None
         with self._flight(self.state.checkpoint_entered_version, *(t.id for t in due)):
             agreed = await self._permit(due, after, asked=True)
         return None if open_detail else agreed
+
+    async def _declines(self, after: ConversationState) -> bool:
+        """A plain "yes" lets a compensable tool run, without a permission check.
+        But the Director wants to leave the step: was it to "shall I leave it?"?"""
+        waiting = [t for t in unsent_tools(self._pb, after) if t.tier == "compensable"]
+        if not waiting:
+            return False
+        details: dict[str, Any] = {}
+        for tool in waiting:
+            details |= details_of(tool, after) or {}
+        said = await self._ask_permission(waiting, details, in_turn=True)
+        if said is None or said.get("declines") is not True:
+            return False
+        tools = [t.id for t in waiting]
+        self.log.append(
+            PermissionEvent(tools=tools, details=details, granted=False, declined=True)
+        )
+        return True
 
     async def _permit(
         self,
@@ -1376,7 +1396,7 @@ class PlaybookRuntime:
         hold = find_hold(self._pb, state)
         if hold is not None:
             asked = (hold.tool, *hold.also)
-            repeat = hold.permission and all(went_through(t, state) for t in asked)
+            repeat = all(went_through(t, state) for t in asked)
             if repeat and state.refusals and cp.pipeline:
                 # They declined to have it done again: what was done stands.
                 self._log_note("")

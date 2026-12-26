@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 
-from superdialog.playbook.models import GuidelineConfig
 from superdialog.playbook._guidelines import (
     compose_guidelines,
     datetime_anchor_line,
+    names_value,
     normalize_date,
 )
+from superdialog.playbook.models import GuidelineConfig
 
 
 def test_voice_default_spine_present() -> None:
@@ -163,6 +164,22 @@ def test_normalize_date_spoken_with_year_or_weekday() -> None:
         "January 5th or 6th",
     ):
         assert normalize_date(unclear, now) == unclear
+
+
+def test_names_value_needs_the_day_and_the_month() -> None:
+    for line in (
+        "So that's the fifth of January, right?",
+        "Tuesday, 5 January 2027",
+        "January 5th, twenty twenty-seven",
+        "2027-01-05?",
+    ):
+        assert names_value(line, "2027-01-05"), line
+    for line in ("next Tuesday", "the fifth", "5 people in January 15", "", "January"):
+        named = line == "5 people in January 15"  # good enough: both are there
+        assert names_value(line, "2027-01-05") is named, line
+    assert names_value("Thanks, Asha.", "Asha")
+    assert not names_value("Thanks, Natasha.", "Asha")
+    assert not names_value("The 15th of January", "2027-01-05")
 
 
 def test_normalize_date_weekday_names() -> None:

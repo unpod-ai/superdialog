@@ -55,10 +55,11 @@ _OPENS_YES_RE = re.compile(
 #: What may turn such a yes into something else.
 _BUT_RE = re.compile(
     r"\?|n['’]t\b|\b(?:no|not|nope|never|but|wait|hold|stop|actually|instead|rather|"
-    r"change|later|first|before|after|until|if|unless|except|maybe|perhaps|cancel|"
+    r"change|later|(?<!the )first(?! of (?!all))|before|after|until|if|unless|except|maybe|"
+    r"perhaps|cancel|wrong|incorrect|hang on|let me|"
     r"leave it|what|when(?:ever)?|which|who|how|why|where|can you|could you|"
-    r"nahi+n?|mat|lekin|magar|par|ruk\w*|pehle|baad|agar|kya|kab|kaun|kitn\w*)\b|"
-    r"नहीं|मत|लेकिन|मगर|पर |रुक|पहले|बाद|अगर|क्या|कब|कौन|कितन",
+    r"nahi+n?|galat|mat|lekin|magar|par|ruk\w*|pehle|baad|agar|kya|kab|kaun|kitn\w*)\b|"
+    r"नहीं|गलत|मत|लेकिन|मगर|पर |रुक|पहले|बाद|अगर|क्या|कब|कौन|कितन",
     re.IGNORECASE,
 )
 

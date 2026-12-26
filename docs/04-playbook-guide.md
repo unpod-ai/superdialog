@@ -981,11 +981,11 @@ tool, so it holds wherever the tool runs:
   confirms it, to a line they heard up to its question. For an `irreversible`
   tool the "yes" may go on ("yes, that's right, the 5th"), but not with a "but",
   a "no" or a question: the go-ahead check still judges the whole answer. A detail
-  that a `compensable` tool goes by too still takes a plain "yes". It
-  also counts when the agent read the detail back before it was told to. All they said since
-  that line counts, so "no" and then "okay" is not a yes. The engine does not
-  check that the line named the value. Then the tools run. A terminal step
-  ends only after that.
+  that a `compensable` tool goes by too still takes a plain "yes". It also
+  counts when the agent read the detail back before it was told to, if that line
+  named the value (a date by its day and month); otherwise the engine does not
+  check that. All they said since that line counts, so "no" and then "okay" is
+  not a yes. Then the tools run. A terminal step ends only after that.
 - The running step's own required slots count too, also when `requires` does not
   list them: they are read back with the rest before an `irreversible` tool, and
   before a `compensable` one if their gate is `hard`.

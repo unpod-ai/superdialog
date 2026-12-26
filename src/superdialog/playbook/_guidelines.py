@@ -483,6 +483,26 @@ def _resolve_month_day(
     return None
 
 
+def names_value(line: str, value: object) -> bool:
+    """Whether ``line`` says ``value``; a date by its day and its month.
+
+    When in doubt it does not: a date in other words ("next Friday") may be
+    heard as another day.
+    """
+    line, text = _sub_ordinal_words(line.lower()), str(value).lower()
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        return bool(re.search(rf"(?<!\w){re.escape(text)}(?!\w)", line))
+    if text in line:
+        return True
+    months = "|".join(m for m, n in _MONTH_NAMES.items() if n == day.month)
+    return bool(
+        re.search(rf"\b0?{day.day}(?:st|nd|rd|th)?\b", line)
+        and re.search(rf"\b(?:{months})\b", line)
+    )
+
+
 def normalize_date(value: object, now: datetime | None):
     """Resolve a date value to an absolute ISO date string when possible.
 
