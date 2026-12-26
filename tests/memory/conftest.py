@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 import pytest
 
-from superdialog.memory import settings
+from superdialog.memory import embed, settings
 
 DIM = 384
 
@@ -43,8 +43,9 @@ class FakeEmbedder:
 
 @pytest.fixture(autouse=True)
 def default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """What a test sets with ``configure`` ends with it."""
+    """What a test sets with ``configure`` ends with it, and the model it loaded."""
     monkeypatch.setattr(settings, "current", settings.Settings())
+    embed.default_embedder.cache_clear()
 
 
 @pytest.fixture
