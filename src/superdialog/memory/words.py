@@ -23,12 +23,12 @@ import unicodedata
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from hashlib import blake2b
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -74,6 +74,9 @@ class _Cleaning(dict[int, str | None]):
 
 
 _CLEANING = _Cleaning()
+#: Accents and punctuation without end. Sorting the accents of one letter would take time
+#: that grows with the square of their number, and nothing else could run meanwhile.
+_ENDLESS = re.compile(r"([^\w\s]{30})[^\w\s]+")
 _ACCENTS = re.compile("[\u0300-\u0331]")
 #: What is not said of a number: the commas of 1,50,000, and the spaces of a code that
 #: was read out as "4 5 2 1". Without a limit, a long list of numbers would take minutes.
@@ -82,7 +85,7 @@ _IN_NUMBER = re.compile(r"(?<=\d),(?=(?:\d\d,){0,6}\d{3}(?!\d))|(?<=\b\d) (?=\d\
 
 def _words_of(text: str) -> list[str]:
     """The words of ``text`` in lower case, without punctuation and Latin accents."""
-    text = _IN_NUMBER.sub("", text).lower().translate(_CLEANING)
+    text = _IN_NUMBER.sub("", _ENDLESS.sub(r"\1", text)).lower().translate(_CLEANING)
     if not text.isascii():
         text = _ACCENTS.sub("", unicodedata.normalize("NFD", text))
         text = unicodedata.normalize("NFC", text)
@@ -351,7 +354,8 @@ def _hindi_in_latin(word: str) -> str:
 
 def _in_latin(text: str) -> str:
     """``text`` with each word in Hindi script written in Latin letters."""
-    text = unicodedata.normalize("NFC", _NOT_SPOKEN.sub("", text))
+    text = _NOT_SPOKEN.sub("", _ENDLESS.sub(r"\1", text))
+    text = unicodedata.normalize("NFC", text)
     text = _NAMES_WITH_STOPS.sub(
         lambda names: _letters(re.sub("[. ]", "", names[0])), text
     )
@@ -545,10 +549,14 @@ def _read(folder: Path, passages: int) -> WordTables | None:
     return WordTables(passages, tables)
 
 
-def tables_of(passages: Iterable[tuple[str, str, str]]) -> WordTables:
+def tables_of(
+    passages: Iterable[tuple[str, str, str]],
+    turn: AbstractContextManager[Any] | None = None,
+) -> WordTables:
     """The tables of ``passages``: the text, title and translation of each.
 
-    They stay in RAM. The translation may be an empty string.
+    They stay in RAM. The translation may be an empty string. ``turn`` is held for the
+    work after the last passage.
     """
     numbers = _Numbers()
     by_script: defaultdict[str, _Rows] = defaultdict(_Rows)
@@ -565,7 +573,12 @@ def tables_of(passages: Iterable[tuple[str, str, str]]) -> WordTables:
             if script == _HINDI and texts[2]:
                 words = _words_of(_in_latin(text))
                 by_script[_LATIN].add(passage, map(numbers.__getitem__, words))
+    with turn or nullcontext():
+        return _finish(numbers, by_script, count)
 
+
+def _finish(numbers: _Numbers, by_script: dict[str, _Rows], count: int) -> WordTables:
+    """The tables of ``count`` passages, from the numbers of their words."""
     counts = {script: rows.count() for script, rows in by_script.items() if script}
     large = [script for script in counts if counts[script] >= _FEW * count]
     largest = max(large, key=counts.__getitem__, default=_LATIN)
@@ -591,7 +604,7 @@ def tables_of(passages: Iterable[tuple[str, str, str]]) -> WordTables:
 
 # ---- tables on disk ----------------------------------------------------------
 
-#: Making tables takes about 1 GB of RAM, so a process waits for one before the next.
+#: Making tables takes up to 1.3 GB of RAM, so a process waits for one before the next.
 _making = threading.Lock()
 #: Many times longer than any memory needs, so that a process that hangs is no reason
 #: to wait for ever.

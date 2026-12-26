@@ -425,10 +425,20 @@ def test_incomplete_tables_are_made_again(
     assert [path.name for path in cache.iterdir()] == [f"words-{RULES}"]
 
 
-def test_a_long_list_of_numbers_takes_no_time() -> None:
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("1" + ",11" * 20_000, 20_001),
+        ("pool a" + "\u035f" * 50_000 + "\u0338" * 50_000, 2),  # an accent below, above
+        ("पूल क" + "\u0951" * 50_000 + "\u0952" * 50_000, 2),
+    ],
+    ids=["numbers", "accents", "Hindi accents"],
+)
+def test_unusual_text_takes_no_time(text: str, words: int) -> None:
     started = time.monotonic()
-    assert words_module._words_of("1" + ",11" * 20_000)[-1] == "11"
-    assert time.monotonic() - started < 1  # and not 3 seconds
+    assert len(words_module._words_of(text)) == words
+    tables_of([(text, "", "किताब")]).scores(text)
+    assert time.monotonic() - started < 1  # and not many seconds
 
 
 def test_tables_are_on_the_disk_before_they_get_their_name(

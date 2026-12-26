@@ -1,7 +1,7 @@
 """Memory during calls: opening it, looking things up in it, and closing it.
 
 Nothing slow runs on the event loop, because audio may be waiting for it. Lookups have a
-few threads of their own, and calls that open the same content share one open folder.
+few threads of their own, and calls that open the same folder share one open copy.
 """
 
 from __future__ import annotations
@@ -119,6 +119,13 @@ def _joint_scores(
     return cosines + _WORD_WEIGHT * word_scores.sum(axis=0)
 
 
+#: What calls must have in common to share a folder: its path, content ID and the number
+#: of its index file. The content ID is not enough: only a zip was compared with its
+#: checksums, and a damaged folder that a host passes must not reach other calls. One that
+#: was repaired at the same path has another index file.
+_Key = tuple[Path, str, int]
+
+
 @dataclass(eq=False)
 class _SharedFolder:
     """An open folder and its word tables. ``users`` counts the calls that opened it.
@@ -129,16 +136,8 @@ class _SharedFolder:
 
     folder: OpenFolder
     tables: words.WordTables
+    key: _Key
     users: int = 0
-
-    @property
-    def key(self) -> tuple[Path, str]:
-        """What calls must have in common to share this.
-
-        The content ID is not enough: only a zip was compared with its checksums, and a
-        damaged folder that a host passes must not reach other calls.
-        """
-        return self.folder.path, self.folder.manifest.content_id
 
     def search(self, vector: np.ndarray, text: str) -> list[Passage]:
         """The best passages for ``vector`` and the words of ``text``."""
@@ -199,7 +198,7 @@ class _Documents:
         self.closed = False
         texts = ((row.text, row.title, "") for row in rows)
         with closing(_in_turns(texts, turn)) as passages:
-            self._tables = words.tables_of(passages)
+            self._tables = words.tables_of(passages, turn)
         self._embedder = embedder
         self._vectors = np.empty((len(rows), embedder.dim), np.float32)
 
@@ -299,7 +298,7 @@ class _Process:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()  # for ``folders`` and their users
-        self.folders: dict[tuple[Path, str], _SharedFolder] = {}
+        self.folders: dict[_Key, _SharedFolder] = {}
         self.stopped = False  # no thread takes work any more
         self._opening: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._loading = threading.Lock()
@@ -371,6 +370,8 @@ class _Process:
 
     def _share(self, path: Path, embedder: Embedder) -> _SharedFolder:
         """The open folder for the memory at ``path``, with one more user."""
+        # Only once, because a link may lead to a new version a moment later.
+        path = Path(os.path.realpath(path))
         content_id = read_manifest(path).content_id
         with self.lock:
             opening = self._opening.setdefault(content_id, threading.Lock())
@@ -380,9 +381,12 @@ class _Process:
             folder = open_folder(path if path.is_dir() else unpack(path), embedder)
             cache = cache_folder()
             tables = words.open_tables(folder, cache)
+            file = (folder.path / _INDEX).stat().st_ino
+            key = folder.path, folder.manifest.content_id, file
             with self.lock:
-                opened = _SharedFolder(folder, tables)
-                shared = self.folders.setdefault(opened.key, opened)
+                shared = self.folders.setdefault(
+                    key, _SharedFolder(folder, tables, key)
+                )
                 shared.users += 1
                 is_new = shared.users == 1
         if is_new:
@@ -424,8 +428,8 @@ def configure(
     ``threads`` is how many lookups run at once. ``cache_dir`` holds unpacked memories
     and word tables, ``~/.cache/superdialog/memory`` by default, and ``model_dir`` the
     embedding model, ``~/.cache/superdialog/models`` by default. A memory whose files
-    are longer than ``max_unpacked_bytes`` together is refused. ``build``, ``unpack``,
-    ``verify`` and ``fetch_model`` use these settings too. ``on_lookup`` gets a report
+    are longer than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
+    ``unpack``, ``verify`` and ``fetch_model`` use these settings too. ``on_lookup`` gets a report
     of every lookup. It is called on the event loop, so it must be quick. Raises
     ``RuntimeError`` after the first ``Memory.open``.
     """
@@ -486,6 +490,7 @@ class Memory:
         ``documents`` are for this call only, 500 passages at most with any repeats, or
         ``TooManyDocuments`` is raised. They are indexed after this returns, and results
         are incomplete until then. ``embedder`` is the default model unless it is given.
+        Raises ``ValueError`` for a document without text, and without any of the two.
 
         The first call that uses the default model loads it. That can stop the whole
         process for about 0.2 seconds, so open a memory once before calls start. A

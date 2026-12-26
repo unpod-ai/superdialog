@@ -285,6 +285,39 @@ async def test_a_link_to_a_new_version_is_for_new_calls_only(
     assert texts(await new.search("the pool is open")) == [PARKING.text]
 
 
+async def test_a_link_is_followed_only_once(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build([PARKING], tmp_path / "new.zip", embedder=embedder)
+    link = tmp_path / "current"
+    link.symlink_to(unpack(acme))
+    read_manifest = live_module.read_manifest
+
+    def move_the_link(path: Path) -> Any:
+        manifest = read_manifest(path)
+        link.unlink()
+        link.symlink_to(unpack(tmp_path / "new.zip"))
+        return manifest
+
+    monkeypatch.setattr(live_module, "read_manifest", move_the_link)
+    memory = await Memory.open(link, embedder=embedder)
+    assert texts(await memory.search("the pool is open"))[0] == POOL.text
+
+
+async def test_a_folder_that_was_repaired_is_for_new_calls(
+    acme: Path, embedder: FakeEmbedder
+) -> None:
+    folder = unpack(acme)
+    old = await Memory.open(acme, embedder=embedder)
+    shutil.rmtree(folder)  # what the error for a damaged one asks for
+    new = await Memory.open(acme, embedder=embedder)
+    assert new._shared is not old._shared
+    for memory in (old, new):
+        assert texts(await memory.search("the pool is open"))[0] == POOL.text
+        memory.close()
+    await until(lambda: users() == [])
+
+
 async def test_a_folder_that_was_changed_does_not_reach_other_calls(
     acme: Path, embedder: FakeEmbedder, tmp_path: Path
 ) -> None:
@@ -790,12 +823,20 @@ async def test_calls_take_turns_while_their_documents_are_prepared(
             working.release()
             yield row
 
+    def finish(*args: Any) -> WordTables:
+        assert working.acquire(blocking=False)
+        time.sleep(0.01)
+        working.release()
+        return finish_tables(*args)
+
+    finish_tables = live_module.words._finish
     monkeypatch.setattr(
         live_module, "split_documents", lambda *args: work(split_documents(*args))
     )
     monkeypatch.setattr(
-        live_module.words, "tables_of", lambda rows: tables_of(work(rows))
+        live_module.words, "tables_of", lambda rows, turn: tables_of(work(rows), turn)
     )
+    monkeypatch.setattr(live_module.words, "_finish", finish)
     long = Document(" ".join(f"word{number}" for number in range(10_000)))
     large = [
         asyncio.create_task(Memory.open(documents=[long], embedder=embedder))
