@@ -36,6 +36,15 @@ class SlotWriteEvent(_Base):
     correction: bool = False
 
 
+class AgreementEvent(_Base):
+    """The caller took back their agreement to what tools with ``requires`` do
+    (``given=False``), or gave it again with a plain yes to a question."""
+
+    type: Literal["agreement"] = "agreement"
+    given: bool
+    tools: list[str] = Field(default_factory=list)  # the yes was to these; empty: all
+
+
 class AdvanceEvent(_Base):
     type: Literal["advance"] = "advance"
     from_checkpoint: str | None
@@ -62,6 +71,9 @@ class ToolCallEvent(_Base):
     args: dict[str, Any] = Field(default_factory=dict)
     # Irreversible tools: the values of its `requires` it was sent with.
     details: dict[str, Any] | None = None
+    # A tool that cancels another, or can be cancelled: the ``sent_key`` of the
+    # earlier requests with the details that were settled when this one left.
+    matches: list[str] | None = None
 
 
 class ToolResultEvent(_Base):
@@ -159,6 +171,7 @@ Event = Annotated[
     Union[
         UtteranceEvent,
         SlotWriteEvent,
+        AgreementEvent,
         AdvanceEvent,
         SteeringNoteEvent,
         ToolCallEvent,

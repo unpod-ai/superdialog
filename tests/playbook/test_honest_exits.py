@@ -159,7 +159,10 @@ async def test_an_unknown_booking_is_remembered_after_another_one_failed() -> No
     _write(rt, "date", "2027-01-06")
     await rt.on_external(PAID)
     assert http.sent == ["book", "book"]
-    assert "(name: Asha, date: 2027-01-05) was sent but could not" in _prompt(rt)
+    assert (
+        "No answer came back to 'create_booking' (name: Asha, date: 2027-01-05)"
+        in _prompt(rt)
+    )
 
 
 @pytest.mark.parametrize("answer", [409, 504])
@@ -264,3 +267,33 @@ async def test_spent_budget_with_an_unsent_tool(tier: str, ends: bool) -> None:
         await rt.on_user_text("hmm")
     assert http.sent == [] and rt.state.ended
     assert rt.state.outcome == (None if ends else "booked")
+
+
+class Meanwhile(Http):
+    """The caller names another day while the booking is out."""
+
+    async def __call__(self, **request):
+        _write(self.rt, "date", "2027-01-06")
+        return await super().__call__(**request)
+
+
+async def test_a_day_named_while_the_booking_is_out_is_not_announced() -> None:
+    yaml = _swap(ON_ENTER_YAML, '"results.booking.ok"', '"results.booking"')
+    http = Meanwhile()
+    rt, _ = _rt(yaml, http=http)
+    http.rt = rt
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.redirect("b.confirm", "go")
+    assert http.sent == ["book"]
+    assert "Booked" not in _said(rt)
+    assert "'create_booking' (name: Asha, date: 2027-01-05)" in _prompt(rt)
+
+
+async def test_a_booking_the_webhook_made_is_not_denied_on_entry() -> None:
+    yaml = _swap(ON_ENTER_YAML, '"results.booking.ok"', '"slots.nothing"')
+    rt, http = await _booking(yaml, Http(409, 200))
+    assert "NOT done" in _prompt(rt)
+    await rt.on_external(PAID)
+    assert http.sent == ["book", "book"] and "NOT done" not in _prompt(rt)

@@ -937,7 +937,8 @@ tool, so it holds wherever the tool runs:
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
   it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
-  confirms it, to a line they heard up to its question. The engine does not
+  confirms it, to a line they heard up to its question. All they said since
+  that line counts, so "no" and then "okay" is not a yes. The engine does not
   check that the line named the value. Then the tools run. A terminal step
   ends only after that.
 - The caller can still decline, say goodbye or ask something else: `llm`
@@ -952,6 +953,34 @@ tool, so it holds wherever the tool runs:
   stays unsent and logged, and the step takes its `expr` rules, then
   `on_failure`, or ends the call with no `outcome`. A tool that must still run
   there (saving a lead) needs `gate: soft` on the slots it `requires`.
+- Anything but a plain "yes" that the caller says while the step is running (a
+  look-up, say), before their previous line has been judged, or after a tool was
+  refused although its details were settled, takes the agreement back. From then
+  on no step sends a tool with `requires`, wherever the call goes, until a plain
+  "yes" to a new question about that tool: a "yes" to a call-back does not send
+  the booking. Repeating or changing a detail is not a "yes". The
+  caller is asked also about details with `gate: soft`, an id only a tool can
+  write, and on a `strict` step (the one time it speaks in its own words). So
+  "hello?" costs a question, and "stop" never comes too late because a model is
+  slow. While the step still asks for a detail of its own, an answer to that
+  takes nothing back; anything else does.
+- A goodbye or silence step cannot ask: what was said before it does not count
+  there, but anything but a "yes" said while it runs leaves its tool unsent, even
+  a "thanks". A webhook goes by the details, after waiting up to 3 seconds for
+  the verdict on what the caller just said: "stop" alone does not hold it back.
+  If a detail is not settled, the event is refused, logged and not tried again.
+  When no step sends any of the webhook's requests, it first waits as long for a
+  "yes" that is being judged; otherwise the step sends them after that "yes". So
+  give `on_external` more than 3 seconds, and set `run_once: true` on a booking
+  that both a step and a webhook can send.
+- Pass the caller's next line on as soon as you have it. Closing a reply that was
+  cut off (`aclose()`) no longer waits for the step in a playbook with
+  `requires`: the run goes on in the background, so do not tear down the event
+  loop at once when the caller hangs up after a "yes".
+- When the caller goes on before the agent has answered, only the verdict on the
+  last line moves the call. A detail given or corrected in an earlier line is
+  kept, unless a later line gave it too, but a request in it ("call me instead")
+  counts only if that last verdict takes it up.
 - If the call leaves the step, or one of its details changes, while its
   pipeline runs, a tool with `requires` that has not been sent yet is not
   sent. What already ran is not undone. After a change the pipeline starts
@@ -960,36 +989,78 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- A step whose `irreversible` tool failed, or may have, does not speak its
-  `say_verbatim`, set its `outcome` or, with `auto`, move on. A failed pipeline
-  goes to `on_failure`, and so does a terminal or `auto` step whose tool failed
-  or could not be sent (once per caller turn). Elsewhere, route on the `on_enter`
-  tool's result. `failed: continue` in a pipeline says the failure is fine: the
-  step then counts as done.
+- A step whose `irreversible` tool failed, may have failed or was turned away by
+  `run_once` does not speak its `say_verbatim`, set its `outcome` or, with `auto`,
+  move on. A failed pipeline goes to `on_failure`, and so does a terminal or
+  `auto` step whose tool failed or could not be sent (once per caller turn).
+  Elsewhere, route on the `on_enter` tool's result. `failed: continue` in a
+  pipeline says the failure is fine: the step then counts as done.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
   cannot hold the call open. Without `on_failure` a spent budget ends the call
-  there if the tool is `irreversible`, with no script and no `outcome`: the next step in order is often the
-  one that says "booked".
+  there if the tool is `irreversible`, with no script and no `outcome`: the next
+  step in order is often the one that says "booked". Give the collecting step
+  before it an `on_failure` too: its turn budget otherwise moves the call into the
+  booking step, which sends the tool if its details are settled.
 - If the caller cannot supply the key (only a tool or rule sets it, or it is
   picked from a look-up that another step runs), nobody is asked: the tool
   stays unsent and the step's `expr` rules run, so give it a failure route
   such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
-  the event is not replayed.
+  the event is not replayed. It checks the details only, so a caller who says
+  "stop" without changing one does not stop it, and it runs after the call has
+  ended too. If a risky tool in it is already being sent by the step, that tool
+  and the ones after it are left out and logged.
 - An `irreversible` tool goes out **once per set of these details**, whatever
   runs it again: a side question, a second webhook, a retry. The step gets the
   earlier result. New details are a new request, except with `run_once`, where
   the step then fails. If the playbook can cancel it, name the cancelling tool
   in `compensate`, or the same details cannot be booked again in that call.
-  A cancellation frees the booking that matches the current details, else the
-  latest one.
+  A cancellation frees the booking that matched the details when it was sent,
+  else the latest one, and a step asks again before it makes the same booking.
+  If no clear answer came to the cancellation, the booking counts as unknown.
+  The two wait for each other: a cancellation goes out once a pipeline that
+  books has finished, its slow last tool included. When the caller leaves a step
+  that cancels in `on_enter` during its slow look-up and books again, the new
+  booking waits for that cancellation, which is about the older booking. The
+  tool may not change a detail it `requires` through its `slot_updates`. No other
+  tool of the step should either: the booking may go out again when the call comes
+  back to the step, or its script may be left out. Store the value in another slot.
+- A slot that the request sends but `requires` does not list, such as an optional
+  number of guests, does not make it a new request. When only that changes,
+  nothing is sent and the earlier result counts as a success. List it (the step
+  then asks for it), or change the booking with another tool.
+- A step does not ask again about a booking already made with these details,
+  unless it would also repeat something without `requires`, such as a charge, or
+  cancels that booking first. A step that moves a booking (cancels the old one,
+  then books) can do both once more when the call comes back to it, so leave it
+  on `pipeline.ok`. Put both tools in a pipeline, not in `on_enter`: only there
+  does one "yes" cover cancelling and booking the same details again.
+- Cancel the old booking first. Before the step, look up its id and whether the new
+  day is free, each time: an id kept from an earlier move may be out of date. A
+  cancellation counts for the booking with the current details, so one that comes
+  last is taken for the new booking's. A caller who then moves back to the earlier
+  day ends up with no booking, and with unchanged details the only booking is
+  cancelled. If there may be no old booking, give the cancelling tool a `when` on
+  its id (`when: "slots.old_id"`) and its pipeline step `on: {http_404: continue}`:
+  the id stays in the slot when the new day is refused. Leave `run_once` off the
+  cancelling tool, or a second move does not cancel.
 - A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
   caller changed meanwhile means it **may have gone through**, or not as the
-  caller now wants it. It is not sent again: the call goes to `on_failure`, not to the retry or its
-  `on_exhaust`, and the Talker says it could not be confirmed. Write that
-  step's script to match. A 4xx is a plain failure and may be retried.
+  caller now wants it. It is not sent again: the call goes to `on_failure`, not
+  to the retry or its `on_exhaust`, and the Talker says it could not be
+  confirmed. Write that step's script to match. A 4xx is a plain failure and may
+  be retried. An `irreversible` tool without `requires` is not retried after a
+  timeout or 5xx either. If it is optional, run it in a pipeline with
+  `on: {failed: continue}`: the steps after it then still run.
+- A booking that is on its way cannot be stopped. If the caller says "stop" and
+  then asks for it again, an `irreversible` one is not sent again; a
+  `compensable` one is, unless it has `run_once: true`.
 - A pipeline is checked as a whole before its first step, ignoring each
   tool's `when`, so put only always-needed keys on a conditional tool.
+- A step whose `say_verbatim` does not contain the detail cannot read it back
+  either: an `llm` rule there that `requires` it never fires. Put the value in
+  the script, or leave the key out of that rule (the step that runs the tool
+  asks).
 - Two places cannot ask: a `strict` step, and in a `multi_entity` playbook a
   step whose entity is not the one missing a detail. Put `requires` on the
   advance rule that leads there too. Such a step can read another entity's
@@ -998,7 +1069,8 @@ tool, so it holds wherever the tool runs:
 
 Loading fails on an unknown key, on a key only the same pipeline sets, or on
 `requires` without a risky tier. It warns about a risky tool that would run
-with nothing to check. Not checked: a tool run as `middleware.refresh_with`
+with nothing to check, one that sends a slot it does not list, and a later tool
+that changes a detail of an earlier one. Not checked: a tool run as `middleware.refresh_with`
 or as another tool's `compensate`.
 
 ### Loop 2 — the Supervisor (opt-in)

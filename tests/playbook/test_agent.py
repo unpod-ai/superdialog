@@ -668,3 +668,114 @@ async def test_pass_through_after_talker_speech_is_space_separated() -> None:
     spoken = "".join(await _spoken(agent, "no, that's all"))
     assert "Thank you, goodbye." in spoken
     assert "?Thank" not in spoken
+
+
+# -- A Director advance landing mid-reply --------------------------------------
+#
+# Live calls (soft steps) speak speculatively from the pre-advance step. When
+# the Director's advance landed while the Talker was mid-sentence, the stream
+# was cut on the spot ("सर, weekly rent plan" -- then nothing) and, with no
+# say_verbatim on the new step, nothing else was said: the caller heard half a
+# sentence and silence until he spoke again.
+
+_TWO_STEP_YAML = """
+persona: "You are a telecaller."
+journeys:
+  main:
+    checkpoints:
+      - id: plans
+        goal: "Explain the plans"
+        gate: soft
+        guidance: "Explain the plans."
+        advance_when:
+          - {when: "caller understood the plans", judge: llm, to: main.visit}
+      - id: visit
+        goal: "Book an office visit"
+        gate: soft
+        guidance: "Ask which day he can come."
+        advance_when:
+          - {when: "caller gave a day", judge: llm, to: main.close}
+      - id: close
+        terminal: true
+        outcome: done
+        say_verbatim: "Thank you, goodbye."
+"""
+
+
+class _ScriptedStreamLLM:
+    """Talker fake: one scripted token list per stream() call, with a delay."""
+
+    def __init__(self, scripts: list[list[str]], delay: float = 0.02) -> None:
+        self.scripts = scripts
+        self.delay = delay
+        self.calls = 0
+
+    async def stream(self, messages, **kwargs):
+        tokens = self.scripts[min(self.calls, len(self.scripts) - 1)]
+        self.calls += 1
+        for t in tokens:
+            await anyio.sleep(self.delay)
+            yield t
+
+
+class _SlowDirector(CannedLLM):
+    """Director fake that answers after ``delay`` seconds."""
+
+    def __init__(self, payload: dict, delay: float) -> None:
+        super().__init__(payload)
+        self.delay = delay
+
+    async def complete(self, messages, **kwargs) -> str:
+        await anyio.sleep(self.delay)
+        return await super().complete(messages, **kwargs)
+
+
+def _advance_agent(talker: _ScriptedStreamLLM, director_delay: float) -> PlaybookAgent:
+    return PlaybookAgent(
+        playbook=Playbook.from_yaml(_TWO_STEP_YAML),
+        talker_llm=talker,
+        director_llm=_SlowDirector(
+            {"slots": {}, "advance": "main.visit", "note": None}, director_delay
+        ),
+        http=FakeHttp([]),
+    )
+
+
+_STALE = ["Weekly", " plan", " mein", " sirf", " kiraya", " hai.", " Aur", " ownership", " bataun?"]
+_FRESH = ["Aap", " kis", " din", " office", " aa", " sakte", " hain?"]
+
+
+async def test_advance_mid_sentence_finishes_the_sentence_then_speaks_new_step() -> None:
+    talker = _ScriptedStreamLLM([_STALE, _FRESH])
+    agent = _advance_agent(talker, director_delay=0.05)  # lands after ~2 tokens
+    spoken = "".join(await _spoken(agent, "dono plan mein kya farak hai?"))
+    # The sentence already begun is finished, never cut mid-word...
+    assert "Weekly plan mein sirf kiraya hai." in spoken
+    # ...the rest of the stale reply is dropped...
+    assert "ownership" not in spoken
+    # ...and the new step speaks, so the caller is never left in silence.
+    assert "Aap kis din office aa sakte hain?" in spoken
+    assert "hai.Aap" not in spoken  # space-separated, not glued
+    assert agent.runtime.state.checkpoint_id == "main.visit"
+
+
+async def test_advance_before_any_speech_speaks_the_new_step() -> None:
+    talker = _ScriptedStreamLLM([_STALE, _FRESH], delay=0.05)
+    agent = _advance_agent(talker, director_delay=0.0)  # lands before token 1
+    spoken = "".join(await _spoken(agent, "theek hai"))
+    assert "Weekly" not in spoken
+    assert "Aap kis din office aa sakte hain?" in spoken
+
+
+async def test_advance_mid_reply_logs_what_was_spoken() -> None:
+    talker = _ScriptedStreamLLM([_STALE, _FRESH])
+    agent = _advance_agent(talker, director_delay=0.05)
+    result = await agent.turn("dono plan mein kya farak hai?")
+    assistant = [
+        e.text
+        for e in agent.runtime.log.events
+        if isinstance(e, UtteranceEvent) and e.role == "assistant"
+    ]
+    assert "ownership" not in " ".join(assistant)  # unspoken text never logged
+    assert any("Aap kis din office" in t for t in assistant)
+    assert "Aap kis din office aa sakte hain?" in result.text

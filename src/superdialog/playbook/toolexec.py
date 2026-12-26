@@ -23,6 +23,7 @@ import logging
 import random
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -42,7 +43,7 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .models import SAFE_HTTP_METHODS, SlotSpec, ToolSpec
-from .state import ConversationState, sent_key
+from .state import ConversationState, matching, sent_key
 
 HttpFn = Callable[..., Awaitable[tuple[int, Any]]]
 
@@ -333,8 +334,10 @@ class ToolExecutor:
         python_tools: dict[str, PythonToolFn] | None = None,
         *,
         allow_private_hosts: bool = False,
+        cancel_tools: Collection[str] = (),
     ) -> None:
         self._http = http
+        self._cancel_tools = cancel_tools  # they cancel an irreversible request
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
@@ -344,12 +347,10 @@ class ToolExecutor:
         self.cut_off: list[Event] = []
 
     @contextmanager
-    def _send(
-        self, spec: ToolSpec, key: str, events: list[Event]
-    ) -> Iterator[None]:
+    def _send(self, spec: ToolSpec, key: str, events: list[Event]) -> Iterator[None]:
         """Mark an irreversible request, whose call is in ``events``, as under
-        way. Cancelled, it may have gone through."""
-        if not key:
+        way. Cut off, it (or the cancellation of one) may have gone through."""
+        if not key and spec.id not in self._cancel_tools:
             yield
             return
         self._sending.add(key)
@@ -417,6 +418,9 @@ class ToolExecutor:
             return earlier
         details = details_of(spec, state)
         key = sent_key(spec.id, details) if details is not None else ""
+        linked = spec.compensate or spec.id in self._cancel_tools
+        tracked = details is not None or linked
+        matches = matching(state.sent, state.slots, spec) if tracked else None
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)
@@ -476,7 +480,9 @@ class ToolExecutor:
                     ),
                 ]
             events.append(
-                ToolCallEvent(tool=spec.id, args=args or {}, details=details)
+                ToolCallEvent(
+                    tool=spec.id, args=args or {}, details=details, matches=matches
+                )
             )
             try:
                 with self._send(spec, key, events):
@@ -574,6 +580,7 @@ class ToolExecutor:
                 tool=spec.id,
                 args={"url": redacted_url, "body": redacted_body},
                 details=details,
+                matches=matches,
             )
         )
         # Idempotency: a retried or middleware-replayed side-effecting call is

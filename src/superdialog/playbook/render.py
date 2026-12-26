@@ -383,19 +383,17 @@ def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
     failed = [t for t in failed_tools(pb, state) if t.id not in state.unsure_tools]
     if failed:
         parts.append(f"## Correction from supervisor\n{not_done_text(failed)}")
-    unsure = {t: f"'{t}'" for t in sorted(state.unsure_tools)}
-    for key, sent in state.sent.items():
-        if sent.unknown:  # also when another request had an answer since
-            unsure.pop(sent.tool, None)
-            details = ", ".join(f"{k}: {v}" for k, v in (sent.details or {}).items())
-            unsure[key] = f"'{sent.tool}' ({details})"
+    unsure = [
+        f"'{r.tool}' ({', '.join(f'{k}: {v}' for k, v in (r.details or {}).items())})"
+        for r in state.sent.values()
+        if r.unknown
+    ] + [f"'{t}'" for t in sorted(state.unsure_tools) if not pb.tool(t).requires]
     if unsure:
         parts.append(
-            f"## Result unknown\n{'; '.join(unsure.values())} was sent but could "
-            "not be confirmed: it may or may not have gone through. Unless a later "
-            "result settles it, say that it could not be confirmed. Never say that "
-            "it was done or that it failed, and do not offer to send the same "
-            "details again."
+            f"## Result unknown\nNo answer came back to {', '.join(unsure)}: it may "
+            "or may not have gone through. Unless a later result settles it, say "
+            "that it could not be confirmed. Never say that it was done or that it "
+            "failed, and do not offer to try again with the same details."
         )
     if state.steering_note and state.steering_kind != "steer":
         label = "Correction" if state.steering_kind == "repair" else "Direction"
