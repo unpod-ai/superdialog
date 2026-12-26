@@ -1,8 +1,8 @@
 # In-Process Memory for superdialog
 
 *   **Status:** Draft. The speed test (#21), the prompt agent hook (#22) and the memory
-    files (#23) are in their own draft pull requests. Search during calls is built and
-    reviewed, and its speed test on servers is next
+    files (#23) are in their own draft pull requests. Search during calls (#24) is merged
+    into #23. It missed two goals on servers, and the fixes are being tested
 *   **Date:** 2026-12-24, updated 2026-12-26 for search during calls as it was built
 
 --------------------------------------------------------------------------------
@@ -122,6 +122,21 @@ five of them a short reply:
 
     GitHub chooses the processor, and gave a slower ARM one for the later runs. So the
     shorter text has not been measured on the Neoverse-V3. A simulation gives 46 ms there.
+*   **Speed of the finished module (step 2).** The times above are from a test with its own
+    copy of the search. The first server runs of the real module were slower. Each cell has
+    the times of all runs in ms, for 20 questions at once with word search:
+
+    | Processor | Without breaks | After half a second without lookups |
+    |---|---|---|
+    | Intel Xeon 6975P-C | 46, 47 and **51** | 50, 50 and **54** |
+    | AMD EPYC 9V45 | 43, 47 and 49 | 48, 49 and 50 |
+    | ARM Neoverse-V3 | 52 | 53 |
+    | ARM Neoverse-N2 | 72, 73 and 79 | 72, 73 and 74 |
+
+    So Intel missed the goal in one of three runs. Audio met its goal with ordinary
+    lookups, but missed it on Intel, AMD and the Neoverse-N2 while documents were being
+    indexed (up to 8 ms later than idle), and on AMD when the files had left RAM (7 ms).
+    Fixes for both are written and pass on a laptop. Servers have not tested them yet.
 *   **Speed on ARM servers.** The author decided on 25 December 2026 that the 50 ms goal
     covers Intel servers only. ARM servers work and keep the audio goal, but a host on ARM
     should expect the times above, or plan for fewer calls on each server. Only one Intel
@@ -388,9 +403,10 @@ memory.close()                                                when the call ends
     the call's own documents always keeps one of the four places. See Open Questions.
 
 `open` returns when the zip is unpacked, the word tables are there, the files are checked
-and open, the embedding model is loaded and the documents are counted. Two things continue
-after that: indexing the documents, and reading the index and word tables through once, so
-that the first lookups do not wait for the disk.
+and open, the embedding model is loaded and the documents are counted. For the first call
+that opens a memory, it also reads the word tables through once: Python stands still while
+a lookup waits for the disk there, and so does the audio. Two things continue after that:
+indexing the documents, and reading the index through once.
 
 A host should open a memory once when its process starts. Loading the embedding model can
 stop the whole process, and so its audio, for about 0.2 seconds.
@@ -812,7 +828,7 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 |---|---|---|---|---|---|
 | 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed goal on Intel and the audio goal are met with word search, before step 2 starts | Done. Draft pull request #21 |
 | 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes | Done. Draft pull request #23 |
-| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 2 to 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Built and reviewed. The speed test on servers is next |
+| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 2 to 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Merged into #23 with #24. The speed test missed two goals, see below. The fixes are being tested |
 | 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass | Done. Draft pull request #22 |
 | 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Not started |
 | 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded | Not started |
@@ -1127,11 +1143,12 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         are followed once, on opening, so a link that is moved to a new version is for new
         calls only. `close()` can be called twice safely. When the last user closes, lookups
         already on a thread finish first, then the folder is released.
-    *   **Opening:** after the checks, a background thread reads the index and word tables
-        through once.
+    *   **Opening:** after the checks, the word tables are read through once. Then a
+        background thread does the same with the index.
     *   **Threads:** one queue and a fixed number of worker threads. Each worker calls
-        `faiss.omp_set_num_threads(1)` when it starts. Each lookup opens a read-only SQLite
-        connection, which takes less than 0.1 ms.
+        `faiss.omp_set_num_threads(1)` when it starts. All lookups in a memory share one
+        read-only SQLite connection, one at a time. Opening one for each lookup took four
+        times as long with four lookups at once.
     *   **Cancelling:** a queued lookup is removed. One already on a thread finishes and its
         result is dropped. It is reported as `timeout` if the agent's time limit passed, and
         as `cancelled` for any other reason.
@@ -1152,8 +1169,11 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         calls take turns after each passage, and there is a rest of 0.1 ms between turns. In
         a test on a laptop, 5 calls with 20 long documents or 20 calls with 100 short ones
         made the audio timer at most 1.5 ms later at the 99th percentile. A call with one
-        short document opened within 0.03 seconds beside them. One background thread for
-        the whole process embeds one passage at a time, taking turns between calls. The
+        short document opened within 0.03 seconds beside them. The worker
+        threads index the passages while no lookup waits: one passage at a time in the whole
+        process, in turns between calls. A thread for that alone made audio 5 to 8 ms later
+        than idle on servers with every CPU busy. With only one worker thread, a lookup may
+        have to wait for a passage, which takes about 50 ms. The
         vectors go into a plain array, and a lookup compares all that are there. So few
         passages need no index. Until the end, results have `complete=False`.
     *   `remember` does nothing in this version.
