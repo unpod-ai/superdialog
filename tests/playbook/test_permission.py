@@ -417,6 +417,14 @@ async def test_the_agent_is_told_when_a_date_could_not_be_read() -> None:
     assert "said for date was not clear" in note and "name" not in note
 
 
+def _change(rt: PlaybookRuntime, key: str, value: str) -> None:
+    rt.log.append(
+        SlotWriteEvent(
+            key=key, value=value, status="provisional", by="director", correction=True
+        )
+    )
+
+
 @pytest.mark.parametrize(
     "line, step",
     [
@@ -459,6 +467,69 @@ async def test_a_yes_with_a_date_that_cannot_be_read_settles_nothing(
     assert _status(rt, "date") == "confirmed"
 
 
+async def test_an_unreadable_date_does_not_hide_an_opt_out() -> None:
+    aside = (
+        "      - {id: dnc, terminal: true, outcome: opted_out}\n"
+        "interrupts:\n  - {id: stop, when: 'never call again', to: b.dnc}\n"
+    )
+    verdict = {
+        **_said(date="Monday, January 5th 2027"),
+        "interrupt": "stop",
+        "match": True,
+    }
+    rt, http, _ = await _asked(
+        YES, yaml=_swap(YAML, "tools:\n", aside + "tools:\n"), verdicts=[verdict] * 2
+    )
+    await rt.on_user_text("yes, Monday the 5th, and never call me again")
+    assert rt.state.outcome == "opted_out" and http.sent == []
+
+
+async def test_no_after_one_of_two_tools_does_not_announce_the_other() -> None:
+    """The account was opened, the booking refused: "no" is not "booked"."""
+    account = (
+        "tools:\n  - {id: open_account, method: POST, "
+        "url: 'https://api.test/account', body: {name: '{{ slots.name }}'}, "
+        "tier: irreversible, requires: [name]}\n"
+    )
+    yaml = _swap(YAML, "tools:\n", account)
+    steps = "[{tool: open_account}, {tool: create_booking}]"
+    yaml = _swap(yaml, "[{tool: create_booking}]", steps)
+    yaml = _swap(yaml, "id: unbooked\n        terminal: true\n", "id: unbooked\n")
+    own = "        gate: hard\n" + OWN.replace(" SLOT", ", gate: hard")
+    line = "        gate: hard\n        pipeline: book\n"
+    yaml = _swap(yaml, line, own + "        pipeline: book\n")
+    rt, http, _ = await _asked(
+        YES, NO, yaml=yaml, http=Http(200, 409), verdicts=[_IDLE]
+    )
+    _write(rt, "diet", "vegan")
+    _write(rt, "date", "2027-01-05")
+    _speak(rt, ASK)
+    await rt.on_user_text("yes")
+    assert http.sent == ["account", "book"]
+    _change(rt, "diet", "vegetarian")
+    await rt.redirect("b.confirm", "again")
+    for _ in range(2):
+        _speak(rt, f"Vegetarian. {ASK}")
+        said = await rt.on_user_text("no, forget it")
+        assert "Booked for Asha." not in said
+    assert http.sent == ["account", "book"]
+
+
+async def test_no_to_another_day_does_not_deny_the_booking() -> None:
+    route = '{when: "pipeline.ok", judge: expr, to: b.close}'
+    yaml = _swap(YAML, route, '{when: "is done", judge: llm, to: b.close}')
+    rt, http, _ = await _asked(YES, NO, yaml=yaml, date="confirmed")
+    await rt.on_user_text("yes")
+    assert http.sent == ["book"]
+    await rt.redirect("b.collect", "another day")
+    _change(rt, "date", "2027-01-06")
+    await rt.redirect("b.confirm", "go")
+    for _ in range(3):
+        _speak(rt, "Asha, on 6 January. Shall I book it?")
+        await rt.on_user_text("no, forget it")
+    assert rt.state.checkpoint_id == "b.confirm" and http.sent == ["book"]
+
+
 async def test_yes_to_shall_i_leave_it_does_not_book_a_compensable_tool() -> None:
     """No permission check guards it: the Director's exit is looked at instead."""
     yaml = _swap(DECLINE_YAML, "tier: irreversible", "tier: compensable")
@@ -489,15 +560,7 @@ async def test_no_to_a_changed_own_detail_does_not_deny_the_booking() -> None:
     await rt.on_user_text("yes")
     assert http.sent == ["book", "sms"]
     await rt.redirect("b.collect", "back")
-    rt.log.append(
-        SlotWriteEvent(
-            key="diet",
-            value="vegetarian",
-            status="provisional",
-            by="director",
-            correction=True,
-        )
-    )
+    _change(rt, "diet", "vegetarian")
     await rt.redirect("b.confirm", "go")
     for _ in range(3):
         _speak(rt, f"Vegetarian. {ASK}")

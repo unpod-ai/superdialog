@@ -1066,8 +1066,9 @@ tool, so it holds wherever the tool runs:
   answer it with the cancelled one; a retry keeps its key.
   If no clear answer came to the cancellation, the booking counts as unknown.
   That holds for an `irreversible` booking only. A `compensable` one is sent again
-  with its old key, so the server may answer with the cancelled booking: make it
-  `irreversible` if that matters.
+  with its old key, also when another booking was in doubt at the cancellation, so
+  the server may answer with the cancelled booking: make it `irreversible` if that
+  matters.
   The two wait for each other: a cancellation goes out once a pipeline that
   books has finished, its slow last tool included. When the caller leaves a step
   that cancels in `on_enter` during its slow look-up and books again, the new

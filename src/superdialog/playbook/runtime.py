@@ -163,6 +163,7 @@ class PlaybookRuntime:
             allow_private_hosts=allow_private_hosts,
             cancel_tools=self._cancel_tools,
             tied=tied(playbook),
+            cancelled_by=cancels(playbook),
         )
         self._pipelines = PipelineRunner(playbook, self._executor)
         self._max_hops = max_hops
@@ -1133,6 +1134,9 @@ class PlaybookRuntime:
                 _whole_answer(self.state)
             ):
                 return None
+            undone = {t.id for t in undone_tools(self._pb, after)}
+            if any(r.ok and r.tool in undone for r in after.sent.values()):
+                return None  # booked with other details: `on_failure` would deny it
             for key in hold.unconfirmed:
                 after.slots[key].status = "confirmed"
             due = unpermitted(self._pb, after)
@@ -1396,7 +1400,12 @@ class PlaybookRuntime:
         hold = find_hold(self._pb, state)
         if hold is not None:
             asked = (hold.tool, *hold.also)
-            repeat = all(went_through(t, state) for t in asked)
+            # While a detail is open the hold names one tool only: look at them all.
+            repeat = (
+                all(went_through(t, state) for t in asked)
+                if hold.permission
+                else not undone_tools(self._pb, state)
+            )
             if repeat and state.refusals and cp.pipeline:
                 # They declined to have it done again: what was done stands.
                 self._log_note("")

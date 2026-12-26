@@ -342,10 +342,12 @@ class ToolExecutor:
         allow_private_hosts: bool = False,
         cancel_tools: Collection[str] = (),
         tied: Mapping[str, list[str]] | None = None,
+        cancelled_by: Mapping[str, str] | None = None,
     ) -> None:
         self._http = http
         self._cancel_tools = cancel_tools  # they cancel an irreversible request
         self._tied = tied or {}  # tools that cancel or can be cancelled -> details
+        self._cancelled_by = cancelled_by or {}  # tool -> the one that cancels it
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
@@ -390,10 +392,19 @@ class ToolExecutor:
         key = _idempotency_key(spec, url, body)
         was = state.requests.get(key)
         n = was.n if was else 0
-        if was and was.stands and was.sure and not spec.compensate:
-            # The same cancellation, by a name or number, but for another
-            # booking: not the same pipeline with the same details once more.
-            n += sent_key(was.run, was.about) != sent_key(run, about)
+        if was and was.stands and not spec.compensate:
+            # The same cancellation, by a name or number, but for another booking:
+            # these details, booked since (not by a pipeline that does both, run
+            # once more), or, if it was surely done, others than it was about.
+            now, done = sent_key("", about), list(state.requests.values())
+            n += any(
+                r.stands
+                and self._cancelled_by.get(r.tool) == spec.id
+                and sent_key("", {d: about.get(d) for d in r.about})
+                == sent_key("", r.about)
+                and not (run and run == r.run == was.run)
+                for r in done[done.index(was) + 1 :]
+            ) or (was.sure and sent_key("", was.about) != now)
         return Request(key=key, about=about, run=run, n=n)
 
     def _earlier(self, spec: ToolSpec, state: ConversationState) -> list[Event]:
@@ -644,6 +655,7 @@ class ToolExecutor:
         irreversible = spec.tier == "irreversible"
         status, data = 0, None
         last_exc: Exception | None = None
+        left = False  # it may have reached the server
         with self._send(spec, key, events):
             for attempt in range(_TRANSPORT_RETRIES + 1):
                 try:
@@ -658,6 +670,7 @@ class ToolExecutor:
                     break
                 except Exception as exc:
                     last_exc = exc
+                    left = left or _may_have_sent(exc)
                     terminal = (
                         _is_timeout(exc)
                         or isinstance(exc, ValueError)
@@ -673,6 +686,8 @@ class ToolExecutor:
                     )
                     await anyio.sleep(_backoff(attempt))
         if last_exc is not None:
+            if not left:  # nothing to undo
+                events[-1] = events[-1].model_copy(update={"request": None})
             # Exception text can embed the full request URL incl. query secrets;
             # log only the type at WARNING, full detail at DEBUG.
             _log.warning("[tool] ✗ %s %s", spec.id, type(last_exc).__name__)

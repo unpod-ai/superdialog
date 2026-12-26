@@ -400,6 +400,59 @@ async def test_cancelling_one_booking_keeps_the_key_of_the_other(tier: str) -> N
     assert server.sent == ["book", "book", "cancel"]
 
 
+def _cancel_by_name() -> str:
+    body = "/cancel', body: {name: '{{ slots.name }}'}"
+    return _swap(_cancellable(), "/cancel'", body).replace(
+        "required: true}", "gate: soft}"
+    )
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_newer_booking_is_cancelled_too(tier: str, lost: bool) -> None:
+    """The same request to cancel, by name, but not the same booking."""
+
+    class Lost(Server):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if lost and self.sent == ["book", "cancel"]:
+                raise ReadError("lost")
+            return answer
+
+    server = Lost()
+    yaml = _swap(_cancel_by_name(), "tier: irreversible", f"tier: {tier}")
+    await _on_server(yaml, server, PAID, "2027-01-06", OFF, PAID, OFF)
+    assert server.booked == 0 and server.sent == ["book", "cancel"] * 2
+
+
+async def test_a_lost_cancellation_tried_again_spares_the_other_booking() -> None:
+    class Lost(Server):
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent[-1] == "cancel":
+                raise ReadError("lost")
+            return answer
+
+    server = Lost()
+    steps = (PAID, "2027-01-06", PAID, OFF, "2027-01-07", OFF)
+    await _on_server(_cancel_by_name(), server, *steps)
+    assert server.booked == 1 and server.sent == ["book", "book", "cancel"]
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+async def test_a_booking_that_never_left_is_not_the_one_cancelled(tier: str) -> None:
+    class Down(Server):
+        async def __call__(self, **kw):
+            if "2027-01-06" in str(kw["body"]):
+                raise ConnectError("refused")
+            return await super().__call__(**kw)
+
+    server = Down()
+    yaml = _swap(_cancel_by_id(), "tier: irreversible", f"tier: {tier}")
+    await _on_server(yaml, server, PAID, "2027-01-06", PAID, OFF, "2027-01-05", PAID)
+    assert server.booked == 1 and server.sent == ["book", "cancel", "book"]
+
+
 async def test_a_move_tried_again_after_a_timeout_books_once() -> None:
     """It cancels the old booking once more, which is not the one in doubt."""
 
