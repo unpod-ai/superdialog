@@ -1248,6 +1248,7 @@ class Director:
                 and state.entered_via_resume
                 and bool(state.resume_stack)
                 and bool(self._expr_advance(cp, state, cp_ref))
+                and not unsent_tools(self._pb, state)  # else the rules wait
             )
             decision = await self._evaluate(
                 cp, cp_ref, state, expr_only, held or exit_open
