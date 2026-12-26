@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager, closing
 from functools import partial
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
@@ -349,27 +350,130 @@ async def test_new_calls_read_passages_that_were_repaired(
     assert texts(await new.search("the pool is open"))[0] == POOL.text
 
 
-async def test_a_folder_that_is_replaced_while_it_is_opened_is_for_one_call(
-    acme: Path, embedder: FakeEmbedder, tmp_path: Path, tables: QuickTables
+@pytest.mark.parametrize("after", ["open_folder", "_Texts", "open_tables"])
+@pytest.mark.parametrize("then", ["repaired", "replaced", "deleted"])
+async def test_a_folder_is_opened_again_if_it_changes_meanwhile(
+    acme: Path,
+    embedder: FakeEmbedder,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    after: str,
+    then: str,
 ) -> None:
     folder, new_version = tmp_path / "live", tmp_path / "new_version"
-    for path in (folder, new_version):
-        shutil.copytree(unpack(acme), path)
-    passages = new_version / "passages.db"
-    passages.write_bytes(passages.read_bytes().replace(b"9 am", b"3 am"))
-    make = tables.__call__
+    shutil.copytree(unpack(acme), folder)
+    if then == "repaired":  # and has the content ID of the damaged one
+        shutil.copytree(folder, new_version)
+        passages = folder / "passages.db"
+        passages.write_bytes(passages.read_bytes().replace(b"9 am", b"9 XX"))
+    elif then == "replaced":
+        # The index of the old one would find the wrong text in this one.
+        documents = [Document("The pool is open at night."), PARKING]
+        build(documents, tmp_path / "new.zip", embedder=embedder)
+        shutil.copytree(unpack(tmp_path / "new.zip"), new_version)
+    module = live_module.words if after == "open_tables" else live_module
+    step, steps = getattr(module, after), []
 
-    def replace_folder(*args: Any) -> WordTables:
-        if new_version.exists():
+    def change_once(*args: Any) -> Any:
+        steps.append(after)
+        if after != "open_tables":
+            done = step(*args)
+        if len(steps) == 1:
             shutil.rmtree(folder)
-            new_version.rename(folder)
-        return make(*args)
+            if new_version.exists():
+                new_version.rename(folder)
+        if after == "open_tables":
+            if len(steps) == 1 and then != "repaired":
+                raise SearchMemoryError("these were made for the new one")
+            done = step(*args)
+        return done
 
-    live_module.words.open_tables = replace_folder  # the fixture puts it back
+    monkeypatch.setattr(module, after, change_once)
+    if then == "deleted":
+        with pytest.raises((SearchMemoryError, FileNotFoundError)):
+            await Memory.open(folder, embedder=embedder)
+        assert users() == []
+        return
     first = await Memory.open(folder, embedder=embedder)
     second = await Memory.open(folder, embedder=embedder)
-    assert "9 am" in texts(await first.search("the pool is open"))[0]
-    assert "3 am" in texts(await second.search("the pool is open"))[0]
+    found = [
+        texts(await call.search("the pool is open"))[0] for call in (first, second)
+    ]
+    right = POOL.text if then == "repaired" else "The pool is open at night."
+    if (after, then) == ("open_tables", "repaired"):  # its files were already open
+        assert "9 XX" in found.pop(0)
+    assert set(found) == {right}
+
+
+async def test_a_folder_that_always_changes_is_an_error(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, opened = tmp_path / "live", []
+    shutil.copytree(unpack(acme), folder)
+    open_folder = live_module.open_folder
+
+    def replace_folder(*args: Any) -> OpenFolder:
+        opened.append(open_folder(*args))
+        folder.rename(tmp_path / f"old{len(opened)}")
+        shutil.copytree(unpack(acme), folder)
+        return opened[-1]
+
+    monkeypatch.setattr(live_module, "open_folder", replace_folder)
+    with pytest.raises(SearchMemoryError, match="replaced while it was opened"):
+        await Memory.open(folder, embedder=embedder)
+    assert len(opened) == 3
+    assert users() == []
+
+
+async def test_passages_that_cannot_be_opened_raise_an_error_of_the_module(
+    acme: Path, embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect = OpenFolder.connect
+
+    def fail(folder: OpenFolder, any_thread: bool = False) -> sqlite3.Connection:
+        if any_thread:  # as when the process has too many open files
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(folder)
+
+    monkeypatch.setattr(OpenFolder, "connect", fail)
+    with pytest.raises(SearchMemoryError, match="passages.db"):
+        await Memory.open(acme, embedder=embedder)
+    assert users() == []
+
+
+async def test_calls_with_different_locks_share_a_folder_too(
+    acme: Path,
+    embedder: FakeEmbedder,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: QuickTables,
+) -> None:
+    # As when a folder is replaced while calls wait for the one before them: they hold
+    # the lock of the old version, and a later call that of the new one.
+    versions, both = iter(["old", "new"]), threading.Barrier(2, timeout=5)
+    read_through = live_module._read_through
+
+    def wait_for_the_other(path: Path) -> None:
+        if path.name != "index.faiss":
+            both.wait()
+        read_through(path)
+
+    def read_manifest(path: Path) -> SimpleNamespace:
+        return SimpleNamespace(content_id=next(versions))
+
+    folder = unpack(acme)
+    tables(folder_module.open_folder(folder), tmp_path / "cache")  # only one can do it
+    monkeypatch.setattr(live_module, "read_manifest", read_manifest)
+    monkeypatch.setattr(live_module, "_read_through", wait_for_the_other)
+    calls = await asyncio.gather(
+        *(Memory.open(folder, embedder=embedder) for _ in range(2))
+    )
+    assert calls[0]._shared is calls[1]._shared
+    assert users() == [2]
+    calls[0].close()
+    await until(lambda: users() == [1])
+    calls[1].close()
+    await until(lambda: users() == [])
 
 
 async def test_the_passages_are_closed_after_the_last_call(
@@ -1372,6 +1476,22 @@ def fork_during_a_lookup(zip_path: str, cache_dir: str) -> None:
     print("done")
 
 
+def look_up_once(zip_path: str, cache_dir: str) -> None:
+    """Print the modules that the first lookup of a process imports."""
+    live_module.words.open_tables = QuickTables()  # type: ignore[assignment]
+    configure(cache_dir=cache_dir)
+
+    async def ask() -> None:
+        embedder = FakeEmbedder()
+        embedder.embed(["this one imports something too"], "query")
+        memory = await Memory.open(zip_path, embedder=embedder)
+        before = set(sys.modules)
+        assert texts(await memory.search("the pool is open"))[0] == POOL.text
+        print(sorted(set(sys.modules) - before))
+
+    asyncio.run(ask())
+
+
 def end_while_opening(zip_path: str, cache_dir: str) -> None:
     """End a process while its first call still opens a memory."""
     open_folder = live_module.open_folder
@@ -1425,6 +1545,11 @@ def test_threads_do_not_hold_up_the_end_of_the_process(acme: Path) -> None:
     *_, done = printed.splitlines()
     assert ended - float(done.split()[1]) < 5
     assert {"passage", "query"} < set(printed.split())
+
+
+def test_a_lookup_imports_nothing(acme: Path) -> None:
+    # A process that is forked meanwhile would wait for ever for the same import.
+    assert run_alone(look_up_once, acme) == "[]\n"
 
 
 def test_a_process_that_ends_waits_for_a_memory_that_is_being_opened(

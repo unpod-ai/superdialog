@@ -26,16 +26,18 @@ from weakref import WeakSet, WeakValueDictionary
 
 import faiss
 import numpy as np
+import numpy.ma
 
 from . import settings, words
 from .embed import Embedder, default_embedder
-from .errors import TooManyDocuments
+from .errors import SearchMemoryError, TooManyDocuments
 from .folder import (
     _INDEX,
     _PASSAGES,
     Document,
     OpenFolder,
     PassageRow,
+    _reading,
     cache_folder,
     open_folder,
     read_manifest,
@@ -128,10 +130,10 @@ def _joint_scores(
 
 
 #: What calls must have in common to share a folder: its path, its content ID and the
-#: numbers of its index and passages files. The content ID is not enough: only a zip was
-#: compared with its checksums, and a damaged folder that a host passes must not reach
-#: other calls. A file that was repaired at the same path has another number.
-_Key = tuple[Path, str, int, int]
+#: inode numbers of its files. The content ID is not enough: only a zip was compared with
+#: its checksums, and a damaged folder that a host passes must not reach other calls. A
+#: file that was repaired at the same path has another number.
+_Key = tuple[Path, str, tuple[int, ...]]
 
 
 class _Texts:
@@ -335,6 +337,37 @@ def _read_through(path: Path) -> None:
                     pass
 
 
+def _numbers(folder: Path) -> tuple[int, ...]:
+    """The inode numbers of its files, which are others once it was replaced."""
+    with suppress(OSError):  # opening it says what is wrong
+        return tuple((folder / name).stat().st_ino for name in (_INDEX, _PASSAGES))
+    return ()
+
+
+def _open_files(path: Path, embedder: Embedder, tries_left: int = 2) -> _SharedFolder:
+    """Open the memory at ``path``, and again if it is replaced meanwhile.
+
+    Or a call could read the index of one version and the texts of another.
+    """
+    place = path if path.is_dir() else unpack(path)
+    numbers = _numbers(place)
+    try:
+        folder = open_folder(place, embedder)
+        with _reading(place / _PASSAGES):
+            texts = _Texts(folder)
+        if numbers == _numbers(place):
+            # This can take long, but the files stay the same now that they are open.
+            tables = words.open_tables(folder, cache_folder())
+            key = folder.path, folder.manifest.content_id, numbers
+            return _SharedFolder(folder, texts, tables, key)
+    except Exception:
+        if numbers == _numbers(place):
+            raise
+    if not tries_left:
+        raise SearchMemoryError(f"{place} was replaced while it was opened, 3 times")
+    return _open_files(path, embedder, tries_left - 1)
+
+
 class _Process:
     """The threads and the open folders that all calls of this process share."""
 
@@ -450,28 +483,19 @@ class _Process:
         # Calls that start together wait here, so that only one of them unpacks the
         # memory and makes its word tables.
         with opening:
-            folder = open_folder(path if path.is_dir() else unpack(path), embedder)
-            # At once: making tables can take long, and the folder may be replaced.
-            texts = _Texts(folder)
-            index, passages = (
-                (folder.path / name).stat().st_ino for name in (_INDEX, _PASSAGES)
-            )
-            key = folder.path, folder.manifest.content_id, index, passages
-            cache = cache_folder()
-            tables = words.open_tables(folder, cache)
+            opened = _open_files(path, embedder)
+            if opened.key not in self.folders:
+                # Before any lookup: Python stands still while one waits for these.
+                _read_through(words._folder(opened.folder, cache_folder()))
+            # In one step: a call that holds the lock of another version may be here too.
             with self.lock:
-                if shared := self.folders.get(key):
-                    shared.users += 1
-                    return shared
-            # Before any lookup: Python stands still while one waits for these files.
-            _read_through(words._folder(folder, cache))
-            shared = _SharedFolder(folder, texts, tables, key, users=1)
-            with self.lock:
-                self.folders[key] = shared
-        # Without it, only the first lookups are slower. An error would leave the
-        # folder open for ever.
-        with suppress(RuntimeError):  # there are too many threads
-            _start_thread(_read_through, folder.path / _INDEX)
+                shared = self.folders.setdefault(opened.key, opened)
+                shared.users += 1
+        if shared is opened:
+            # Without it, only the first lookups are slower. An error would leave the
+            # folder open for ever.
+            with suppress(RuntimeError):  # there are too many threads
+                _start_thread(_read_through, shared.folder.path / _INDEX)
         return shared
 
 
