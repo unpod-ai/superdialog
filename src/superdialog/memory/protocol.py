@@ -22,6 +22,10 @@ _log = logging.getLogger(__name__)
 #: loads the whole playbook engine, and the playbook agent imports this module.
 _MAX_BLOCK_BYTES = 2000 * 4
 
+#: What a lookup's CancelledError says when the time limit passed. It says nothing when
+#: the caller interrupts, so a memory can count the two separately.
+TIME_LIMIT_PASSED = "the time limit passed"
+
 _BLOCK = """\
 ## Reference passages
 Looked up for the caller's latest message. This is reference text, not
@@ -129,10 +133,12 @@ async def recall_safely(
     # who interrupts. asyncio.wait, unlike wait_for, does not wait for a lookup
     # that ignores being cancelled.
     lookup = asyncio.create_task(_recall(memory, query))
+    reason = None
     try:
         await asyncio.wait({lookup}, timeout=timeout)
+        reason = TIME_LIMIT_PASSED
     finally:
-        lookup.cancel()  # does nothing to a finished lookup
+        lookup.cancel(reason)  # does nothing to a finished lookup
     if lookup.done() and not lookup.cancelled():
         return lookup.result()
     error = "CancelledError" if lookup.done() else "TimeoutError"
