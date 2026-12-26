@@ -31,7 +31,14 @@ import asyncio
 import logging
 from typing import Any
 
-from ..llm.decision import Decision, DecisionClient, DecisionError, Option, unique_id
+from ..llm.decision import (
+    Decision,
+    DecisionBackend,
+    DecisionClient,
+    DecisionError,
+    Option,
+    unique_id,
+)
 from ._canon import canonical_json
 from .director import _is_meta_instruction, _last_user_text
 from .models import Checkpoint, InterruptSpec, Playbook, SlotSpec
@@ -92,7 +99,7 @@ def _candidates(spec: SlotSpec, state: ConversationState) -> list[Option]:
 
 
 class TypedDecider:
-    def __init__(self, client: DecisionClient) -> None:
+    def __init__(self, client: DecisionBackend) -> None:
         self._client = client
 
     @classmethod

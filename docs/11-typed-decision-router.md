@@ -38,6 +38,9 @@ code block moved verbatim; `LLMAdapter` builds a plain `CriteriaJudge`).
 | `src/superdialog/playbook/runtime.py` | wires `TypedDecider.from_env()` |
 | `src/superdialog/machine/adapters/llm_adapter.py` | `_default_judge` wires `DecisionCriteriaJudge` from env |
 | `tests/llm/test_decision.py` | fake-vLLM tests for all three layers |
+| `src/superdialog/llm/decisions_api.py` | `DecisionsApiClient`: hosted Jev / Gemini Decision backends |
+| `src/superdialog/llm/decision_replay.py`, `scripts/decision_replay.py` | offline replay test on a labelled set |
+| `tests/llm/test_decisions_api.py`, `tests/llm/test_decision_replay.py` | fake-API and replay tests |
 
 ## Execution path
 
@@ -128,6 +131,58 @@ export DECISION_ROUTER_MAX_STATE_CHARS=6000  # raise for large-context models (G
 # prefill, no rationale; confidence read from the branch VALUE tokens only -- vLLM logprobs
 # are pre-constraint). HTTP 400 ⇒ retried on the prefill path, constraint off for the process.
 # Probe: uv run python scripts/probe_decisions.py
+```
+
+## Hosted backends: TypeSafe Jev and Gemini Decision
+
+`DECISION_ROUTER_BACKEND=jev|gemini` swaps the self-hosted vLLM router for a
+hosted decisions API (`src/superdialog/llm/decisions_api.py`). Same
+`choice` / `noul` surface, so `TypedDecider` and `DecisionCriteriaJudge` are
+unchanged and every guard after the verdict still runs.
+
+| | Jev (`jev`) | Gemini Decision (`gemini`) |
+|---|---|---|
+| Default endpoint | `https://openrouter.ai/api/v1/decisions` | `https://generativelanguage.googleapis.com/v1beta/decisions` |
+| Auth | `Authorization: Bearer` | `x-goog-api-key` |
+| Default model | `typesafe/jev-1.14` | `gemini-decision-2` |
+| Interrupt / advance / candidate pick (`choice`) | yes | yes |
+| Goodbye and criteria checks (`noul`) | yes | yes |
+| Slot extraction | yes (`extract_*`, native `span` feeds the anchor check) | **no**: a call that asks for fields raises before sending, and the LLM decides that turn |
+| Input price (published) | $0.042 / M tokens | $0.10 / M tokens |
+
+```bash
+export DECISION_ROUTER_BACKEND=jev            # or gemini; unset/vllm = self-hosted
+export DECISION_ROUTER_API_KEY=...            # required
+export DECISION_ROUTER_URL=...                # optional: e.g. a regional endpoint
+export DECISION_ROUTER_MODEL=...              # optional: pin a model version
+export DECISION_ROUTER_TIMEOUT=1.5            # raise for hosted round trips if needed
+```
+
+`noul` answers are a probability of yes: `branch = "true"` when p >= 0.5,
+`prob = max(p, 1 - p)`, so a near-even answer falls under `MIN_PROB` and the
+LLM decides. Choice `prob` is the chosen option's probability.
+
+The wire format follows the providers' public docs as of Dec 2026; no live
+request has been made. Check it with one approved call before shadow mode.
+
+### Offline replay test
+
+`scripts/decision_replay.py` scores a labelled JSONL set on one backend, the
+way production uses it: low probability or a failed request = deferred to the
+LLM verdict. It reports accuracy on answered turns, deferral rate, accuracy
+with the LLM fallback, false goodbyes, field accuracy, p50/p95 latency, tokens
+and cost, per slice, and a PASS/FAIL gate (defaults: the exit criteria below).
+
+Offline runs answer only from recordings keyed by the exact request body, so
+a reworded question fails loudly instead of scoring stale answers, and nothing
+reaches the network. `--live --record-to` makes the recordings (approved budget
+and data only). The committed sample under `tests/fixtures/decision_replay/`
+is synthetic with **fake** answers; it tests the harness, not the models.
+
+```bash
+uv run python scripts/decision_replay.py --backend jev \
+  --items tests/fixtures/decision_replay/sample.jsonl \
+  --recordings tests/fixtures/decision_replay/jev.recordings.jsonl
 ```
 
 ## Challenges and how each is handled
