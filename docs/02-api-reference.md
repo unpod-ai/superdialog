@@ -707,6 +707,7 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
 - a tool's `requires` without a `compensable`/`irreversible` tier, naming a
   key that is no slot and that no rule or tool sets, or one only its own
   pipeline sets
+- an `irreversible` tool's `slot_updates` writing a key it `requires`
 
 ### `PlaybookAgent`
 
@@ -835,8 +836,9 @@ materializes, the runtime runs a guard ladder with cost proportional to
 risk (`runtime.py::PlaybookRuntime._intercept`): reversible/unannotated -
 no check; compensable - a pure expr guard (required slots meet the same
 per-slot gate the Director uses, no repair in flight); irreversible - every
-required slot must be *confirmed*, plus, when an `intercept_llm` is
-configured, one fast classifier call that **fails closed**. In both tiers
+required slot must be *confirmed*, plus the caller's go-ahead for these
+details, judged by `intercept_llm` or else the Director's model, which
+**fails closed** and is logged as a `PermissionEvent`. In both tiers
 the tool's own `requires` is checked too, whichever step runs it, and holds
 the step while the caller is asked (`playbook/holds.py`). Unannotated
 playbooks never activate the guard.
@@ -891,7 +893,7 @@ silent (no pass-through speech is fabricated for an absent listener).
 | `handover` | `bool = False` | Inject the handover-summary instruction at this step |
 | `pipeline` | `str \| None` | Pipeline run once per entry; routes on `pipeline.ok` / `pipeline.failed` |
 | `on_enter` | `list[str] = []` | Tool ids executed on entry; failures are data, not exceptions |
-| `on_failure` | `str \| None` | Route on pipeline failure or turn-budget exhaustion |
+| `on_failure` | `str \| None` | Route on pipeline failure, turn-budget exhaustion, or an `irreversible` `on_enter` tool whose result is unknown |
 | `terminal` | `bool = False` | Entering ends the session (`SessionEndEvent`) |
 | `outcome` | `str \| None` | Outcome label recorded when the terminal checkpoint ends the session |
 | `turn_budget` | `int \| None` | User turns before a wrap-up steering note; 2 grace turns later, route to `on_failure` |
@@ -953,13 +955,18 @@ Judge semantics:
 | `args` | `dict[str, SlotSpec] = {}` | Typed call args, coerced before execution |
 | `tier` | `"reversible" \| "compensable" \| "irreversible" \| None` | Reversibility tier governing rewind and interception. `None` (default) infers conservatively at rewind time and never activates the interception guard |
 | `requires` | `list[str] = []` | Slot keys that must be settled before the tool runs, whichever step runs it: confirmed by the caller for `irreversible` (unless the slot says `gate: soft`), slot gate met for `compensable`. Risky tiers only (ValueError otherwise) |
-| `compensate` | `str \| None` | Tool id that undoes an ok result on rewind (required for a compensable tool to be rewindable) |
+| `compensate` | `str \| None` | Tool id that undoes an ok result: on rewind for `compensable` (required for it to be rewindable). On `irreversible` it only names the tool that cancels it, after which the same details may be sent again |
 
 `ToolSpec.effective_tier` (property) is the tier rewind safety actually
 uses: the explicit `tier` if set, else a conservative guess - safe HTTP
 methods → `"reversible"`, anything else (writes, python tools) →
 `"compensable"`. See [PlaybookRuntime](#playbookruntime) for rewind and
 interception semantics.
+
+An `irreversible` tool goes out once per set of its `requires` values: a
+second run with the same ones logs the earlier result with `reused=True`. A
+timeout, a 5xx or a connection lost after sending is logged as `ok=False,
+unknown=True`: it may have gone through, so it is never sent again.
 
 Tool failures (HTTP error status, exceptions, template errors) are recorded
 as a failed `ToolResultEvent` - data, never a crash. The logged
@@ -991,6 +998,10 @@ pipelines:
   `error_context` slot (`"<pipeline>:<tool>"`).
 - A failing step with no matching branch stops the pipeline, sets
   `error_context`, and lets the checkpoint's `on_failure` route.
+- An `irreversible` tool whose result is unknown stops the pipeline without a
+  retry. The checkpoint's `on_failure` routes, whatever `on` says; without one,
+  the `failed` branch (or its `on_exhaust`) does. A branch that says `continue`
+  is followed only for a tool without `requires`; with `requires` the run stops.
 
 #### `MiddlewareSpec`
 
@@ -1161,7 +1172,8 @@ state = ConversationState.fold(agent.event_log, playbook)
   stamped copy (appending an already-stamped event raises `ValueError`);
   `version` property; `replay()` iterates; `to_jsonl()` / `from_jsonl()`.
   Events are frozen pydantic models discriminated on `type`:
-  `utterance`, `slot_write`, `agreement`, `advance`, `steering_note`, `tool_call`,
+  `utterance`, `slot_write`, `agreement`, `permission`,
+  `advance`, `steering_note`, `tool_call`,
   `tool_result`, `env_write`, `session_start` (the per-call date/time
   anchor), `scratchpad`, `summary`, `external`, `degraded`, `session_end`,
   `revert` (rewind: supersede a version range of earlier state effects -

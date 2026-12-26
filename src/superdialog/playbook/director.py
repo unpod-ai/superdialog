@@ -293,7 +293,7 @@ def _norm(text: Any) -> str:
 def _with_slot_writes(
     state: ConversationState, writes: list[Event]
 ) -> ConversationState:
-    """A copy of ``state`` with ``writes`` applied (fold semantics for slots)."""
+    """A copy of ``state`` with ``writes`` applied (fold semantics; no moves)."""
     out = state.model_copy(deep=True)
     for e in writes:
         if isinstance(e, SlotWriteEvent):
@@ -304,6 +304,8 @@ def _with_slot_writes(
                 version=out.version,
                 entity=e.entity,
             )
+        elif isinstance(e, AgreementEvent):
+            out.agree(e)
     return out
 
 
@@ -1182,7 +1184,7 @@ class Director:
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
             state.steering_version if state.steering_kind == "repair" else 0,
-            state.taken_back,
+            state.disagreed_at,
         )
         if (
             (cp.strict and not hold.taken_back)
@@ -1209,9 +1211,7 @@ class Director:
         yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
         return [*confirmed, yes]
 
-    def _line_can_ask(
-        self, key: str, cp: Checkpoint, state: ConversationState
-    ) -> bool:
+    def _line_can_ask(self, key: str, cp: Checkpoint, state: ConversationState) -> bool:
         """Whether the step's line can have read ``key`` back: the Talker's own
         words, or a script that comes out different without the value."""
         if not cp.say_verbatim:
@@ -1284,7 +1284,7 @@ class Director:
             )
             read_back.add(_ekey(cp.entity, key))
         if (
-            0 < state.taken_back <= state.spoke_from_version
+            0 < state.disagreed_at <= state.spoke_from_version
             and (given := guarded & state.slots.keys())
             and given <= read_back
         ):
@@ -1305,9 +1305,7 @@ class Director:
             and unsent_tools(self._pb, state)
             and not caller_left(self._pb, state)
         )
-        expr_events = (
-            [] if held or refused else self._expr_advance(cp, state, cp_ref)
-        )
+        expr_events = [] if held or refused else self._expr_advance(cp, state, cp_ref)
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
@@ -1572,9 +1570,11 @@ class Director:
                     )
                 )
             waiting = self._pb.checkpoint(cp_ref).terminal  # or it would have ended
-            if spec is not None and (
-                spec.to == cp_ref or spec.to in state.resume_stack
-            ) and not (waiting and gb is not None and spec.id == gb.id):
+            if (
+                spec is not None
+                and (spec.to == cp_ref or spec.to in state.resume_stack)
+                and not (waiting and gb is not None and spec.id == gb.id)
+            ):
                 # Already at (or inside the detour of) this interrupt's target.
                 # Re-firing would push the current step onto its own resume
                 # stack and later "resume" back to itself, stranding the real

@@ -22,7 +22,7 @@ from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._guidelines import DATE_DISCIPLINE, compose_guidelines, datetime_anchor_line
 from ._spoken import hindi_words
 from .expr import ExprError, evaluate
-from .holds import find_hold
+from .holds import failed_tools, find_hold, not_done_text
 from .models import Playbook
 from .state import ConversationState, TranscriptEntry
 
@@ -380,6 +380,21 @@ def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
     hold = find_hold(pb, state)
     if hold is not None and hold.note != state.steering_note and not state.ended:
         parts.append(f"## Correction from supervisor\n{hold.note}")
+    failed = [t for t in failed_tools(pb, state) if t.id not in state.unsure_tools]
+    if failed:
+        parts.append(f"## Correction from supervisor\n{not_done_text(failed)}")
+    unsure = [
+        f"'{r.tool}' ({', '.join(f'{k}: {v}' for k, v in (r.details or {}).items())})"
+        for r in state.sent.values()
+        if r.unknown
+    ] + [f"'{t}'" for t in sorted(state.unsure_tools) if not pb.tool(t).requires]
+    if unsure:
+        parts.append(
+            f"## Result unknown\nNo answer came back to {', '.join(unsure)}: it may "
+            "or may not have gone through. Unless a later result settles it, say "
+            "that it could not be confirmed. Never say that it was done or that it "
+            "failed, and do not offer to try again with the same details."
+        )
     if state.steering_note and state.steering_kind != "steer":
         label = "Correction" if state.steering_kind == "repair" else "Direction"
         parts.append(f"## {label} from supervisor\n{state.steering_note}")

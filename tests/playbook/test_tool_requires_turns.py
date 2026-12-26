@@ -24,16 +24,18 @@ from superdialog.playbook.events import (
     SteeringNoteEvent,
     UtteranceEvent,
 )
-from superdialog.playbook.holds import agrees, unsettled
+from superdialog.playbook.holds import agrees, awaits_yes
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.replay import replay
 from superdialog.playbook.runtime import PlaybookRuntime
 from superdialog.playbook.supervisor import Supervisor, SupervisorDecision
 from superdialog.playbook.talker import RECOVERY_LINE
+from tests.playbook.test_intercept import _AllowLLM
 from tests.playbook.test_tool_requires import (
     HANDLER_ONLY,
     ON_ENTER_YAML,
     YAML,
+    _bare,
     _plain,
     _rt,
     _said,
@@ -67,7 +69,11 @@ journeys:
         goal: "Ask why"
         on_enter: [look]
         advance_when: [{when: "declines again", judge: llm, to: b.bye}]
-      - {id: confirm, goal: "Book", pipeline: go, slots: {date: {type: date}}}
+      - id: confirm
+        goal: "Book"
+        pipeline: go
+        on_failure: b.objection
+        slots: {date: {type: date}}
       - {id: bye, say_verbatim: "Goodbye.", terminal: true, outcome: refused}
 tools:
   - {id: look, url: 'https://api.test/look'}
@@ -148,6 +154,7 @@ async def _agent(
         Playbook.from_yaml(yaml),
         talker_llm=_Talker("5 January, right?"),
         director_llm=director,
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     rt = director.runtime = agent.runtime
@@ -516,7 +523,7 @@ async def test_on_enter_booking_waits_for_a_line_said_during_its_check() -> None
 async def test_run_once_tool_is_sent_once_when_left_twice(requires: bool) -> None:
     yaml = _swap(_LOOK_ON_ENTER, "    tier: irreversible\n", _ONCE)
     if not requires:
-        yaml = _swap(yaml, "    requires: [name, date]\n", "")
+        yaml = _bare(yaml)
     agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
     _write(agent.runtime, "name", "Asha")
     _write(agent.runtime, "date", "2027-01-05")
@@ -589,8 +596,7 @@ async def test_filler_does_not_count_as_the_read_back(cut: str | None) -> None:
 async def test_a_line_cut_off_by_the_next_one_is_kept(requires: bool) -> None:
     agent, http = await _ready()
     if not requires:
-        plain = _swap(YAML, "    requires: [name, date]\n", "")
-        agent, http = await _agent(plain, {}, {"yes": 0.1}, held=False)
+        agent, http = await _agent(_bare(YAML), {}, {"yes": 0.1}, held=False)
     for line in ("yes", "no, not yet"):
         await _cut(agent, line)
     await agent.turn("hmm")
@@ -983,7 +989,8 @@ async def test_refusal_on_a_step_that_cannot_ask_stops_its_tool(how: str) -> Non
     yaml = _swap(
         _LOOK_ON_ENTER,
         "      - id: close\n",
-        "      - {id: bye, on_enter: [look, create_booking], terminal: true}\n"
+        "      - {id: bye, on_enter: [look, create_booking], terminal: true, "
+        "on_failure: b.unbooked}\n"
         "      - id: close\n",
     )
     yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.bye}]\n"
@@ -1043,8 +1050,7 @@ async def test_naming_a_value_after_a_stop_is_no_yes(day: str, tier: str) -> Non
 
 async def test_repeating_the_detail_does_not_hold_the_turn_budget_back() -> None:
     goal = '        goal: "Book it"\n'
-    budget = "        turn_budget: 2\n        on_failure: b.collect\n"
-    yaml = _swap(_LOOK_FIRST, goal, goal + budget)
+    yaml = _swap(_LOOK_FIRST, goal, goal + "        turn_budget: 2\n")
     said = {"yes, for the 5th": _said(date="2027-01-05")}
     agent, http = await _agent(yaml, said, {}, _Http(delay=0.1), held=False)
     rt = agent.runtime
@@ -1056,7 +1062,7 @@ async def test_repeating_the_detail_does_not_hold_the_turn_budget_back() -> None
         tg.start_soon(rt.on_user_text, "hello?")
     for _ in range(4):
         await agent.turn("yes, for the 5th")
-    assert rt.state.checkpoint_id == "b.collect"
+    assert rt.state.checkpoint_id == "b.unbooked"
 
 
 async def test_answers_the_step_itself_asks_for_take_nothing_back() -> None:
@@ -1160,6 +1166,7 @@ async def test_supervisor_does_not_book_past_a_later_refusal(requires: bool) -> 
 async def test_strict_step_asks_again_for_what_was_taken_back(line) -> None:
     strict = "        gate: hard\n        strict: true\n        pipeline: book\n"
     yaml = _swap(_LOOK_FIRST, "        gate: hard\n        pipeline: book\n", strict)
+    yaml = _swap(yaml, "tier: irreversible", "tier: compensable")
     agent, http = await _agent(yaml, http=_Http(delay=0.1), held=False)
     rt = agent.runtime
     _write(rt, "name", "Asha")
@@ -1226,7 +1233,9 @@ async def test_webhook_does_not_ask_again() -> None:
     await agent.turn("the 5th")  # repeated: still agreed to, still to be asked
     assert rt.state.taken_back
     await rt.on_external(ExternalEvent(kind="webhook", name="paid"))
-    assert [name for name, _ in http.sent] == ["look", "look", "book"]
+    # The step goes on, and gets the webhook's booking instead of its own.
+    assert [name for name, _ in http.sent] == ["look", "look", "book", "look"]
+    assert rt.state.outcome == "booked"
 
 
 async def test_lead_is_saved_on_a_goodbye_after_a_look_up_was_talked_over() -> None:
@@ -1235,7 +1244,8 @@ async def test_lead_is_saved_on_a_goodbye_after_a_look_up_was_talked_over() -> N
         yaml,
         "      - id: close\n",
         "      - id: bye\n        on_enter: "
-        "[create_booking]\n        terminal: true\n      - id: close\n",
+        "[create_booking]\n        terminal: true\n"
+        "        on_failure: b.unbooked\n      - id: close\n",
     )
     yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.bye}]\n"
     bye = {"bye": {**_said(), "interrupt": "goodbye"}}
@@ -1514,7 +1524,7 @@ def _charged(extra: str) -> str:
             "        pipeline: book\n",
             "        on_enter: [look]\n        pipeline: book\n",
         ),
-        _charged(", tier: irreversible, run_once: true"),
+        _charged(", tier: compensable, run_once: true"),
     ],
     ids=["pipeline", "on_enter", "look", "look_enter", "look_apart", "charge_once"],
 )
@@ -1525,7 +1535,7 @@ async def test_webhook_leaves_the_booking_to_the_step(yaml: str, http: type) -> 
     assert names.count("book") == 1 and names.count("charge") <= 1
 
 
-@pytest.mark.parametrize("tier", ["", ", tier: irreversible"])
+@pytest.mark.parametrize("tier", ["", ", tier: compensable"])
 async def test_webhook_does_not_charge_again_beside_the_step(tier: str) -> None:
     """Its own text message waits for the date, but the step sends the charge."""
     sms = "  - {id: sms, method: POST, url: 'https://api.test/sms', "
@@ -1581,23 +1591,19 @@ class _Classifier:
     async def complete(self, messages, **kwargs) -> str:
         if self.during is not None:
             await self.during()
-        return json.dumps({"allow": self.allow})
+        return await _AllowLLM(self.allow).complete(messages)
 
 
-@pytest.mark.parametrize("requires, sent", [(True, 0), (False, 1)])
-async def test_call_that_moved_during_the_check(requires: bool, sent: int) -> None:
+async def test_call_that_moved_during_the_check() -> None:
     async def move() -> None:
         await rt._advance("b.collect", "webhook", [])
 
-    yaml = ON_ENTER_YAML
-    if not requires:  # as before `requires` existed: still sent
-        yaml = _swap(yaml, "    requires: [name, date]\n", "")
-    rt, http = _rt(yaml, intercept_llm=_Classifier(True, move))
+    rt, http = _rt(ON_ENTER_YAML, intercept_llm=_Classifier(True, move))
     await rt.start()
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
     await rt.redirect("b.confirm", "go")
-    assert len(http.calls) == sent
+    assert http.calls == []
 
 
 async def test_refused_booking_does_not_follow_the_steps_rule() -> None:
@@ -1625,7 +1631,7 @@ def test_a_yes_with_thanks_is_one(said: str) -> None:
 
 _HOOKED = _swap(
     _swap(
-        _swap(YAML, "    requires: [name, date]\n", ""),
+        _bare(YAML),
         "tools:\n",
         "tools:\n  - {id: receipt, method: POST, url: 'https://api.test/receipt'}\n",
     ),
@@ -1937,7 +1943,7 @@ async def test_a_yes_to_a_call_back_does_not_send_the_booking() -> None:
     step = (
         "      - id: callback\n        goal: 'Arrange a call back'\n"
         "        slots: {phone: {type: str, required: true}}\n"
-        "        on_enter: [call_back]\n"
+        "        on_enter: [call_back]\n        on_failure: b.unbooked\n"
     )
     tool = (
         "  - {id: call_back, method: POST, url: 'https://api.test/callback',"
@@ -1955,7 +1961,7 @@ async def test_a_yes_to_a_call_back_does_not_send_the_booking() -> None:
     await agent.turn("great, thanks")
     assert [name for name, _ in http.sent] == ["look", "callback"]
     rt.log.append(AgreementEvent(given=False))  # and a new "no" counts for both
-    assert unsettled(rt._pb, rt._pb.tool("call_back"), rt.state)
+    assert awaits_yes(rt._pb, rt._pb.tool("call_back"), rt.state)
     await agent.turn("hm")
     await agent.turn("yes")
     assert http.sent[2:] == [("look", None), ("book", _DAY)]
@@ -1980,7 +1986,8 @@ async def test_refusal_while_the_step_asks_for_its_own_detail_counts() -> None:
     goal = '        goal: "Book it"\n'
     slots = "        slots: {phone: {type: str, required: true}}\n"
     said = {"it's 555 for the callback": _said(phone="555")}
-    yaml = _swap(YAML, goal + "        gate: hard\n", goal + slots)
+    failure = "        on_failure: b.unbooked\n"
+    yaml = _swap(YAML, goal + failure + "        gate: hard\n", goal + failure + slots)
     agent, http = await _agent(yaml, said, held=False)
     rt = agent.runtime
     _write(rt, "name", "Asha")
@@ -2006,13 +2013,17 @@ async def test_supervisor_cannot_redirect_to_the_step_it_is_on() -> None:
     assert http.sent == [("book", _DAY)]
 
 
-@pytest.mark.parametrize("retry", [True, False])
+@pytest.mark.parametrize(
+    ("retry", "status", "sent"),
+    [(True, 409, 2), (False, 409, 1), (True, 500, 1), (False, 500, 1)],
+)
 async def test_failed_request_talked_over_is_sent_again_after_a_yes(
-    retry: bool,
+    retry: bool, status: int, sent: int
 ) -> None:
+    """Not after a 5xx: that request may have gone through."""
     on = "{tool: create_booking, on: {failed: {retry: 1, on_exhaust: b.collect}}}"
     yaml = _swap(YAML, "{tool: create_booking}", on) if retry else YAML
-    http = _Http(delay=0.1, status={"book": [500, 200]})
+    http = _Http(delay=0.3, status={"book": [status, 200]})
     agent, _ = await _agent(yaml, http=http)
     rt = agent.runtime
     async with anyio.create_task_group() as tg:
@@ -2022,7 +2033,7 @@ async def test_failed_request_talked_over_is_sent_again_after_a_yes(
     assert http.sent == [("book", _DAY)]
     await agent.turn("hm")
     await agent.turn("yes")
-    assert http.sent == [("book", _DAY)] * (2 if retry else 1)
+    assert http.sent == [("book", _DAY)] * sent
 
 
 async def test_repeating_known_details_after_an_overlap_writes_nothing() -> None:
@@ -2048,6 +2059,7 @@ async def test_hello_at_pick_up_takes_nothing_back() -> None:
         Playbook.from_yaml(yaml),
         talker_llm=_Talker("Hi!"),
         director_llm=director,
+        intercept_llm=_AllowLLM(allow=True),
         http=http,
     )
     rt = director.runtime = agent.runtime
@@ -2106,7 +2118,8 @@ async def test_a_charge_that_worked_is_not_repeated_though_it_has_a_retry() -> N
 async def test_goodbye_step_goes_on_when_its_tool_is_refused() -> None:
     step = (
         "      - id: bye\n        goal: 'Say goodbye'\n"
-        "        on_enter: [create_booking]\n        advance_when:\n"
+        "        on_enter: [create_booking]\n        on_failure: b.unbooked\n"
+        "        advance_when:\n"
         "          - {when: 'slots.name', judge: expr, to: b.sorry}\n"
         "      - {id: sorry, say_verbatim: 'Bye.', terminal: true}\n"
     )

@@ -75,8 +75,8 @@ journeys:
           repeat it back ("a massage, great") so it's captured.
           {% elif not slots.date %}Ask what date they'd like, then read
           the date back to confirm.
-          {% else %}You have name, service and date — confirm the three
-          together and ask if they'd like to book.{% endif %}
+          {% else %}You have name, service and date — read the three back
+          together and ask "Shall I book it?".{% endif %}
           {% if slots.error_context %}
           The earlier booking attempt failed — apologise briefly,
           re-confirm the details, and try again.
@@ -100,6 +100,10 @@ journeys:
         gate: hard
         # The pipeline runs on entry; the expr rule routes on its result.
         pipeline: book_appointment
+        # Taken when the caller was asked twice and never clearly agreed, or
+        # when the booking system gave no answer (timeout, 5xx): then it may
+        # have booked, so nothing is sent again.
+        on_failure: booking.unconfirmed
         # say_verbatim bypasses the Talker LLM entirely — the caller hears
         # exactly this line (same Jinja namespace as guidance).
         say_verbatim: >-
@@ -118,6 +122,18 @@ journeys:
         say_verbatim: "Thanks for calling Lumina Spa — see you soon!"
         terminal: true
         outcome: booked
+
+      - id: unconfirmed
+        goal: "Say the booking could not be confirmed"
+        say_verbatim: >-
+          {% if "unknown" in (slots.error_context or "") -%}
+          I'm sorry, I couldn't confirm that booking with our system. Please
+          check with the front desk before booking again. Goodbye!
+          {%- else -%}
+          Nothing has been booked. Please call back any time. Goodbye!
+          {%- endif %}
+        terminal: true
+        outcome: unconfirmed
 
       - id: abandon
         goal: "End politely without a booking"
@@ -145,6 +161,8 @@ tools:
     # A real-world write this playbook cannot undo. `requires` holds wherever
     # the tool runs: until the caller has agreed to all three, read back to
     # them, nothing is sent. Set `gate: soft` on a slot to skip its read-back.
+    # A model also has to judge that the caller said yes to booking it, not
+    # just to a detail or to another question.
     tier: irreversible
     requires: [name, service, date]
 
@@ -156,7 +174,7 @@ pipelines:
       - tool: create_booking
         on:
           ok: continue # 2xx → next step (none left) → pipeline.ok
-          # Anything else: retry once, then give up and route back to
+          # Refused (4xx): retry once, then give up and route back to
           # collect. Retry-exhaust also writes slots.error_context, which
           # collect's guidance uses to apologise.
           failed: { retry: 1, on_exhaust: booking.collect }
