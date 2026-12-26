@@ -26,7 +26,7 @@ from typing import Any
 from superdialog.flow.models import Edge, FlowNode
 from superdialog.llm.decision import (
     Decision,
-    DecisionClient,
+    DecisionBackend,
     DecisionError,
     Option,
     unique_id,
@@ -81,7 +81,7 @@ def _render_state(history: list[dict[str, Any]], userdata: dict[str, Any]) -> st
 
 
 class DecisionCriteriaJudge:
-    def __init__(self, client: DecisionClient, fallback: CriteriaJudge) -> None:
+    def __init__(self, client: DecisionBackend, fallback: CriteriaJudge) -> None:
         self._client = client
         self._fallback = fallback
 

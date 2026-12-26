@@ -36,6 +36,8 @@ examples/datasets/kairali_dataset.jsonl
 benchmark_kairali.md
 benchmark_kairali_results.md
 *.jsonl
+# Synthetic transcripts + FAKE answers only; real labelled turns never go here.
+!tests/fixtures/decision_replay/*.jsonl
 
 eval-out
 examples/datasets

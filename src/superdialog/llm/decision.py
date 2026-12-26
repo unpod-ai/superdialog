@@ -20,6 +20,8 @@ Config (all env, see :meth:`DecisionClient.from_env`):
     DECISION_ROUTER_MODE      ``primary`` (default) | ``shadow`` | ``off``
     DECISION_ROUTER_MIN_PROB  below this branch probability the LLM decides (default 0.6)
     DECISION_ROUTER_MAX_STATE_CHARS  state tail kept per call (default 6000)
+    DECISION_ROUTER_BACKEND   ``vllm`` (default, this client) | ``jev`` | ``gemini``
+                              (hosted APIs, see :mod:`superdialog.llm.decisions_api`)
 """
 
 from __future__ import annotations
@@ -31,7 +33,10 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from .decisions_api import DecisionsApiClient
 
 import httpx
 
@@ -86,6 +91,32 @@ class Decision:
 
 class DecisionError(RuntimeError):
     """Router call failed, is circuit-broken, or answered outside the option set."""
+
+
+class DecisionBackend(Protocol):
+    """What TypedDecider / DecisionCriteriaJudge need from a decision model.
+
+    Implemented by :class:`DecisionClient` (self-hosted vLLM) and
+    :class:`superdialog.llm.decisions_api.DecisionsApiClient` (Jev, Gemini).
+    """
+
+    mode: Mode
+    min_prob: float
+
+    @property
+    def model(self) -> str: ...
+
+    async def warmup(self) -> None: ...
+
+    async def choice(
+        self,
+        state: str,
+        question: str,
+        options: list[Option],
+        extract: dict[str, dict[str, str]] | None = None,
+    ) -> Decision: ...
+
+    async def noul(self, state: str, statement: str) -> Decision: ...
 
 
 def clip_state(state: str, limit: int = _DEFAULT_MAX_STATE_CHARS) -> str:
@@ -247,12 +278,26 @@ class DecisionClient:
         self._open_until = 0.0
 
     @classmethod
-    def from_env(cls) -> DecisionClient | None:
+    def from_env(cls) -> DecisionClient | DecisionsApiClient | None:
         """Shared client from env; None when unset, ``off``, or misconfigured.
 
+        ``DECISION_ROUTER_BACKEND=jev|gemini`` returns the hosted-API client
+        instead; unset or ``vllm`` keeps this self-hosted client.
         Shared per process so every session reuses one connection pool.
         Bad config logs and disables the router -- it never breaks agent startup.
         """
+        backend = os.environ.get("DECISION_ROUTER_BACKEND", "").strip().lower()
+        if backend and backend != "vllm":
+            from .decisions_api import DIALECTS, DecisionsApiClient
+
+            if backend not in DIALECTS:
+                logger.error(
+                    "[decision] disabled, bad config: DECISION_ROUTER_BACKEND must be "
+                    "vllm|jev|gemini, got %r",
+                    backend,
+                )
+                return None
+            return DecisionsApiClient.from_env()
         url = os.environ.get("DECISION_ROUTER_URL", "").strip()
         mode = os.environ.get("DECISION_ROUTER_MODE", "primary").strip().lower()
         if not url or mode == "off":
