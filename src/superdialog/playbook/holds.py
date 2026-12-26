@@ -13,16 +13,19 @@ from dataclasses import dataclass
 
 from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
 from .state import ConversationState, _ekey, cancels, sent_key
-from .toolexec import details_of, skips
+from .toolexec import already_sent, details_of, skips
 
 #: Prefix of every note that holds a tool back.
 DENY_PREFIX = "Do not perform or promise"
+#: Why an irreversible tool with settled details is still not sent.
+NOT_AGREED = "the caller has not agreed to it"
 
 #: The whole turn agrees and says nothing else. Wider than the Director's
 #: routing regex (on a held step this is the only way to say yes), but it can
 #: send something irreversible: no questions ("right?"), no "it's fine".
 _YES = (
-    r"yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|do it|book it|"
+    r"yes|yeah|yep|yup|sure|ok(?:ay)?|please|proceed|go ahead|"
+    r"(?:do|book) (?:it|that)|"
     r"correct|right|exactly|perfect|absolutely|definitely|(?:i )?confirm(?:ed)?|"
     r"(?:that|it)(?:['’]s| is) (?:right|correct)|"
     r"ha+nji|ha+n|haa+|jee|ji|theek(?: hai)?|thik(?: hai)?|sahi(?: hai)?|bilkul|"
@@ -33,7 +36,8 @@ _YES = (
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
     r"it is(?! (?:right|correct))|and(?=[\s,]+(?!u+m|u+h)\w)|"
-    r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam"
+    r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam|"
+    r"for me|then"
 )
 _GAP = r"(?:[\s,.!:।-]+|$)"
 _AGREES_RE = re.compile(
@@ -51,9 +55,13 @@ class Hold:
     unconfirmed: list[str]  # storage keys the caller has not agreed to
     askable: bool  # the caller can settle all of it on this step
     taken_back: bool = False  # they had agreed: ask again, even if strict
+    permission: bool = False  # only the caller's go-ahead is missing
+    also: tuple[ToolSpec, ...] = ()  # the go-ahead is for these too
 
     @property
     def needs(self) -> str:
+        if self.permission:
+            return NOT_AGREED
         needs = needs_text(self.missing, self.unconfirmed)
         return needs or "still need the caller's yes"
 
@@ -66,7 +74,14 @@ class Hold:
                 "cannot be done now. Say so if asked; do not ask the caller "
                 "for anything to complete it."
             )
-        return deny_text(self.tool, self.needs)
+        text = deny_text(self.tool, self.needs, *self.also)
+        if self.tool.tier != "irreversible" or self.missing:
+            return text
+        return (
+            f"{text} Read them back in one line and end it with a question that "
+            f"asks for permission to do {'all of it' if self.also else 'it'}, "
+            'such as "Shall I book it?".'
+        )
 
 
 def agrees(text: str) -> bool:
@@ -74,16 +89,20 @@ def agrees(text: str) -> bool:
     return _AGREES_RE.fullmatch(text.strip()) is not None
 
 
-def deny_text(tool: ToolSpec, reason: str) -> str:
+def deny_text(tool: ToolSpec, reason: str, *also: ToolSpec) -> str:
+    names = ", ".join(f"'{t.id}'" for t in (tool, *also))
     return (
-        f"{DENY_PREFIX} '{tool.id}' yet — {reason}. "
+        f"{DENY_PREFIX} {names} yet — {reason}. "
         "Confirm the details with the caller first."
     )
 
 
+NOT_DONE = "was NOT done"
+
+
 def not_done_text(tools: list[ToolSpec]) -> str:
     names = ", ".join(f"'{t.id}'" for t in tools)
-    return f"{names} was NOT done. Never say or imply that it was."
+    return f"{names} {NOT_DONE}. Never say or imply that it was."
 
 
 def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
@@ -244,6 +263,48 @@ def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     return unsent + failed_tools(pb, state)
 
 
+def _stays_skipped(
+    tool: ToolSpec, earlier: list[ToolSpec], state: ConversationState
+) -> bool:
+    """``tool`` is skipped now, and no tool that runs before it can change that."""
+    when = tool.when or ""
+    if not skips(tool, state):
+        return False
+    read = ["results.", "env."] if earlier else []
+    return not any(
+        k in when for k in (*read, *(k for t in earlier for k in t.slot_updates))
+    )
+
+
+def permission_due(
+    pb: Playbook, tools: list[ToolSpec], state: ConversationState
+) -> list[ToolSpec]:
+    """Those of ``tools``, run in this order, that would send an irreversible
+    request for settled details."""
+    ids = {t.id for t in tools}
+    return [
+        t
+        for i, t in enumerate(tools)
+        if t.tier == "irreversible"
+        and not unmet_requires(pb, t, state)
+        and not _stays_skipped(t, tools[:i], state)
+        and (not already_sent(t, state) or t.compensate in ids)  # cancel, rebook
+    ]
+
+
+def unpermitted(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Irreversible tools of the current step that are ready to be sent, but the
+    caller has not agreed to with these details."""
+    given = state.permission
+    return [
+        t
+        for t in permission_due(pb, _to_run(pb, state), state)
+        if given is None
+        or t.id not in given.tools
+        or not (details_of(t, state) or {}).items() <= given.details.items()
+    ]
+
+
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     """Why the current step waits, or None.
 
@@ -265,7 +326,13 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
     if not needs and not taken_back:
-        return None
+        # Asked for once the check has said no, not before it ran.
+        refused = unpermitted(pb, state) if state.permission_refused else []
+        if not refused:
+            return None
+        askable = not caller_left(pb, state)
+        first, *also = refused
+        return Hold(first, [], [], askable, permission=True, also=tuple(also))
     filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
     return Hold(
         tool=next(iter(needs.values()), None) or guarded[0],

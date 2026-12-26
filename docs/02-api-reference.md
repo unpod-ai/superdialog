@@ -836,8 +836,9 @@ materializes, the runtime runs a guard ladder with cost proportional to
 risk (`runtime.py::PlaybookRuntime._intercept`): reversible/unannotated -
 no check; compensable - a pure expr guard (required slots meet the same
 per-slot gate the Director uses, no repair in flight); irreversible - every
-required slot must be *confirmed*, plus, when an `intercept_llm` is
-configured, one fast classifier call that **fails closed**. In both tiers
+required slot must be *confirmed*, plus the caller's go-ahead for these
+details, judged by `intercept_llm` or else the Director's model, which
+**fails closed** and is logged as a `PermissionEvent`. In both tiers
 the tool's own `requires` is checked too, whichever step runs it, and holds
 the step while the caller is asked (`playbook/holds.py`). Unannotated
 playbooks never activate the guard.

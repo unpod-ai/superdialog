@@ -17,6 +17,7 @@ from .events import (
     Event,
     EventLog,
     ExternalEvent,
+    PermissionEvent,
     RevertEvent,
     ScratchpadEvent,
     SessionEndEvent,
@@ -241,6 +242,12 @@ class ConversationState(BaseModel):
     # Irreversible requests that were, or may have been, carried out, by
     # ``sent_key``. Kept across a rewind: that does not un-send them.
     sent: dict[str, ToolResult] = Field(default_factory=dict)
+    called_at: dict[str, int] = Field(default_factory=dict)  # tool -> last request
+    # The caller's answer to the irreversible tools of this step: the tools and
+    # details agreed to; else whether that was refused, and how often.
+    permission: PermissionEvent | None = None
+    permission_refused: bool = False
+    refusals: int = 0
     tools_called: set[str] = Field(default_factory=set)  # since checkpoint entry
     visit: dict[str, Visit] = Field(default_factory=dict)  # tool -> its request
     tool_call_counts: dict[str, int] = Field(default_factory=dict)
@@ -302,6 +309,10 @@ class ConversationState(BaseModel):
             s.version = e.version
             if isinstance(e, ToolCallEvent):
                 calls.append(e)
+                s.called_at[e.tool] = e.version
+                if s.permission is not None:  # one go-ahead, one attempt
+                    left = [t for t in s.permission.tools if t != e.tool]
+                    s.permission = s.permission.model_copy(update={"tools": left})
             elif isinstance(e, ToolResultEvent) and e.reused:
                 calls.append(e)  # the step has its answer without a request
             now: dict[str, Any] = {}
@@ -383,6 +394,7 @@ class ConversationState(BaseModel):
                 )
                 if e.role == "user":
                     s.user_turns_in_checkpoint += 1
+                    s.permission = None  # they may have changed their mind
                     if e.language:
                         # Adhere to the bridge's per-turn detection; sticky
                         # against a missing signal so an undetected turn never
@@ -468,6 +480,7 @@ class ConversationState(BaseModel):
                 s.checkpoint_entered_version = e.version
                 s.visit = {}
                 s.entered_rule = e.rule
+                s.permission, s.permission_refused, s.refusals = None, False, 0
                 s.user_turns_in_checkpoint = 0
                 s.silence_count = 0
                 # A steer note is advice for the current step; it must not
@@ -487,6 +500,10 @@ class ConversationState(BaseModel):
                 (s.unsure_tools.add if e.unknown else s.unsure_tools.discard)(e.tool)
                 if e.store_as:
                     s.tool_results[e.store_as] = _tool_result(e)
+            elif isinstance(e, PermissionEvent):
+                s.permission = e if e.granted else None
+                s.permission_refused = not e.granted
+                s.refusals += e.counted
             elif isinstance(e, EnvWriteEvent):
                 s.env[e.key] = e.value
             elif isinstance(e, ScratchpadEvent):

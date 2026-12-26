@@ -26,6 +26,7 @@ from superdialog.playbook.state import ConversationState
 from tests.playbook.test_tool_requires import (
     ON_ENTER_YAML,
     YAML,
+    _hear,
     _rt,
     _said,
     _speak,
@@ -45,23 +46,13 @@ def _restored(log: EventLog) -> EventLog:
     return out
 
 
-SORRY = """          - id: sorry
-            say_verbatim: "I could not confirm that."
-            terminal: true
-            outcome: unconfirmed
-"""
-
-
 def _with_failure_step(yaml: str) -> str:
-    yaml = _swap(
-        yaml,
-        "      - id: close\n",
-        SORRY[4:].replace("\n    ", "\n") + "      - id: close\n",
-    )
+    """The shared ``on_failure`` step, with something to say and an outcome."""
     return _swap(
         yaml,
-        "        gate: hard\n",
-        "        gate: hard\n        on_failure: b.sorry\n",
+        "      - id: unbooked\n",
+        '      - id: unbooked\n        say_verbatim: "I could not confirm that."\n'
+        "        outcome: unconfirmed\n",
     )
 
 
@@ -128,12 +119,15 @@ async def test_no_answer_is_not_sent_again(answer, on_enter: bool) -> None:
     )
 
 
-async def test_without_on_failure_the_authors_failure_route_is_taken() -> None:
-    yaml = _swap(RETRY_YAML, "        on_failure: b.sorry\n", "")
-    rt, http = await _booking(yaml, Http(504))
+async def test_webhook_booking_without_an_answer_takes_the_failure_route() -> None:
+    rt, http = _rt(RETRY_YAML, http=Http(504))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    await rt.on_external(PAID)
     assert http.sent == ["book"] and rt.state.checkpoint_id == "b.collect"
     await rt.redirect("b.confirm", "try again")
-    assert http.sent == ["book"] and not rt.state.ended
+    assert http.sent == ["book"] and rt.state.outcome == "unconfirmed"
 
 
 NEVER_LEFT = UnicodeEncodeError("ascii", "é", 0, 1, "header")
@@ -204,7 +198,7 @@ async def test_a_run_cut_off_while_sending_is_not_repeated() -> None:
 
 
 async def test_no_rewind_over_a_request_that_may_have_gone_through() -> None:
-    yaml = _swap(RETRY_YAML, "on_failure: b.sorry", "on_failure: b.collect")
+    yaml = _swap(RETRY_YAML, "on_failure: b.unbooked", "on_failure: b.collect")
     rt, _ = await _booking(yaml, Http(504))
     assert (await rt.rewind(1, "undo", confirmed=True)).status == "refused"
 
@@ -241,6 +235,7 @@ async def test_changed_details_are_a_new_booking() -> None:
     _write(rt, "name", "Asha")
     for date in ("2027-01-05", "2027-01-06", "2027-01-05"):
         _write(rt, "date", date)
+        _hear(rt, "yes, that day")
         await rt.on_external(PAID.model_copy())
     assert http.sent == ["book", "book"]
 
@@ -309,6 +304,7 @@ async def test_booked_and_cancelled_in_turn(cancel_tier: str) -> None:
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
     for event in (PAID, OFF, PAID, OFF):
+        _hear(rt, "yes, do that")
         await rt.on_external(event.model_copy())
     assert http.sent == ["book", "cancel", "book", "cancel"]
 
@@ -319,12 +315,15 @@ async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:
     _write(rt, "name", "Asha")
     for date in ("2027-01-05", "2027-01-06"):
         _write(rt, "date", date)
+        _hear(rt, "yes, that day")
         await rt.on_external(PAID.model_copy())
     await rt.on_external(OFF)  # the 6th
     _write(rt, "date", "2027-01-05")
+    _hear(rt, "and the 5th?")
     await rt.on_external(PAID.model_copy())
     assert http.sent == ["book", "book", "cancel"]
     _write(rt, "date", "2027-01-06")
+    _hear(rt, "the 6th after all")
     await rt.on_external(PAID.model_copy())
     assert http.sent == ["book", "book", "cancel", "book"]
 
@@ -354,6 +353,9 @@ async def test_cancel_and_rebook_in_one_pipeline_books_again() -> None:
     _write(rt, "date", "2027-01-05")
     await rt.on_external(PAID)
     await rt.on_external(OFF)
+    assert http.sent == ["book"]  # that go-ahead has been used
+    _hear(rt, "yes, book it afresh")
+    await rt.on_external(OFF.model_copy())
     assert http.sent == ["book", "cancel", "book"]
     assert rt.state.tool_results["booking"].data == {"id": "b3"}
 
