@@ -5,8 +5,9 @@ the way calls do. A 20 ms timer on the same event loop stands in for audio, so i
 lateness shows what callers would hear. Prints a Markdown report, and exits with 1 when
 a goal is missed:
 
-  speed  at least 99% of lookups finish in under 50 ms, with 20 asked at once. This is
-         promised on Intel processors only. On others, the times are just reported
+  speed  at least 99% of lookups finish in under 50 ms, with 20 asked at once, both
+         without a break and after half a second without lookups. This is promised on
+         Intel processors only. On others, the times are just reported
   audio  the timer's 99th percentile is at most 5 ms later than with no lookups
 
 --check-model does something else: it downloads the full model (470 MB) and compares
@@ -62,6 +63,7 @@ BEST = 4
 VECTORS = 4_000  # to search for: more than the longest run asks for
 TICK_S = 0.02
 TIME_LIMIT_S = 0.5
+BREAK_S = 0.5  # long enough for a processor to save power or do something else
 COLUMNS = ("wait", "embed", "search", "total")
 SHORT_REPLIES = ("haan", "जी हाँ", "and on Sunday?")
 #: Written questions with more tokens are longer than what most callers say at once.
@@ -166,10 +168,10 @@ def make_questions(
         (next(replies), question, answer) if number % 5 == 0 else (question, "", "")
         for number, (question, answer) in enumerate(real)
     ]
-    # About 12 seconds of speech.
+    # Mostly 30 to 65 words: 12 to 25 seconds of speech.
     long = [
-        (" ".join(question for question, _ in real[start : start + 3]), "", "")
-        for start in range(0, len(real) - 2, 3)
+        (" ".join(question for question, _ in real[start : start + 4]), "", "")
+        for start in range(0, len(real) - 3, 4)
     ]
     return usual, long
 
@@ -181,10 +183,9 @@ def copy_memory(folder: Path, cache: Path, number: int) -> Path:
     manifest["translator"] = f"made-up/{number + 2}"
     manifest["content_id"] = new = folder_module._content_id(manifest)
     copy, tables = cache / new, cache / f"words-{words_module.RULES}"
-    if not copy.exists():
-        shutil.copytree(folder, copy)
-        (copy / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        shutil.copytree(tables / old, tables / new)
+    shutil.copytree(folder, copy)
+    (copy / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    shutil.copytree(tables / old, tables / new)
     return copy
 
 
@@ -231,9 +232,13 @@ class Bench:
         bursts: int,
         at: int = 20,
         documents: Sequence[Document] = (),
+        pause: float = 0,
     ) -> Samples:
-        """Open ``paths`` and send ``bursts`` bursts of ``at`` questions to them."""
-        return asyncio.run(self._run(paths, questions, bursts, at, documents))
+        """Open ``paths`` and send ``bursts`` bursts of ``at`` questions to them.
+
+        The ticks of the audio timer in a ``pause`` between them do not count.
+        """
+        return asyncio.run(self._run(paths, questions, bursts, at, documents, pause))
 
     async def _run(
         self,
@@ -242,6 +247,7 @@ class Bench:
         bursts: int,
         at: int,
         documents: Sequence[Document],
+        pause: float,
     ) -> Samples:
         # In another order each time, or the same bursts would be slow in every run.
         order = self._rng.permutation(len(questions))
@@ -252,6 +258,11 @@ class Bench:
         samples = Samples()
         timer = asyncio.create_task(audio_timer(samples.late))
         for _ in range(bursts):
+            if pause:
+                await asyncio.sleep(TICK_S)  # for a tick that is late
+                counted = len(samples.late)
+                await asyncio.sleep(pause)
+                del samples.late[counted:]
             # A random gap, so that bursts start anywhere between two ticks.
             await asyncio.sleep(self._rng.uniform(0, TICK_S))
             began = time.perf_counter()
@@ -299,18 +310,19 @@ class Bench:
 
         return asyncio.run(wait())
 
-    def opening(self, calls: list[list[Document]]) -> Samples:
-        """Run the audio timer while calls with their own documents open."""
+    def opening(self, calls: list[list[Document]], rounds: int) -> Samples:
+        """Run the audio timer while calls with their own documents open together."""
 
         async def open_all() -> Samples:
             samples = Samples()
-            timer = asyncio.create_task(audio_timer(samples.late))
-            memories = await asyncio.gather(
-                *(Memory.open(None, own, self._embedder) for own in calls)
-            )
-            timer.cancel()
-            samples.process = process_state()
-            await self._close(memories)
+            for _ in range(rounds):
+                timer = asyncio.create_task(audio_timer(samples.late))
+                memories = await asyncio.gather(
+                    *(Memory.open(None, own, self._embedder) for own in calls)
+                )
+                timer.cancel()
+                samples.process = process_state()
+                await self._close(memories)
             return samples
 
         return asyncio.run(open_all())
@@ -320,8 +332,8 @@ class Bench:
     ) -> tuple[Samples, int]:
         """Ask 20 questions of each folder after its files have left RAM.
 
-        Returns the times, and how often a lookup waited for the disk. There are no
-        times where the system cannot drop files.
+        Returns the times, and how often opening and lookups waited for the disk. There
+        are no times where the system cannot drop files.
         """
         samples, reads = Samples(), 0
         tables = self._cache / f"words-{words_module.RULES}"
@@ -380,6 +392,7 @@ def summary(
         "at_once": at,
         "lookups": len(samples.rows),
         "audio_late_ms": [percentile(samples.late, share) for share in (50, 99)],
+        "ticks": len(samples.late),
         "process": samples.process,
     }
     if samples.rows:
@@ -426,7 +439,7 @@ def table(runs: list[dict[str, Any]]) -> list[str]:
     """Return the runs as Markdown lines. Pairs are typical / 99th percentile."""
     head = ("Run", "Threads", "At once", "Lookups")
     head += (*(name.capitalize() for name in COLUMNS), "Over 0.5 s")
-    head += ("Audio late", "RAM MB / all threads")
+    head += ("Audio late", "Ticks", "RAM MB / all threads")
     lines = [
         "",
         "Times are in ms, typical / 99th percentile. Search includes reading the text.",
@@ -438,7 +451,7 @@ def table(runs: list[dict[str, Any]]) -> list[str]:
         pairs = [row.get(f"{name}_ms") for name in (*COLUMNS, "audio_late")]
         *times, late = [f"{p[0]:.1f} / {p[1]:.1f}" if p else "" for p in pairs]
         cells = [row["run"], row["threads"], row["at_once"], row["lookups"], *times]
-        cells += [row.get("timed_out", ""), late, row["process"]]
+        cells += [row.get("timed_out", ""), late, row["ticks"], row["process"]]
         lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
     return lines
 
@@ -455,18 +468,21 @@ def markdown(report: dict[str, Any]) -> str:
 
 
 def judge(runs: list[dict[str, Any]], processor_name: str) -> dict[str, Any]:
-    """Compare the runs with the goals. The first run is without lookups."""
-    quiet, main_run, *_ = runs
-    slowest = main_run["total_ms"][1]
+    """Compare the runs with the goals.
+
+    The first run is without lookups, and the next two are those with a goal for speed.
+    """
+    quiet, *others = runs
     promised = "intel" in processor_name.lower()
-    goals: dict[str, Any] = {
-        "Speed goal": {
+    goals: dict[str, Any] = {}
+    for run in others[:2]:
+        slowest = run["total_ms"][1]
+        goals[f"Speed goal, {run['run']}"] = {
             "met": slowest < SPEED_GOAL_MS if promised else None,
             "measured": f"99% of lookups finished within {slowest} ms. On Intel, the "
             f"goal is under {SPEED_GOAL_MS:.0f} ms.",
         }
-    }
-    for run in runs[1:]:
+    for run in others:
         if run["at_once"] > 20:
             continue  # only shows what happens when far too many ask at once
         later = round(run["audio_late_ms"][1] - quiet["audio_late_ms"][1], 2)
@@ -583,14 +599,17 @@ def measure(work: Path, quick: bool) -> dict[str, Any]:
     }
 
     runs = [
-        summary("No lookups", bench.without_lookups(1 if quick else 5)),
+        summary("No lookups", bench.without_lookups(1 if quick else 10)),
         summary("20 at once", bench.run([folder], usual, bursts), 20, 4),
     ]
+    rested = bench.run([folder], usual, bursts, pause=BREAK_S)
+    runs.append(summary("20 at once after a break", rested, 20, 4))
     busy = bench.run([folder], usual, bursts, documents=own)
     runs.append(summary("While documents are indexed", busy, 20, 4))
     turns = bench.run([folder], long, bursts)
     runs.append(summary("Long caller turns", turns, 20, 4))
-    opening = bench.opening([own[start : start + 90] for start in range(0, 450, 90)])
+    calls = [own[start : start + 90] for start in range(0, 450, 90)]
+    opening = bench.opening(calls, 1 if quick else 10)
     runs.append(summary("5 calls open with 90 documents", opening, 0, 4))
     with only_cpus(2):
         bench.restart(2)
@@ -602,6 +621,7 @@ def measure(work: Path, quick: bool) -> dict[str, Any]:
     runs.append(summary("60 at once", flood, 60, 4))
 
     folders = [copy_memory(folder, cache, number) for number in range(copies)]
+    os.sync()  # or the disk would still be busy with them
     many = bench.run(folders, usual, bursts)
     runs.append(summary(f"{copies} memories open", many, 20, 4))
     # Last, so that no other run waits for the disk.
@@ -609,12 +629,18 @@ def measure(work: Path, quick: bool) -> dict[str, Any]:
     note = "First lookups after the files have left RAM: not measured here."
     if cold.rows:
         runs.append(summary("First 20 after leaving RAM", cold, 20, 4))
-        note = f"The first lookups after leaving RAM waited for the disk {reads} times."
+        note = (
+            f"Opening {copies} memories that had left RAM, and their first lookups, "
+            f"waited for the disk {reads} times."
+        )
+    for copy in folders:  # another run must not find them, with files not in RAM
+        shutil.rmtree(copy)
+        shutil.rmtree(cache / f"words-{words_module.RULES}" / copy.name)
     return {
         "facts": facts,
         "runs": runs,
         "note": note,
-        "goals": judge(runs, processor()),
+        "goals": {} if quick else judge(runs, processor()),  # too few ticks to judge
     }
 
 
@@ -626,7 +652,7 @@ def main() -> int:
         "--work", type=Path, help="keep the made-up memory here, and use it again"
     )
     parser.add_argument(
-        "--quick", action="store_true", help="small run that only shows it works"
+        "--quick", action="store_true", help="small run without a verdict"
     )
     parser.add_argument(
         "--check-model",

@@ -67,6 +67,9 @@ def test_a_quick_run_measures_the_real_module(
     assert len(set(searched)) == len(searched)
     assert "2,000 passages" in report["facts"]["Memory"]
     assert "| 20 at once | 4 | 20 | 100 |" in bench.markdown(report)
+    assert report["goals"] == {}, "too few ticks for a verdict"
+    # The next run in the same folder makes its copies again.
+    assert len(list((tmp_path / "cache").iterdir())) == 2
 
 
 def test_one_question_in_five_is_a_short_reply(
@@ -85,7 +88,7 @@ def test_one_question_in_five_is_a_short_reply(
     ("processor", "slowest", "late", "expected"),
     [
         ("Intel(R) Xeon(R) 6975P-C", 49.9, 6.0, set()),
-        ("Intel(R) Xeon(R) 6975P-C", 50.0, 6.0, {"Speed goal"}),
+        ("Intel(R) Xeon(R) 6975P-C", 50.0, 6.0, {"Speed goal, after a break"}),
         ("AMD EPYC 7763", 80.0, 6.0, set()),
         ("Neoverse-N2", 80.0, 6.1, {"Audio goal, 20 at once"}),
     ],
@@ -93,12 +96,13 @@ def test_one_question_in_five_is_a_short_reply(
 def test_speed_is_promised_on_intel_and_audio_everywhere(
     bench: Any, processor: str, slowest: float, late: float, expected: set[str]
 ) -> None:
-    def run(name: str, at_once: int, late: float) -> dict[str, Any]:
+    def run(name: str, at_once: int, slowest: float, late: float) -> dict[str, Any]:
         times = {"total_ms": [1.0, slowest], "audio_late_ms": [0.0, late]}
         return {"run": name, "at_once": at_once, **times}
 
-    runs = [run("No lookups", 0, 1.0), run("20 at once", 20, late)]
-    runs.append(run("60 at once", 60, 100.0))  # more than any process should get
+    runs = [run("No lookups", 0, 0.0, 1.0), run("20 at once", 20, 40.0, late)]
+    runs.append(run("after a break", 20, slowest, 1.0))
+    runs.append(run("60 at once", 60, 99.0, 99.0))  # more than any process should get
     assert missed({"goals": bench.judge(runs, processor)}) == expected
 
 
