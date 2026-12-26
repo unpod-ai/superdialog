@@ -20,8 +20,8 @@ from .director import (
     AnchorMode,
     CompletesLLM,
     Director,
-    _strip_fences,
     _last_user_text,
+    _strip_fences,
     _whole_answer,
     _with_slot_writes,
 )
@@ -57,10 +57,9 @@ from .holds import (
     find_hold,
     needs_text,
     not_done_text,
-    repeats_effect,
     permission_due,
+    repeats_effect,
     script_untrue,
-    to_do,
     undone_tools,
     unmet_requires,
     unpermitted,
@@ -1092,14 +1091,12 @@ class PlaybookRuntime:
                 return None
         elif move is not None and not agrees(_last_user_text(self.state)):
             return None
-        after = _with_slot_writes(self.state, events)
+        after = _with_slot_writes(self._pb, self.state, events)
         hold = find_hold(self._pb, after)
         due = unpermitted(self._pb, after)
         if not due or not (hold is None or hold.permission):
             return None
-        with self._flight(
-            self.state.checkpoint_entered_version, *(t.id for t in due)
-        ):
+        with self._flight(self.state.checkpoint_entered_version, *(t.id for t in due)):
             return await self._permit(due, after, asked=True)
 
     async def _permit(
@@ -1128,9 +1125,7 @@ class PlaybookRuntime:
                 for t in tools
             ]
 
-        details = {
-            k: v for t in tools for k, v in (details_of(t, state) or {}).items()
-        }
+        details = {k: v for t in tools for k, v in (details_of(t, state) or {}).items()}
         turn = _TURN.get() if step else None
         in_turn = turn is not None
         asked_about = basis()
@@ -1973,9 +1968,13 @@ class PlaybookRuntime:
         for e in events:  # events arrive unstamped from director/pipeline
             self.log.append(e)
             note = self.state.steering_note or ""
-            if isinstance(e, ToolResultEvent) and e.ok and NOT_DONE in note:
-                if f"'{e.tool}'" in note:
-                    self._log_note("")  # it is now
+            if (
+                isinstance(e, ToolResultEvent)
+                and e.ok
+                and NOT_DONE in note
+                and f"'{e.tool}'" in note
+            ):
+                self._log_note("")  # it is now
 
     async def _apply_with_entry(
         self, events: list[Event], pass_through: list[str]

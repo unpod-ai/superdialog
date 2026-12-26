@@ -34,7 +34,6 @@ from tests.playbook.test_tool_requires import (
     _write,
 )
 
-
 PAID = ExternalEvent(kind="webhook", name="paid", payload={})
 
 
