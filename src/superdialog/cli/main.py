@@ -1,4 +1,4 @@
-"""superdialog CLI: generate / chat / optimize / playbook / flow / eval.
+"""superdialog CLI: generate / chat / optimize / playbook / flow / memory / eval.
 
 ``generate`` creates a playbook from a prompt (the default creation path)
 and ``chat`` runs any artifact — full playbook, simple format, or legacy
@@ -870,6 +870,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model", default="openai/gpt-4.1-mini", help="LiteLLM model string"
     )
     pb_run.set_defaults(fn=_cmd_playbook_run)
+
+    # -- memory subcommand group --------------------------------------------
+    from superdialog.memory.cli import register as register_memory
+
+    register_memory(sub)
 
     # -- eval subcommand group ----------------------------------------------
     from superdialog.eval.cli import cmd_bench, cmd_gen_dataset, cmd_run, cmd_serve
