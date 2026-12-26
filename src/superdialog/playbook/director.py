@@ -24,12 +24,14 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .holds import (
+    CORRECTING,
     DENY_PREFIX,
     Hold,
     agrees,
     caller_left,
     find_hold,
     needs_text,
+    opens_with_yes,
     tool_waits,
     unsent_tools,
     with_tool_slots,
@@ -1292,8 +1294,9 @@ class Director:
         if (
             (cp.strict and not hold.taken_back)
             or hold.missing
+            or self._owes_own_detail(state)
             or state.spoke_from_version < seen
-            or not agrees(_whole_answer(state))
+            or not self._said_yes(state, {t.tier for t in asked})
         ):
             return []
         confirmed: list[Event] = [
@@ -1313,6 +1316,57 @@ class Director:
         other = any(t.requires and t not in asked for t in self._pb.tools)
         yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
         return [*confirmed, yes]
+
+    def _owes_own_detail(self, state: ConversationState) -> bool:
+        """The caller has yet to give a required detail of the current step, so
+        a "yes" may be to that question. Not one that a tool of the step writes."""
+        if state.checkpoint_id is None:
+            return False
+        cp = self._pb.checkpoint(state.checkpoint_id)
+        looked_up = {k for t in self._pb.step_tools(cp) for k in t.slot_updates}
+        return any(
+            s.required
+            and not s.authoritative
+            and _ekey(cp.entity, k) not in looked_up
+            and not state.filled([k], entity=cp.entity)
+            for k, s in cp.slots.items()
+        )
+
+    @staticmethod
+    def _said_yes(state: ConversationState, tiers: set[str | None]) -> bool:
+        """The caller's answer is a yes. It may say more when only irreversible
+        tools depend on it: those wait for the permission check as well."""
+        yes = opens_with_yes if tiers == {"irreversible"} else agrees
+        return yes(_whole_answer(state))
+
+    def _agreed_unasked(
+        self, rule: AdvanceRule, cp: Checkpoint, state: ConversationState
+    ) -> list[Event]:
+        """The "yes" to a read-back the Talker gave before it was told to.
+
+        The Director took it for ``rule``. Only for details of an irreversible
+        tool, known before the Talker spoke: the permission check still judges
+        the go-ahead for exactly these before anything is sent.
+        """
+        slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in rule.requires}
+        heard = max(state.checkpoint_entered_version, state.disagreed_at)
+        return [
+            SlotWriteEvent(
+                key=key,
+                value=slot.value,
+                status="confirmed",
+                by="director",
+                entity=cp.entity,
+            )
+            for key, slot in slots.items()
+            if slot is not None
+            and slot.value is not None
+            and slot.status == "provisional"
+            and self._pb.read_back(key, cp)
+            and state.spoke_from_version >= max(heard, slot.version)
+            and self._said_yes(state, {"irreversible"})
+            and self._line_can_ask(key, cp, state)
+        ]
 
     def _line_can_ask(self, key: str, cp: Checkpoint, state: ConversationState) -> bool:
         """Whether the step's line can have read ``key`` back: the Talker's own
@@ -1357,7 +1411,7 @@ class Director:
             return []
         said = _last_user_text(state)
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
-        agreed = agrees(_whole_answer(state)) and "still need: " not in note
+        nothing_missing = "still need: " not in note
         events: list[Event] = []
         read_back: set[str] = set()
         guarded = {k for t in self._pb.tools for k in t.requires}
@@ -1368,8 +1422,10 @@ class Director:
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
                 continue
+            tier = {"irreversible"} if self._pb.read_back(key, cp) else set()
             asked = (
-                agreed
+                nothing_missing
+                and self._said_yes(state, tier)
                 and state.spoke_from_version
                 >= max(state.steering_version, existing.version)
                 and self._line_can_ask(key, cp, state)
@@ -1774,6 +1830,13 @@ class Director:
             )
             if rule is None and same_target:
                 rule = same_target[0]
+                changed = {e.key for e in said if isinstance(e, SlotWriteEvent)}
+                agreed = self._agreed_unasked(rule, cp, state)
+                if not (held or changed & set(rule.requires)):
+                    settled = _with_slot_writes(self._pb, peek, agreed)
+                    if self._requires_met(rule.requires, cp, settled):
+                        events += agreed
+                        peek = settled
             if rule is not None:
                 if self._requires_met(rule.requires, cp, peek):
                     # End-on-frustration guard: if the engine just flagged a
@@ -1784,8 +1847,13 @@ class Director:
                         self._pb.checkpoint(rule.to).terminal
                         and state.steering_kind == "repair"
                         and state.steering_note
-                        # that note is about a tool, not about the caller
-                        and not state.steering_note.startswith(DENY_PREFIX)
+                        # Once: the next time they mean it. A note about a tool
+                        # is not about the caller, unless it hides one that is.
+                        and state.steering_note != _RECOVER_NOTE
+                        and (
+                            CORRECTING in state.steering_note
+                            or not state.steering_note.startswith(DENY_PREFIX)
+                        )
                     ):
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
@@ -1926,7 +1994,10 @@ class Director:
             )
         ]
         needs = needs_text(missing, unconfirmed)
-        return f"{_STEER_PREFIX} — {needs}. Ask for these naturally."
+        how = "Ask for these naturally."
+        if not missing:
+            how = "Read them back in one line and ask whether that is right."
+        return f"{_STEER_PREFIX} — {needs}. {how}"
 
 
 def _same_decision(llm: dict[str, Any], routed: dict[str, Any] | None) -> bool:

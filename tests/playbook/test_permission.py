@@ -13,9 +13,11 @@ from superdialog.playbook.events import (
     ExternalEvent,
     PermissionEvent,
     SpeechCorrectionEvent,
+    SteeringNoteEvent,
     ToolCallEvent,
     UtteranceEvent,
 )
+from superdialog.playbook.holds import opens_with_yes
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.render import render_template, render_view
 from superdialog.playbook.runtime import PlaybookRuntime
@@ -55,6 +57,7 @@ NO = {
 WAIT = {**NO, "declines": False}
 ASIDE = {"answers_permission": False, "agrees": False, "changes_or_stops": False}
 CHANGE = {"answers_permission": True, "agrees": True, "changes_or_stops": True}
+VAGUE = {**ASIDE, "answers_permission": True}
 ASK = "Asha, on 5 January. Shall I book it?"
 
 
@@ -243,6 +246,144 @@ async def test_caller_can_decline_while_the_own_detail_is_missing() -> None:
     rt, http = await _with_own_detail("soft", "", _DECLINE)
     assert "diet" in (rt.state.steering_note or "")
     await rt.on_user_text("no, leave it, I don't want it any more")
+    assert rt.state.outcome == "declined" and http.sent == []
+
+
+async def test_no_counts_while_the_own_detail_is_open() -> None:
+    """Even if the Director never sees a rule for it."""
+    diet = {**_IDLE, "slots": {"diet": "vegan"}}
+    rt, http = await _with_own_detail("hard", "", diet, _IDLE)
+    rt._intercept_llm = Judge(NO)
+    await rt.on_user_text("vegan")
+    for _ in range(2):
+        assert not rt.state.ended
+        _speak(rt, f"Vegan. {ASK}")
+        await rt.on_user_text("no, forget it")
+    assert rt.state.checkpoint_id == "b.unbooked" and http.sent == []
+
+
+async def test_a_yes_about_one_own_detail_does_not_settle_the_other() -> None:
+    diet = {**_IDLE, "slots": {"diet": "vegan"}}
+    seat = {**_IDLE, "slots": {"seat": "yes"}}
+    other = "\n          seat: {type: str, required: true}\n"
+    own = "        gate: hard\n        slots:\n"
+    own += "          diet: {type: str, required: true}" + other
+    line = "        pipeline: book\n"
+    yaml = _swap(DECLINE_YAML, line, own + line)
+    rt, http, _ = await _asked(YES, yaml=yaml, verdicts=[diet, seat, _IDLE])
+    _write(rt, "date", "2027-01-05")
+    _speak(rt, "Any diet I should note?")
+    await rt.on_user_text("vegan")
+    _speak(rt, "Would you like a window seat?")
+    await rt.on_user_text("yes")
+    assert http.sent == [] and _status(rt, "diet") == "provisional"
+    _speak(rt, f"Vegan, a window seat. {ASK}")
+    await rt.on_user_text("yes")
+    assert http.sent == ["book"]
+
+
+async def test_an_own_hard_detail_of_a_compensable_tool_can_be_confirmed() -> None:
+    diet = {**_IDLE, "slots": {"diet": "vegan"}}
+    own = "        gate: hard\n" + OWN.replace(" SLOT", "")
+    line = "        pipeline: book\n"
+    yaml = _swap(DECLINE_YAML, line, own + line)
+    yaml = _swap(yaml, "tier: irreversible", "tier: compensable")
+    rt, http, _ = await _asked(YES, yaml=yaml, verdicts=[diet, _IDLE])
+    _write(rt, "date", "2027-01-05")
+    await rt.on_user_text("vegan")
+    assert http.sent == []
+    _speak(rt, "Vegan, is that right?")
+    await rt.on_user_text("yes")
+    assert http.sent == ["book"]
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("down"), "not json", {}, VAGUE])
+async def test_a_failed_check_is_not_taken_for_a_refusal(answer: object) -> None:
+    rt, http, _ = await _asked(
+        answer, yaml=DECLINE_YAML, verdicts=[_DECLINE], date="confirmed"
+    )
+    await rt.on_user_text("yes")
+    assert not rt.state.ended and http.sent == []
+
+
+@pytest.mark.parametrize("date", ["confirmed", "provisional"])
+async def test_a_correction_keeps_the_caller_in_only_once(date: str) -> None:
+    rt, http, _ = await _asked(NO, yaml=DECLINE_YAML, verdicts=[_DECLINE], date=date)
+    note = "You already have name=Asha; acknowledge it."
+    rt.log.append(SteeringNoteEvent(text=note, kind="repair"))
+    await rt.on_user_text("I told you already!")
+    assert not rt.state.ended
+    _speak(rt, f"Sorry about that. {ASK}")
+    await rt.on_user_text("no, leave it, I don't want it any more")
+    assert rt.state.outcome == "declined" and http.sent == []
+
+
+# -- a yes in the caller's own words -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "said, yes",
+    [
+        ("yes", True),
+        ("Yes, that's right, the 5th.", True),
+        ("okay great, please go ahead and book it", True),
+        ("sounds good", True),
+        ("haan ji, book kar dijiye", True),
+        ("yes, but on the 6th", False),
+        ("Okay, and is there parking?", False),
+        ("yes, actually no", False),
+        ("haan, lekin 6 tarikh ko", False),
+        ("okay, wait", False),
+        ("the 5th", False),
+        ("", False),
+    ],
+)
+def test_opens_with_yes(said: str, yes: bool) -> None:
+    assert opens_with_yes(said) is yes
+
+
+@pytest.mark.parametrize(
+    "tier, sent", [("irreversible", ["book"]), ("compensable", [])]
+)
+async def test_a_longer_yes_settles_the_date_of_an_irreversible_tool(
+    tier: str, sent: list[str]
+) -> None:
+    """Only there does the permission check judge the whole answer as well."""
+    yaml = _swap(YAML, "tier: irreversible", f"tier: {tier}")
+    rt, http, _ = await _asked(YES, yaml=yaml)
+    await rt.on_user_text("yes, that's right, the 5th please")
+    assert http.sent == sent
+
+
+@pytest.mark.parametrize(
+    "tier, line, said, step",
+    [
+        ("irreversible", "Asha, 5 January, right?", "Yes, that's right", "confirm"),
+        ("irreversible", "Asha, 5 January, right?", "yes, but the 6th", "collect"),
+        ("irreversible", "", "Yes, that's right", "collect"),
+        ("compensable", "Asha, 5 January, right?", "Yes, that's right", "collect"),
+    ],
+)
+async def test_yes_to_a_read_back_the_agent_gave_unprompted(
+    tier: str, line: str, said: str, step: str
+) -> None:
+    yaml = _swap(YAML, "tier: irreversible", f"tier: {tier}")
+    judge = Judge(ASIDE)
+    rt, _ = _rt(yaml, [_said("b.confirm")], http=Http(), intercept_llm=judge)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05", "provisional")
+    if line:
+        _speak(rt, line)
+    await rt.on_user_text(said)
+    assert rt.state.checkpoint_id == f"b.{step}"
+
+
+async def test_a_yes_that_asks_for_something_else_still_moves_the_call() -> None:
+    rt, http, _ = await _asked(
+        ASIDE, yaml=DECLINE_YAML, verdicts=[_DECLINE], date="confirmed"
+    )
+    await rt.on_user_text("okay, please call me tomorrow about it")
     assert rt.state.outcome == "declined" and http.sent == []
 
 

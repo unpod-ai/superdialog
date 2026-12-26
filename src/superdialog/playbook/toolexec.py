@@ -37,6 +37,7 @@ from ._ssrf import validate_url
 from .events import (
     EnvWriteEvent,
     Event,
+    Request,
     SlotWriteEvent,
     ToolCallEvent,
     ToolResultEvent,
@@ -298,9 +299,9 @@ def _idempotency_key(spec: ToolSpec, url: str, body: Any, undone: int = 0) -> st
     output to the json.dumps call it replaced, so keys are stable across
     deploys.
 
-    ``undone`` is how often a tool that ``spec`` cancels, or is cancelled by, was
-    done. To book the same again after a cancellation is a new operation: with
-    the old key the server would answer with the cancelled booking.
+    ``undone`` is how often this request was done and then undone. To book the
+    same again after a cancellation is a new operation: with the old key the
+    server would answer with the cancelled booking.
     """
     request = [spec.id, spec.method.upper(), url, body]
     payload = canonical_json([*request, undone] if undone else request)
@@ -340,11 +341,11 @@ class ToolExecutor:
         *,
         allow_private_hosts: bool = False,
         cancel_tools: Collection[str] = (),
-        cancelled_by: Mapping[str, str] | None = None,
+        tied: Mapping[str, list[str]] | None = None,
     ) -> None:
         self._http = http
         self._cancel_tools = cancel_tools  # they cancel an irreversible request
-        self._cancelled_by = cancelled_by or {}  # tool -> the one that cancels it
+        self._tied = tied or {}  # tools that cancel or can be cancelled -> details
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
@@ -377,6 +378,23 @@ class ToolExecutor:
             raise
         finally:
             self._sending.discard(key)
+
+    def _request(
+        self, spec: ToolSpec, url: str, body: Any, state: ConversationState, run: str
+    ) -> Request | None:
+        """What tells ``state.requests`` which booking this is, or cancels."""
+        if spec.id not in self._tied:
+            return None
+        slots = state.slots
+        about = {d: slots[d].value if d in slots else None for d in self._tied[spec.id]}
+        key = _idempotency_key(spec, url, body)
+        was = state.requests.get(key)
+        n = was.n if was else 0
+        if was and was.stands and was.sure and not spec.compensate:
+            # The same cancellation, by a name or number, but for another
+            # booking: not the same pipeline with the same details once more.
+            n += sent_key(was.run, was.about) != sent_key(run, about)
+        return Request(key=key, about=about, run=run, n=n)
 
     def _earlier(self, spec: ToolSpec, state: ConversationState) -> list[Event]:
         """The outcome of an irreversible ``spec`` that must not be sent now:
@@ -413,6 +431,7 @@ class ToolExecutor:
         spec: ToolSpec,
         state: ConversationState,
         args: dict[str, Any] | None = None,
+        run: str = "",
     ) -> list[Event]:
         """Execute ``spec``; returns [] when run_once/when policies skip it.
 
@@ -488,7 +507,11 @@ class ToolExecutor:
                 ]
             events.append(
                 ToolCallEvent(
-                    tool=spec.id, args=args or {}, details=details, matches=matches
+                    tool=spec.id,
+                    args=args or {},
+                    details=details,
+                    matches=matches,
+                    request=self._request(spec, "", args, state, run),
                 )
             )
             try:
@@ -582,8 +605,10 @@ class ToolExecutor:
         # concern.
         redacted_url = _redact_url(url)
         redacted_body = _redact(body or {})
+        request = self._request(spec, url, body, state, run)
         events.append(
             ToolCallEvent(
+                request=request,
                 tool=spec.id,
                 args={"url": redacted_url, "body": redacted_body},
                 details=details,
@@ -596,9 +621,7 @@ class ToolExecutor:
         if spec.method.upper() not in SAFE_HTTP_METHODS and not any(
             h.lower() == "idempotency-key" for h in headers
         ):
-            linked = {t for t, by in self._cancelled_by.items() if by == spec.id}
-            linked.add(spec.compensate or "")
-            undone = sum(state.times_done.get(t, 0) for t in linked)
+            undone = request.n if request else 0
             headers["Idempotency-Key"] = _idempotency_key(spec, url, body, undone)
         # Request trace uses the REDACTED url/body — the raw ones may carry
         # secrets in query params or body fields (and this line is captured by

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from .events import Event, EventLog, ToolCallEvent, ToolResultEvent
 from .models import Playbook, RetrySpec, ToolSpec
-from .state import ConversationState, cancels, track_sent
+from .state import ConversationState, cancels, track_request, track_sent
 from .toolexec import ToolExecutor, skips
 
 
@@ -44,11 +44,10 @@ def _refold(
         merged.tool_call_counts[tool] = merged.tool_call_counts.get(tool, 0) + n
         merged.failed_tools.pop(tool, None)
     merged.failed_tools.update(overlay.failed_tools)
-    for tool, n in overlay.times_done.items():
-        merged.times_done[tool] = merged.times_done.get(tool, 0) + n
     merged.unsure_tools |= overlay.unsure_tools
     sending: dict[str, ToolCallEvent] = {}
     for e in events:
+        track_request(merged.requests, sending, e, cancels(pb))
         track_sent(merged.sent, sending, e, cancels(pb), merged.slots)
     return merged
 
@@ -81,8 +80,10 @@ class PipelineRunner:
         tool_id: str,
         state: ConversationState,
         stop_before: StopBefore,
+        run: str,
     ) -> tuple[list[Event], bool]:
-        events = await self._ex.execute(self._pb.tool(tool_id), state)
+        tool = self._pb.tool(tool_id)
+        events = await self._ex.execute(tool, state, run=run)
         mw = self._pb.middleware
         result = next((e for e in events if isinstance(e, ToolResultEvent)), None)
         if (
@@ -98,9 +99,9 @@ class PipelineRunner:
             # that 401s is intentionally replayed (real-log count converges
             # after the caller appends these events).
             state = _refold(self._pb, state, refresh_events)
-            if await stop_before(self._pb.tool(tool_id), state):
+            if await stop_before(tool, state):
                 return [*events, *refresh_events], True
-            replay_events = await self._ex.execute(self._pb.tool(tool_id), state)
+            replay_events = await self._ex.execute(tool, state, run=run)
             return [*events, *refresh_events, *replay_events], False
         return events, False
 
@@ -135,7 +136,7 @@ class PipelineRunner:
                     result.ok = False
                     return result
                 events, stopped = await self._execute_with_middleware(
-                    step.tool, state, stop_before
+                    step.tool, state, stop_before, pipeline_id
                 )
                 result.events.extend(events)
                 if stopped:

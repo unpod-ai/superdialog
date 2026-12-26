@@ -18,6 +18,7 @@ from .events import (
     EventLog,
     ExternalEvent,
     PermissionEvent,
+    Request,
     RevertEvent,
     ScratchpadEvent,
     SessionEndEvent,
@@ -92,6 +93,15 @@ class ToolResult(BaseModel):
     version: int
 
 
+class Done(Request):
+    """A request that was, or may have been, done."""
+
+    tool: str
+    sure: bool  # done, not only maybe
+    undid: str = ""  # a cancellation: the ``key`` of the booking it undid
+    stands: bool = True  # not undone since
+
+
 class Visit(BaseModel):
     """The last request of a tool that succeeded, or was reused, on this visit."""
 
@@ -100,6 +110,15 @@ class Visit(BaseModel):
     # the same request, a caller's change is not.
     details: dict[str, Any]
     moved: bool = False  # the step's own run then cancelled a booking like it
+
+
+def tied(playbook: Playbook) -> dict[str, list[str]]:
+    """Each tool that can be cancelled, or cancels one -> the booking's details."""
+    out: dict[str, list[str]] = {}
+    for tool in playbook.tools:
+        for t in (tool.id, tool.compensate) if tool.compensate else ():
+            out.setdefault(t, []).extend(tool.requires)
+    return out
 
 
 def cancels(playbook: Playbook | None) -> dict[str, str]:
@@ -176,6 +195,47 @@ def track_sent(
     return freed
 
 
+def track_request(
+    requests: dict[str, Done],
+    calls: dict[str, ToolCallEvent],
+    e: Event,
+    cancelled_by: dict[str, str],
+) -> None:
+    """Count in ``requests`` how often the request that ``e`` answers was undone.
+
+    One cancellation undoes one booking: a clear one with the same details, else
+    one in doubt with them, else the latest clear one. The same cancellation once
+    more undoes nothing, nor does one without a clear answer."""
+    call = calls.get(e.tool) if isinstance(e, ToolResultEvent) else None
+    if not isinstance(e, ToolResultEvent) or call is None or call.request is None:
+        return
+    if e.reused or (not e.ok and not e.unknown and 0 < (e.status or 0) < 500):
+        return
+    req, was = call.request, requests.get(call.request.key)
+    if was is not None and was.stands and was.sure and was.n == req.n:
+        requests[req.key] = requests.pop(req.key)  # so that the latest comes last
+        return
+    requests.pop(req.key, None)
+    done = Done(**req.model_dump(), tool=e.tool, sure=e.ok)
+    booked = {t for t, by in cancelled_by.items() if by == e.tool}
+    if not booked:
+        for r in requests.values():
+            if r.undid == req.key and r.stands:  # may be cancelled once more
+                r.stands, r.n = False, r.n + 1
+    elif e.ok:
+        there = [r for r in requests.values() if r.tool in booked and r.stands]
+        same = [
+            r
+            for r in there
+            if sent_key("", r.about)
+            == sent_key("", {d: req.about.get(d) for d in r.about})
+        ]
+        clear = [r for r in there if r.sure]
+        for r in ([r for r in same if r.sure] or same or clear)[-1:]:
+            r.stands, r.n, done.undid = False, r.n + 1, r.key
+    requests[req.key] = done
+
+
 def _tool_result(e: ToolResultEvent) -> ToolResult:
     return ToolResult(
         tool=e.tool,
@@ -242,8 +302,8 @@ class ConversationState(BaseModel):
     # Irreversible requests that were, or may have been, carried out, by
     # ``sent_key``. Kept across a rewind: that does not un-send them.
     sent: dict[str, ToolResult] = Field(default_factory=dict)
-    # Tool -> how often it was, or may have been, done; also kept.
-    times_done: dict[str, int] = Field(default_factory=dict)
+    # By ``Request.key``, for the Idempotency-Key; also kept.
+    requests: dict[str, Done] = Field(default_factory=dict)
     called_at: dict[str, int] = Field(default_factory=dict)  # tool -> last request
     # The caller's answer to the irreversible tools of this step: the tools and
     # details agreed to; else whether that was refused, and how often.
@@ -331,8 +391,7 @@ class ConversationState(BaseModel):
                         if k not in s.slots or s.slots[k].by == "tool":
                             now[k] = v
             # Before the revert check: a revert does not un-send a request.
-            if isinstance(e, ToolResultEvent) and not e.reused and (e.ok or e.unknown):
-                s.times_done[e.tool] = s.times_done.get(e.tool, 0) + 1
+            track_request(s.requests, sending, e, cancelled_by)
             freed = track_sent(s.sent, sending, e, cancelled_by, s.slots)
             s.freed_tools.update(dict.fromkeys(freed, e.version))
             if isinstance(e, ToolResultEvent) and now:

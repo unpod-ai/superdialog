@@ -343,14 +343,19 @@ class Server(Http):
         return self.keys[key]
 
 
+def _cancel_by_id(cancel_tier: str = "") -> str:
+    body = "/cancel', body: {id: '{{ results.booking.data.id }}'}"
+    yaml = _swap(_cancellable(cancel_tier), "/cancel'", body)
+    return yaml.replace("required: true}", "gate: soft}")
+
+
 @pytest.mark.parametrize("cancel_tier", ["", CANCEL_ONCE])
 @pytest.mark.parametrize("rewind", [False, True])
 async def test_booking_the_same_again_is_new_to_the_server(
     cancel_tier: str, rewind: bool
 ) -> None:
-    """Also the second cancellation, whose request is the same as the first."""
     server = Server()
-    yaml = _cancellable(cancel_tier).replace("required: true}", "gate: soft}")
+    yaml = _cancel_by_id(cancel_tier)
     rt, _ = _rt(yaml, http=server)
     await rt.start()
     _write(rt, "name", "Asha")
@@ -360,22 +365,63 @@ async def test_booking_the_same_again_is_new_to_the_server(
         _hear(rt, "yes, do that")
         await rt.on_external(event.model_copy())
         assert server.booked == booked
-        if rewind:
+        if rewind and event is OFF:
             span = {"superseded_from": start + 1, "superseded_to": rt.state.version}
             rt.log.append(RevertEvent(**span))
 
 
-async def test_a_retry_keeps_its_key_and_so_does_a_refused_cancellation() -> None:
-    server = Server(200, 409)
-    yaml = _cancellable().replace("required: true}", "gate: soft}")
-    yaml = _swap(yaml, "tier: irreversible", "tier: compensable")
+async def _on_server(yaml: str, server: Server, *steps: ExternalEvent | str) -> None:
+    """Webhooks, and dates to change to, in turn."""
     rt, _ = _rt(yaml, http=server)
     await rt.start()
     _write(rt, "name", "Asha")
     _write(rt, "date", "2027-01-05")
-    for event in (PAID, OFF, PAID):
-        await rt.on_external(event.model_copy())
-    assert server.sent == ["book", "cancel"]  # the second one was a repeat
+    for step in steps:
+        if isinstance(step, str):
+            _write(rt, "date", step)
+            continue
+        _hear(rt, "yes, do that")
+        await rt.on_external(step.model_copy())
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+async def test_a_refused_cancellation_makes_no_second_booking(tier: str) -> None:
+    server = Server(200, 409)
+    yaml = _swap(_cancel_by_id(), "tier: irreversible", f"tier: {tier}")
+    await _on_server(yaml, server, PAID, OFF, PAID)
+    assert server.sent == ["book", "cancel"]  # the second booking was a repeat
+
+
+@pytest.mark.parametrize("tier", ["irreversible", "compensable"])
+async def test_cancelling_one_booking_keeps_the_key_of_the_other(tier: str) -> None:
+    server = Server()
+    yaml = _swap(_cancel_by_id(), "tier: irreversible", f"tier: {tier}")
+    await _on_server(yaml, server, PAID, "2027-01-06", PAID, OFF, "2027-01-05", PAID)
+    assert server.sent == ["book", "book", "cancel"]
+
+
+async def test_a_move_tried_again_after_a_timeout_books_once() -> None:
+    """It cancels the old booking once more, which is not the one in doubt."""
+
+    class Late(Server):
+        """The first booking is made, but the answer to it is lost."""
+
+        async def __call__(self, **kw):
+            answer = await super().__call__(**kw)
+            if self.sent == ["cancel", "book"] and not self.lost:
+                self.lost = True
+                raise ReadError("lost")
+            return answer
+
+        lost = False
+
+    yaml = _swap(_cancellable(), "/cancel'", "/cancel', body: {id: old}")
+    yaml = yaml.replace("required: true}", "gate: soft}")
+    steps = "[{tool: create_booking}]"
+    yaml = _swap(yaml, steps, "[{tool: cancel}, {tool: create_booking}]")
+    server = Late()
+    await _on_server(yaml, server, PAID, PAID)
+    assert server.lost and server.sent == ["cancel", "book"]
 
 
 async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:

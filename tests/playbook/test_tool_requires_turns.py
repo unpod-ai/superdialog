@@ -1051,7 +1051,7 @@ async def test_naming_a_value_after_a_stop_is_no_yes(day: str, tier: str) -> Non
 async def test_repeating_the_detail_does_not_hold_the_turn_budget_back() -> None:
     goal = '        goal: "Book it"\n'
     yaml = _swap(_LOOK_FIRST, goal, goal + "        turn_budget: 2\n")
-    said = {"yes, for the 5th": _said(date="2027-01-05")}
+    said = {"for the 5th": _said(date="2027-01-05")}
     agent, http = await _agent(yaml, said, {}, _Http(delay=0.1), held=False)
     rt = agent.runtime
     _write(rt, "name", "Asha")
@@ -1061,7 +1061,7 @@ async def test_repeating_the_detail_does_not_hold_the_turn_budget_back() -> None
         await anyio.sleep(0.03)
         tg.start_soon(rt.on_user_text, "hello?")
     for _ in range(4):
-        await agent.turn("yes, for the 5th")
+        await agent.turn("for the 5th")
     assert rt.state.checkpoint_id == "b.unbooked"
 
 

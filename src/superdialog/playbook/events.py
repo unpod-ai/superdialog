@@ -65,6 +65,15 @@ class SteeringNoteEvent(_Base):
     kind: Literal["steer", "repair"] = "steer"
 
 
+class Request(BaseModel):
+    """A request of a tool that cancels another one, or can be cancelled."""
+
+    key: str  # of the tool, the url and the body
+    about: dict[str, Any] = Field(default_factory=dict)  # details of the booking
+    run: str = ""  # the pipeline it was sent by
+    n: int = 0  # how often it was done and undone; part of the Idempotency-Key
+
+
 class ToolCallEvent(_Base):
     type: Literal["tool_call"] = "tool_call"
     tool: str
@@ -74,6 +83,7 @@ class ToolCallEvent(_Base):
     # A tool that cancels another, or can be cancelled: the ``sent_key`` of the
     # earlier requests with the details that were settled when this one left.
     matches: list[str] | None = None
+    request: Request | None = None
 
 
 class ToolResultEvent(_Base):
@@ -99,6 +109,7 @@ class PermissionEvent(_Base):
     details: dict[str, Any] = Field(default_factory=dict)  # storage key -> value
     granted: bool
     counted: bool = False  # a refusal that answered the question (see runtime)
+    declined: bool = False  # they do not want it at all
 
 
 class EnvWriteEvent(_Base):

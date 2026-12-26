@@ -926,7 +926,8 @@ unless the host passes a faster one as `PlaybookAgent(intercept_llm=...)`; expec
 one more model call on the turn that books.
 
 - The Talker is told to read the details back and end with a question such as
-  "Shall I book it?". A "yes" to anything else neither books nor confirms.
+  "Shall I book it?". A "yes" to anything else neither books nor confirms: "that
+  is the 5th, correct?" settles the date, and the agent then asks whether to book.
 - One go-ahead covers one attempt with exactly those details, and ends when the
   caller speaks again. A changed detail, or a retry after a refusal by the API,
   needs a new one. Retries inside one pipeline run do not.
@@ -977,12 +978,16 @@ tool, so it holds wherever the tool runs:
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
   it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
-  confirms it, to a line they heard up to its question. All they said since
+  confirms it, to a line they heard up to its question. For an `irreversible`
+  tool the "yes" may go on ("yes, that's right, the 5th"), but not with a "but",
+  a "no" or a question: the go-ahead check still judges the whole answer. It
+  also counts when the agent read the detail back before it was told to. All they said since
   that line counts, so "no" and then "okay" is not a yes. The engine does not
   check that the line named the value. Then the tools run. A terminal step
   ends only after that.
-- The running step's own required slots count too: before an `irreversible` tool
-  they are read back with the rest, also when `requires` does not list them.
+- The running step's own required slots count too, also when `requires` does not
+  list them: they are read back with the rest before an `irreversible` tool, and
+  before a `compensable` one if their gate is `hard`.
 - The caller can still decline, say goodbye or ask something else: `llm`
   rules and interrupts work on a held step. Leaving it logs what was not sent
   as a `DegradedEvent` and tells the Talker not to claim it. A terminal step
@@ -1059,6 +1064,9 @@ tool, so it holds wherever the tool runs:
   The new booking gets a new `Idempotency-Key`, so that the server does not
   answer it with the cancelled one; a retry keeps its key.
   If no clear answer came to the cancellation, the booking counts as unknown.
+  That holds for an `irreversible` booking only. A `compensable` one is sent again
+  with its old key, so the server may answer with the cancelled booking: make it
+  `irreversible` if that matters.
   The two wait for each other: a cancellation goes out once a pipeline that
   books has finished, its slow last tool included. When the caller leaves a step
   that cancels in `on_enter` during its slow look-up and books again, the new

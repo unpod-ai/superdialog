@@ -46,6 +46,23 @@ _AGREES_RE = re.compile(
 )
 
 
+#: A turn that opens with a yes and goes on ("yes, that's right, the 5th").
+_OPENS_YES_RE = re.compile(
+    rf"(?:(?:{_FILLER}){_GAP})*(?:{_YES}|sounds (?:good|great|fine)|that works|"
+    rf"great|good|fine|all ?right|of course){_GAP}",
+    re.IGNORECASE,
+)
+#: What may turn such a yes into something else.
+_BUT_RE = re.compile(
+    r"\?|n['’]t\b|\b(?:no|not|nope|never|but|wait|hold|stop|actually|instead|rather|"
+    r"change|later|first|before|after|until|if|unless|except|maybe|perhaps|cancel|"
+    r"leave it|what|when|which|who|how|why|where|can you|could you|"
+    r"nahi+n?|mat|lekin|magar|par|ruk\w*|pehle|baad|agar|kya|kab|kaun|kitn\w*)\b|"
+    r"नहीं|मत|लेकिन|मगर|पर |रुक|पहले|बाद|अगर|क्या|कब|कौन|कितन",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class Hold:
     """The tools a step cannot run yet, and what they still need."""
@@ -89,6 +106,13 @@ def agrees(text: str) -> bool:
     return _AGREES_RE.fullmatch(text.strip()) is not None
 
 
+def opens_with_yes(text: str) -> bool:
+    """True for a yes that goes on without a "but". Good enough to settle a detail
+    of an ``irreversible`` tool: a model still judges the go-ahead itself."""
+    text = text.strip()
+    return agrees(text) or bool(_OPENS_YES_RE.match(text) and not _BUT_RE.search(text))
+
+
 def deny_text(tool: ToolSpec, reason: str, *also: ToolSpec) -> str:
     names = ", ".join(f"'{t.id}'" for t in (tool, *also))
     return (
@@ -98,6 +122,8 @@ def deny_text(tool: ToolSpec, reason: str, *also: ToolSpec) -> str:
 
 
 NOT_DONE = "was NOT done"
+#: Why a tool waits while the Talker is told to put something right.
+CORRECTING = "a correction is in flight"
 
 
 def not_done_text(tools: list[ToolSpec]) -> str:
@@ -325,11 +351,15 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
     for tool in due:
-        for key in (*_unsettled(pb, tool, state), *_own_unconfirmed(pb, tool, state)):
+        for key in _unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
+    for tool in _to_run(pb, state):  # one already sent waits for these as well
+        for key in _own_unconfirmed(pb, tool, state):
+            if key not in coming:
+                needs.setdefault(key, tool)
     if not needs and not taken_back:
         # Asked for once the check has said no, not before it ran.
         refused = unpermitted(pb, state) if state.permission_refused else []
@@ -356,9 +386,11 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
 def _own_unconfirmed(
     pb: Playbook, tool: ToolSpec, state: ConversationState
 ) -> list[str]:
-    """Required details of the current step that irreversible ``tool`` does not
-    ask for, but which have to be confirmed before it runs, and are not yet."""
-    if tool.tier != "irreversible" or not tool.requires or not state.checkpoint_id:
+    """Required details of the current step that ``tool`` does not ask for, but
+    which have to be confirmed before it runs, and are not yet."""
+    if tool.tier in (None, "reversible") or not tool.requires:
+        return []
+    if state.checkpoint_id is None:
         return []
     cp = pb.checkpoint(state.checkpoint_id)
     return [
@@ -366,8 +398,12 @@ def _own_unconfirmed(
         for bare, spec in cp.slots.items()
         if spec.required
         and not spec.authoritative
-        # another tool's detail, which it only has to be filled for
-        and not (pb.read_back(bare, cp) and pb.slot_gate(bare, cp) != "hard")
+        # else it only has to be filled: also when it is another tool's detail
+        and (
+            pb.slot_gate(bare, cp) == "hard"
+            or tool.tier == "irreversible"
+            and not pb.read_back(bare, cp)
+        )
         and (slot := state.slots.get(key := _ekey(cp.entity, bare))) is not None
         and slot.value is not None
         and slot.status != "confirmed"

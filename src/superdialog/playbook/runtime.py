@@ -18,6 +18,7 @@ from ._canon import canonical_json
 from .decider import TypedDecider
 from .director import (
     _OPT_OUT_RE,
+    _RECOVER_NOTE,
     _WRAP_MARKER,
     AnchorMode,
     CompletesLLM,
@@ -47,6 +48,7 @@ from .events import (
     UtteranceEvent,
 )
 from .holds import (
+    CORRECTING,
     DENY_PREFIX,
     NOT_AGREED,
     NOT_DONE,
@@ -59,6 +61,7 @@ from .holds import (
     find_hold,
     needs_text,
     not_done_text,
+    opens_with_yes,
     permission_due,
     repeats_effect,
     script_untrue,
@@ -73,7 +76,14 @@ from .holds import (
 from .models import Checkpoint, Playbook, RetrySpec, ToolSpec
 from .pipeline import PipelineResult, PipelineRunner
 from .render import render_template
-from .state import ConversationState, _ekey, _superseded_versions, cancels, sent_key
+from .state import (
+    ConversationState,
+    _ekey,
+    _superseded_versions,
+    cancels,
+    sent_key,
+    tied,
+)
 from .toolexec import HttpFn, PythonToolFn, ToolExecutor, details_of, skips
 
 _log = logging.getLogger(__name__)
@@ -152,7 +162,7 @@ class PlaybookRuntime:
             python_tools=python_tools,
             allow_private_hosts=allow_private_hosts,
             cancel_tools=self._cancel_tools,
-            cancelled_by=cancels(playbook),
+            tied=tied(playbook),
         )
         self._pipelines = PipelineRunner(playbook, self._executor)
         self._max_hops = max_hops
@@ -375,7 +385,11 @@ class PlaybookRuntime:
                 # Not a go-ahead, so it settles no detail either. A plain "yes"
                 # was to something else and is no reason to leave the step,
                 # unless it declined the tool ("shall I leave it, then?").
-                declined = self.state.refusals > judged.refusals
+                declined = any(
+                    isinstance(e, PermissionEvent) and e.declined
+                    for e in self.log.events
+                    if e.version > judged.version
+                )
                 yes = agrees(_whole_answer(judged)) and not declined
                 events = [
                     e
@@ -673,7 +687,9 @@ class PlaybookRuntime:
             and state.steering_note
             and not state.steering_note.startswith(DENY_PREFIX)
         ):
-            return "a correction is in flight"
+            if state.steering_note == _RECOVER_NOTE:
+                return "the caller may not want it"
+            return CORRECTING
         if unmet := unsettled(self._pb, spec, state):
             return self._needs(unmet)
         required = [k for k, s in cp.slots.items() if s.required]
@@ -1105,15 +1121,26 @@ class PlaybookRuntime:
             said = _last_user_text(self.state)
             if "bye" not in bye.id.lower() and _OPT_OUT_RE.search(said):
                 return None  # "book it, and never call me again" is more than bye
-        elif move is not None and not agrees(_whole_answer(self.state)):
+        elif move is not None and not opens_with_yes(_whole_answer(self.state)):
             return None
         after = _with_slot_writes(self._pb, self.state, events)
         hold = find_hold(self._pb, after)
         due = unpermitted(self._pb, after)
-        if not due or not (hold is None or hold.permission):
+        open_detail = hold is not None and not hold.permission
+        if hold is not None and open_detail:
+            # Still to be read back, or to be given: here only a "no" counts.
+            if any(isinstance(e, SlotWriteEvent) for e in events) or opens_with_yes(
+                _whole_answer(self.state)
+            ):
+                return None
+            for key in hold.unconfirmed:
+                after.slots[key].status = "confirmed"
+            due = unpermitted(self._pb, after)
+        if not due:
             return None
         with self._flight(self.state.checkpoint_entered_version, *(t.id for t in due)):
-            return await self._permit(due, after, asked=True)
+            agreed = await self._permit(due, after, asked=True)
+        return None if open_detail else agreed
 
     async def _permit(
         self,
@@ -1189,6 +1216,7 @@ class PlaybookRuntime:
                     details=details,
                     granted=granted,
                     counted=asked and not granted and refused,
+                    declined=not granted and said["declines"] is True,
                 )
             )
         return granted
@@ -1220,8 +1248,9 @@ class PlaybookRuntime:
         when = (
             "the caller's LAST turn answers the agent's request for permission to "
             "do this action, or itself tells the agent to do it now. A yes to any "
-            "other question (parking, a reminder, whether one detail is right) is "
-            "false."
+            "other question (parking, a reminder, whether the details are right, "
+            "whether to leave it) is false: agreeing that the details are right is "
+            "not yet asking for the action."
             if in_turn
             else "the caller at some point answered such a request with a yes, or "
             "told the agent to do it."
@@ -1280,14 +1309,18 @@ class PlaybookRuntime:
             return
         text = deny_text(spec, reason)
         note = self.state.steering_note or ""
-        if note == text or note.startswith(_WRAP_MARKER):
-            return  # already said, or their next goodbye has to be honored
+        if note == text:
+            return  # already steering on exactly this; don't spam the log
+        if note.startswith(_WRAP_MARKER):  # their next goodbye has to be honored
+            self._log_note(f"{note.partition(DENY_PREFIX)[0].strip()} {text}")
+            return
         self.log.append(SteeringNoteEvent(text=text, kind="repair"))
 
     def _clear_deny(self, spec: ToolSpec) -> None:
         """``spec`` may run now: drop the note that forbids it."""
-        if (self.state.steering_note or "").startswith(f"{DENY_PREFIX} '{spec.id}'"):
-            self._log_note("")
+        note = self.state.steering_note or ""
+        if f"{DENY_PREFIX} '{spec.id}'" in note:
+            self._log_note(note.partition(DENY_PREFIX)[0].strip())
 
     def _log_hold(self, hold: Hold) -> None:
         """Note why the step waits, unless a correction the Talker has to act on
