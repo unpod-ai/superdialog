@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -316,6 +317,36 @@ async def test_a_folder_that_was_repaired_is_for_new_calls(
         assert texts(await memory.search("the pool is open"))[0] == POOL.text
         memory.close()
     await until(lambda: users() == [])
+
+
+@pytest.mark.parametrize("then", ["deleted", "replaced"])
+async def test_a_running_call_keeps_its_version_when_the_folder_is(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path, then: str
+) -> None:
+    folder = tmp_path / "live"
+    shutil.copytree(unpack(acme), folder)
+    memory = await Memory.open(folder, embedder=embedder)
+    shutil.rmtree(folder)
+    if then == "replaced":  # by one with as many passages, so that no number is missing
+        build([PARKING, ROOMS], tmp_path / "new.zip", embedder=embedder)
+        shutil.copytree(unpack(tmp_path / "new.zip"), folder)
+    assert texts(await memory.search("the pool is open"))[0] == POOL.text
+
+
+async def test_closing_the_last_call_closes_its_passages(
+    acme: Path, embedder: FakeEmbedder
+) -> None:
+    first = await Memory.open(acme, embedder=embedder)
+    last = await Memory.open(acme, embedder=embedder)
+    assert first._shared is not None
+    db = first._shared.texts.db
+    first.close()
+    await until(lambda: users() == [1])
+    assert texts(await last.search("the pool is open"))[0] == POOL.text
+    last.close()
+    await until(lambda: users() == [])
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        db.execute("SELECT 1")
 
 
 async def test_a_folder_that_was_changed_does_not_reach_other_calls(
@@ -925,6 +956,64 @@ async def test_failed_indexing_leaves_results_incomplete(
     await indexed(await Memory.open(documents=documents, embedder=FakeEmbedder()))
 
 
+class FlakyEmbedder(FakeEmbedder):
+    """Fails for the passages with ``word`` in them, the first ``times`` times."""
+
+    def __init__(self, word: str, times: int) -> None:
+        super().__init__()
+        self.word = word
+        self.left = times
+
+    def embed(self, texts: list[str], kind: Literal["query", "passage"]) -> np.ndarray:
+        if kind == "passage" and self.word in texts[0] and self.left:
+            self.left -= 1
+            raise TimeoutError
+        return super().embed(texts, kind)
+
+
+async def test_a_passage_that_failed_is_indexed_after_the_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    embedder = FlakyEmbedder("pool", times=2)
+    documents = [ROOMS, POOL, PARKING]
+    memory = await indexed(await Memory.open(documents=documents, embedder=embedder))
+    order = [d for _, text in embedder.embedded for d in documents if d.text in text]
+    assert order == [ROOMS, PARKING, POOL]
+    for question, document in {
+        "the pool is open": POOL,
+        "parking is free": PARKING,
+        "rooms cost rupees": ROOMS,
+    }.items():
+        result = await memory.recall(MemoryQuery("turn", question))
+        assert result is not None and result.complete
+        assert document.text in result.text.split("\n\n")[0]
+    assert caplog.messages == []
+
+
+async def test_a_passage_that_always_fails_does_not_hide_the_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    embedder = FlakyEmbedder("pool", times=1000)
+    memory = await Memory.open(documents=[POOL, ROOMS, PARKING], embedder=embedder)
+    await until(lambda: "indexing" in caplog.text)
+    assert caplog.messages == ["[memory] indexing documents failed: TimeoutError"]
+    result = await memory.recall(MemoryQuery("turn", "parking is free for guests"))
+    assert result is not None and not result.complete
+    assert result.text.startswith(PARKING.text)
+    assert ROOMS.text in result.text and POOL.text not in result.text
+
+
+async def test_an_embedder_that_only_fails_is_not_asked_for_every_passage(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Each try could last until a time limit, and all calls share the thread.
+    embedder = FlakyEmbedder("room", times=1000)
+    documents = [Document(f"room {number}") for number in range(100)]
+    await Memory.open(documents=documents, embedder=embedder)
+    await until(lambda: "indexing" in caplog.text)
+    assert embedder.left == 1000 - 3
+
+
 async def test_calls_take_turns_on_one_thread_when_documents_are_indexed() -> None:
     embedder = GatedEmbedder()
 
@@ -1149,6 +1238,65 @@ def fork_after_opening(zip_path: str, cache_dir: str) -> None:
     print("done")
 
 
+def fork_during_a_lookup(zip_path: str, cache_dir: str) -> None:
+    """Fork while one thread reads passages and another one loads the model."""
+    live_module.words.open_tables = QuickTables()  # type: ignore[assignment]
+    configure(cache_dir=cache_dir)
+    memory = asyncio.run(Memory.open(zip_path, embedder=FakeEmbedder()))
+    assert memory._shared is not None
+    found, reading = memory._shared.texts, threading.Event()
+
+    def pause_once() -> int:
+        if not reading.is_set():
+            reading.set()
+            time.sleep(0.5)
+        return 0
+
+    found.db.set_progress_handler(pause_once, 1)
+    lookup = process().submit(lambda: found.read([0]))
+    process()._loading.acquire()
+    assert reading.wait(10)
+    if child := os.fork():
+        process()._loading.release()
+        assert lookup.result(10)
+        sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+    signal.alarm(8)  # it must not wait for a thread that it does not have
+
+    async def ask() -> None:
+        memory = await Memory.open(zip_path, embedder=FakeEmbedder())
+        assert texts(await memory.search("the pool is open"))[0] == POOL.text
+
+    asyncio.run(ask())
+    print("done")
+
+
+def end_while_opening(zip_path: str, cache_dir: str) -> None:
+    """End a process while its first call still opens a memory."""
+    open_folder = live_module.open_folder
+
+    def load() -> FakeEmbedder:
+        print("loading", flush=True)
+        time.sleep(1.5)
+        print("loaded", flush=True)
+        return FakeEmbedder()
+
+    def open_slowly(*args: Any) -> OpenFolder:
+        time.sleep(0.3)
+        print("opened", flush=True)
+        return open_folder(*args)
+
+    async def main() -> None:
+        live_module.words.open_tables = QuickTables()  # type: ignore[assignment]
+        live_module.default_embedder = load  # type: ignore[assignment]
+        live_module.open_folder = open_slowly  # type: ignore[assignment]
+        configure(cache_dir=cache_dir)
+        opening = asyncio.create_task(Memory.open(zip_path))
+        await asyncio.sleep(0.1)
+        assert not opening.done()
+
+    asyncio.run(main())
+
+
 def run_alone(function: Callable[[str, str], None], acme: Path) -> str:
     """What ``function`` prints in a process of its own, which must end well."""
     code = (
@@ -1175,6 +1323,18 @@ def test_threads_do_not_hold_up_the_end_of_the_process(acme: Path) -> None:
     *_, done = printed.splitlines()
     assert ended - float(done.split()[1]) < 5
     assert {"passage", "query"} < set(printed.split())
+
+
+def test_a_process_that_ends_waits_for_a_memory_that_is_being_opened(
+    acme: Path,
+) -> None:
+    # A thread that is stopped inside ONNX Runtime or FAISS ends it with SIGABRT.
+    assert run_alone(end_while_opening, acme) == "loading\nloaded\nopened\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+def test_a_process_can_be_forked_during_a_lookup(acme: Path) -> None:
+    assert run_alone(fork_during_a_lookup, acme) == "done\n"
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")

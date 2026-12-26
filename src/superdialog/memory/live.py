@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future
 from contextlib import closing, suppress
@@ -21,7 +22,7 @@ from itertools import islice, pairwise
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, Literal
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import faiss
 import numpy as np
@@ -52,6 +53,12 @@ _CANDIDATES = 50
 _WORD_WEIGHT = 0.125
 #: The most passages that a call can bring: about 25 seconds of work.
 _MAX_OWN_PASSAGES = 500
+#: After so many failures in a row, a call's documents are not indexed any further. Each
+#: one could last until a time limit, and the documents of all calls share one thread.
+_MAX_FAILURES = 3
+#: The most seconds that the end of the process waits for the model to be loaded. That
+#: took one second on a laptop.
+_MAX_LOADING = 10
 
 #: A text with fewer words is searched for together with the turns before it. Of those,
 #: words come from the last characters, and the vector from the last tokens.
@@ -126,6 +133,31 @@ def _joint_scores(
 _Key = tuple[Path, str, int]
 
 
+class _Texts:
+    """The texts of an open folder.
+
+    The file stays open, because a folder that is replaced during a call has other
+    passages under the same numbers. It is closed when nothing refers to this any more.
+    """
+
+    def __init__(self, folder: OpenFolder) -> None:
+        self.db = folder.connect(any_thread=True)
+        self._reading = threading.Lock()
+
+    def read(self, ids: list[int]) -> dict[int, tuple[str, str, str]]:
+        """The text, title and source of each passage."""
+        query = (
+            "SELECT id, text, title, source FROM passages "
+            f"WHERE id IN ({','.join('?' * len(ids))})"
+        )
+        with self._reading:  # takes less than 0.1 ms
+            return {number: row for number, *row in self.db.execute(query, ids)}
+
+    def __del__(self) -> None:
+        if hasattr(self, "db"):  # not if it could not be opened
+            self.db.close()
+
+
 @dataclass(eq=False)
 class _SharedFolder:
     """An open folder and its word tables. ``users`` counts the calls that opened it.
@@ -135,6 +167,7 @@ class _SharedFolder:
     """
 
     folder: OpenFolder
+    texts: _Texts
     tables: words.WordTables
     key: _Key
     users: int = 0
@@ -152,20 +185,11 @@ class _SharedFolder:
         vectors = index.reconstruct_batch(ids)
         scores = _joint_scores(vectors, vector, word_scores[:, ids])
         best = np.argsort(-scores, kind="stable")[:_BEST]
-        rows = self._read(ids[best].tolist())
+        rows = self.texts.read(ids[best].tolist())
         return [
             Passage(*rows[number], score)
             for number, score in zip(ids[best].tolist(), scores[best].tolist())
         ]
-
-    def _read(self, ids: list[int]) -> dict[int, tuple[str, str, str]]:
-        """The text, title and source of each passage."""
-        query = (
-            "SELECT id, text, title, source FROM passages "
-            f"WHERE id IN ({','.join('?' * len(ids))})"
-        )
-        with closing(self.folder.connect()) as db:  # takes less than 0.1 ms
-            return {number: row for number, *row in db.execute(query, ids)}
 
 
 def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
@@ -188,7 +212,7 @@ def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
 
 
 class _Documents:
-    """A call's own documents, in RAM. Only the first ``indexed`` ``rows`` are found."""
+    """A call's own documents, in RAM. Only the ``indexed`` ones among them are found."""
 
     def __init__(
         self, rows: list[PassageRow], embedder: Embedder, turn: threading.Lock
@@ -201,27 +225,43 @@ class _Documents:
             self._tables = words.tables_of(passages, turn)
         self._embedder = embedder
         self._vectors = np.empty((len(rows), embedder.dim), np.float32)
+        self._numbers: list[int] = []  # which of the rows each vector is for
+        self._left = deque(range(len(rows)))
+        self._failures = 0  # in a row
 
     def index_next(self) -> bool:
-        """Index one more passage. Returns whether there is another one to do."""
+        """Index one more passage. Returns whether there is another one to do.
+
+        One that fails is tried again after the others.
+        """
         if self.closed:
             return False
-        text = self.rows[self.indexed].embedded
+        number = self._left.popleft()
+        text = self.rows[number].embedded
         try:
             self._vectors[self.indexed] = self._embedder.embed([text], "passage")[0]
         except BaseException as exc:  # noqa: BLE001 — a Rust panic is no Exception
+            self._left.append(number)
+            self._failures += 1
+            if self._failures < _MAX_FAILURES:
+                return True
             _log.warning("[memory] indexing documents failed: %s", type(exc).__name__)
             return False
-        self.indexed += 1
-        return self.indexed < len(self.rows)
+        self._failures = 0
+        self._numbers.append(number)
+        self.indexed += 1  # last, because a lookup may run at the same time
+        return bool(self._left)
 
     def search(self, vector: np.ndarray, text: str) -> list[Passage]:
         """The best passages for ``vector`` and the words of ``text``."""
         count = self.indexed
-        word_scores = np.stack(self._tables.scores(text))[:, :count]
+        numbers = self._numbers[:count]
+        word_scores = np.stack(self._tables.scores(text))[:, numbers]
         scores = _joint_scores(self._vectors[:count], vector, word_scores)
         best = np.argsort(-scores, kind="stable")[:_BEST]
-        return [Passage(*self.rows[number], float(scores[number])) for number in best]
+        return [
+            Passage(*self.rows[numbers[place]], float(scores[place])) for place in best
+        ]
 
 
 def _find(
@@ -305,22 +345,26 @@ class _Process:
         self._preparing = threading.Lock()  # for one passage of a call at a time
         self._lookups: SimpleQueue[tuple[Future[Any], _Work]] = SimpleQueue()
         self._not_indexed: SimpleQueue[_Documents | None] = SimpleQueue()
+        self._openings: WeakSet[threading.Thread] = WeakSet()
         targets = [self._look_up] * settings.current.threads + [self._index]
         self._threads = [_start_thread(target) for target in targets]
         atexit.register(self.stop)
 
     def stop(self) -> None:
-        """Let each thread finish the text it is on, waiting a second at most.
+        """Let each thread finish the text it is on or the memory it opens.
 
-        On Linux, Python before 3.14 can crash at its end if a thread is still inside
+        This waits a second at most, and longer only for the model to be loaded. On
+        Linux, Python before 3.14 can crash at its end if a thread is still inside
         compiled code then.
         """
         self.stopped = True
         for _ in self._threads:
             self.submit(lambda: None)
         self._not_indexed.put(None)
+        if self._loading.acquire(timeout=_MAX_LOADING):
+            self._loading.release()
         deadline = time.monotonic() + 1
-        for thread in self._threads:
+        for thread in (*self._threads, *self._openings):
             thread.join(max(0, deadline - time.monotonic()))
 
     def submit(self, work: _Work) -> Future[Any]:
@@ -340,6 +384,13 @@ class _Process:
             if documents.index_next():
                 self._not_indexed.put(documents)
             del documents  # or those of a closed call stay while this waits
+
+    def start_opening(self, work: _Work) -> Future[Any]:
+        """Open a memory with ``work``, on a thread of its own."""
+        # Not on the threads of asyncio: a process waits for those before it ends.
+        future: Future[Any] = Future()
+        self._openings.add(_start_thread(_run, future, work))
+        return future
 
     def open(
         self,
@@ -379,13 +430,14 @@ class _Process:
         # memory and makes its word tables.
         with opening:
             folder = open_folder(path if path.is_dir() else unpack(path), embedder)
+            texts = _Texts(folder)  # at once, because making tables can take long
             cache = cache_folder()
             tables = words.open_tables(folder, cache)
             file = (folder.path / _INDEX).stat().st_ino
             key = folder.path, folder.manifest.content_id, file
             with self.lock:
                 shared = self.folders.setdefault(
-                    key, _SharedFolder(folder, tables, key)
+                    key, _SharedFolder(folder, texts, tables, key)
                 )
                 shared.users += 1
                 is_new = shared.users == 1
@@ -409,6 +461,7 @@ def _start_anew() -> None:
     _process_lock, words._making = threading.Lock(), threading.Lock()
     if _process is not None:
         _process.stopped = True
+        atexit.unregister(_process.stop)  # it would wait for threads that are not here
         _process = None
 
 
@@ -497,10 +550,8 @@ class Memory:
         process that is forked later has to open its own.
         """
         process = _started()
-        opened: Future[Memory] = Future()
         work = partial(process.open, path, list(documents), embedder)
-        # Not on the threads of asyncio: a process waits for those before it ends.
-        _start_thread(_run, opened, work)
+        opened: Future[Memory] = process.start_opening(work)
         try:
             return await asyncio.wrap_future(opened)
         except asyncio.CancelledError:
