@@ -178,6 +178,12 @@ def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     return [t for t in _to_run(pb, state) if t.requires]
 
 
+def tool_waits(pb: Playbook, state: ConversationState) -> bool:
+    """The current step has a tool that was refused or lacks a detail: it is
+    tried again before the step's rules get their turn. Only tiered tools can be."""
+    return any(t.tier not in (None, "reversible") for t in _to_run(pb, state))
+
+
 def repeats_effect(tools: list[ToolSpec]) -> bool:
     """To run ``tools`` again does something again that nothing keeps from being
     repeated, such as a charge."""

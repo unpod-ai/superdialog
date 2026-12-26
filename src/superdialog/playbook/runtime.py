@@ -338,6 +338,7 @@ class PlaybookRuntime:
             and state.resume_stack
             and not is_interrupt
             and not decision.detour_continues
+            and not decision.exit_open  # the detour has its own way out
             and not held  # what the caller asked for has not been done yet
         ):
             corroborated_advance = advance is not None and advance.corroborated is True
@@ -409,6 +410,18 @@ class PlaybookRuntime:
             or was.value != e.value
             or state.slots.get(k) == was
         ]
+        if (
+            decision.exit_open
+            and advance is None
+            and not decision.detour_continues
+            # Another turn or a webhook may have moved the call meanwhile.
+            and not self._left(judged.checkpoint_entered_version)
+        ):
+            # Nothing the caller said at the detour routed: leave through the
+            # rule after all, if it still holds with what they said.
+            self._apply(events)
+            events = (await self._director.evaluate(self.state, expr_only=True)).events
+            advance = next((e for e in events if isinstance(e, AdvanceEvent)), None)
         if advance is not None and not is_interrupt:
             current = self.state.checkpoint_id
             if current is not None:  # we are leaving: surface its verbatim line
@@ -418,7 +431,9 @@ class PlaybookRuntime:
             await self._apply_turn_budget(pass_through)
         pass_through.extend(
             await self._quiesce(
-                hold_resume=decision.detour_continues or held, caller=True
+                hold_resume=decision.detour_continues or held,
+                caller=True,
+                stay=decision.detour_continues and decision.exit_open,
             )
         )
         return pass_through
@@ -1075,7 +1090,7 @@ class PlaybookRuntime:
                 return None
         elif move is not None and not agrees(_whole_answer(self.state)):
             return None
-        after = _with_slot_writes(self.state, events)
+        after = _with_slot_writes(self._pb, self.state, events)
         hold = find_hold(self._pb, after)
         due = unpermitted(self._pb, after)
         if not due or not (hold is None or hold.permission):
@@ -1264,13 +1279,14 @@ class PlaybookRuntime:
     # -- quiescence -----------------------------------------------------------
 
     async def _quiesce(
-        self, hold_resume: bool = False, caller: bool = False
+        self, hold_resume: bool = False, caller: bool = False, stay: bool = False
     ) -> list[str]:
         """Hop through pipelines/expr rules/auto advances until stable.
 
         ``hold_resume`` suppresses the forced detour-return hop for this turn
         (the Director signalled ``detour_continues``: the caller is still on
-        the detour topic — westgate2 steps 10-12).
+        the detour topic — westgate2 steps 10-12). ``stay`` also keeps it from
+        leaving through an expr rule that held before the caller spoke.
 
         While the current step has a tool in flight, hopping would send it
         again: whoever is sending it quiesces afterwards. A ``caller`` turn
@@ -1281,7 +1297,7 @@ class PlaybookRuntime:
             for _ in range(self._max_hops):
                 while caller and self._busy():
                     await self._next_landing()
-                if not await self._hop(pass_through, hold_resume=hold_resume):
+                if not await self._hop(pass_through, hold_resume, stay):
                     break
             else:  # never went quiescent: audit the runaway hop loop
                 self.log.append(
@@ -1289,7 +1305,9 @@ class PlaybookRuntime:
                 )
         return pass_through
 
-    async def _hop(self, pass_through: list[str], hold_resume: bool = False) -> bool:
+    async def _hop(
+        self, pass_through: list[str], hold_resume: bool = False, stay: bool = False
+    ) -> bool:
         """One quiescence hop; True when the system moved and should re-hop."""
         state = self.state
         if state.ended or state.checkpoint_id is None or self._busy():
@@ -1332,15 +1350,16 @@ class PlaybookRuntime:
         # heard the answer yet: hold here even if the target's own expr rule
         # is already satisfied, or the off-flow question goes unanswered and
         # the detour is skipped outright. After the caller's turn, expr rules
-        # (corroborated advances) apply as usual. auto checkpoints are meant
-        # to speak-then-advance with zero turns, so they are not held.
-        on_detour_entry = (
+        # (corroborated advances) apply as usual, unless they asked more about
+        # the same thing (``stay``). auto checkpoints are meant to
+        # speak-then-advance with zero turns, so they are not held.
+        owes_answer = (
             not cp.auto
             and state.entered_via_resume
             and state.resume_stack
-            and state.user_turns_in_checkpoint == 0
+            and (stay or state.user_turns_in_checkpoint == 0)
         )
-        if on_detour_entry:
+        if owes_answer:
             return False
         decision = await self._director.evaluate(self.state, expr_only=True)
         if decision.events:

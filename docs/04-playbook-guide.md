@@ -697,7 +697,8 @@ Each rule is `{when, judge, to, requires?, set?}` (an `AdvanceRule`):
   synchronously with no LLM round-trip, by the safe evaluator in
   `superdialog.playbook.expr`. Namespaces: `slots.*`, `results.*` (each
   result is `{ok, status, data, error}`), `env.*`, and - on a checkpoint
-  that owns a pipeline - `pipeline.ok` / `pipeline.failed`. Helpers:
+  that owns a pipeline - `pipeline.ok` / `pipeline.failed` (this visit's run
+  only; read an earlier step's outcome through `results.*`). Helpers:
   `len, first, last, pluck, unique, min, max, any, all`. Missing data
   evaluates to `None` (falsy), never an error.
 
@@ -719,10 +720,20 @@ Each rule is `{when, judge, to, requires?, set?}` (an `AdvanceRule`):
   ```
 
 Evaluation order on every user utterance: expr rules first, in author order
-(first hit wins); only if none fires does the LLM verdict run. After any
-event the runtime also *quiesces* - it keeps hopping through pipelines, expr
-rules, and `auto` advances until nothing moves (bounded at 8 hops), so a
-single utterance can extract → advance → run a pipeline → advance again.
+(first hit wins); only if none fires does the LLM verdict run. When it runs, an
+interrupt wins over everything. Next comes an expr rule that the caller's answer
+just made true (its `requires` met, no guarded tool still to run), then the
+LLM's own advance. A rule that only checks that a slot is filled
+(`slots.phone is not None`) does not say which way the caller answered, so it
+never overrules the LLM's advance; test the value (`slots.answer == 'accepts'`)
+to decide. Route a refusal or an opt-out through an interrupt if it must beat
+the expr rules. On a `resume: true` detour the verdict runs even when an expr
+rule already holds: that rule applies only if nothing the caller said routed
+(any `llm` rule of the detour step counts, one that ends the call too), and not
+while they keep asking about the same topic. After any event the runtime also
+*quiesces* - it keeps hopping through pipelines, expr rules, and `auto` advances
+until nothing moves (bounded at 8 hops), so a single utterance can extract →
+advance → run a pipeline → advance again.
 
 **`requires` and gate semantics.** Every slot value carries a status,
 `provisional` or `confirmed`. The gate decides which counts:
