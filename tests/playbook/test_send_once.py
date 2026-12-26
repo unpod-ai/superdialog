@@ -34,7 +34,11 @@ from tests.playbook.test_tool_requires import (
     _write,
 )
 
+
 PAID = ExternalEvent(kind="webhook", name="paid", payload={})
+
+
+pytestmark = pytest.mark.usefixtures("allow_permission")
 
 
 def _restored(log: EventLog) -> EventLog:
@@ -113,9 +117,8 @@ async def test_no_answer_is_not_sent_again(answer, on_enter: bool) -> None:
     rt, http = await _booking(yaml, Http(answer))
     assert http.sent == ["book"]
     assert rt.state.outcome == "unconfirmed"  # not `on_exhaust`, not "booked"
-    assert (
-        "'create_booking' (name: Asha, date: 2027-01-05) was sent but could not"
-        in (render_view(rt._pb, rt.state).messages[0]["content"])
+    assert "'create_booking' (name: Asha, date: 2027-01-05) was sent but could not" in (
+        render_view(rt._pb, rt.state).messages[0]["content"]
     )
 
 
@@ -341,7 +344,7 @@ async def test_cancelling_after_the_details_moved_on_frees_the_latest() -> None:
     assert http.sent == ["book", "cancel", "book"]
 
 
-async def test_cancel_and_rebook_in_one_pipeline_books_again() -> None:
+async def test_cancel_and_rebook_in_one_pipeline_books_again(real_permission) -> None:
     yaml = _swap(
         _cancellable(),
         "undo, steps: [{tool: cancel}]",
@@ -615,7 +618,7 @@ async def test_step_that_would_charge_again_still_asks() -> None:
 
 
 async def test_unknown_result_is_not_called_not_done() -> None:
-    yaml = _swap(RETRY_YAML, "on_failure: b.sorry", "on_failure: b.collect")
+    yaml = _swap(RETRY_YAML, "on_failure: b.unbooked", "on_failure: b.collect")
     rt, http = await _booking(yaml, Http(TimeoutError()))
     rt.log.append(AgreementEvent(given=False))
     await rt.redirect("b.confirm", "go")
@@ -641,12 +644,14 @@ async def test_webhook_that_books_during_a_slow_check_is_not_repeated() -> None:
         async def complete(self, messages, **kw):
             await anyio.sleep(0.05)
             refused = "Action: notify" in messages[0]["content"]
-            return '{"allow": false}' if refused else '{"allow": true}'
+            return '{"answers_permission": true, "agrees": false, "changes_or_stops": true, "declines": true}' if refused else '{"answers_permission": true, "agrees": true, "changes_or_stops": false, "declines": false}'
 
     yaml = _swap(
         YAML, "        gate: hard\n", "        gate: hard\n        on_enter: [notify]\n"
     )
-    notify = SMS.replace("sms", "notify").replace("}", ", tier: irreversible}")
+    notify = SMS.replace("sms", "notify").replace(
+        "}", ", tier: irreversible, requires: [name]}"
+    )
     yaml = _swap(yaml, "tools:\n", "tools:\n" + SMS + notify)
     paid = "  - {id: paid, steps: [{tool: create_booking}, {tool: sms}]}\n"
     yaml = _swap(yaml, "pipelines:\n", "pipelines:\n" + paid)
@@ -662,7 +667,8 @@ async def test_webhook_that_books_during_a_slow_check_is_not_repeated() -> None:
         tg.start_soon(rt.redirect, "b.confirm", "go")
         await anyio.sleep(0.075)  # the second check of `notify`
         tg.start_soon(rt.on_external, PAID)
-    assert http.sent == ["book", "sms"] and rt.state.outcome == "booked"
+    # `notify` was refused, so the step cannot say it is done.
+    assert http.sent == ["book", "sms"] and rt.state.outcome is None
 
 
 def test_booking_may_not_change_the_details_it_requires() -> None:
@@ -700,7 +706,7 @@ async def test_new_booking_waits_for_a_cancelling_step() -> None:
                 await anyio.sleep(0.05)
             return answer
 
-    undo = "      - {id: undo, on_enter: [cancel]}\n      - id: close\n"
+    undo = "      - {id: undo, on_failure: b.unbooked, on_enter: [cancel]}\n      - id: close\n"
     yaml = _swap(_cancellable(), "      - id: close\n", undo)
     rt, http = await _booked_by_webhook(yaml, SlowCancel())
     async with anyio.create_task_group() as tg:
@@ -881,7 +887,7 @@ async def test_goodbye_step_that_cancels_still_saves_the_lead() -> None:
     """An older "no" does not count there, so a cancellation must not renew it."""
     lead = "  - {id: lead, method: POST, url: 'https://api.test/lead', "
     lead += "tier: compensable, requires: [name]}\n"
-    bye = "      - {id: bye, on_enter: [cancel, lead], terminal: true, "
+    bye = "      - {id: bye, on_failure: b.unbooked, on_enter: [cancel, lead], terminal: true, "
     bye += "outcome: cancelled}\n      - id: close\n"
     yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + lead)
     yaml = _swap(yaml, "      - id: close\n", bye)
@@ -1053,7 +1059,7 @@ async def test_entered_again_during_the_look_up_does_not_hang() -> None:
 
 @pytest.mark.parametrize("older_no", [True, False])
 async def test_goodbye_step_does_not_book_again_unasked(older_no: bool) -> None:
-    bye = "      - {id: bye, on_enter: [cancel, create_booking], terminal: true}\n"
+    bye = "      - {id: bye, on_failure: b.unbooked, on_enter: [cancel, create_booking], terminal: true}\n"
     yaml = _swap(_cancellable(), "      - id: close\n", bye + "      - id: close\n")
     yaml += "interrupts:\n  - {id: goodbye, when: says goodbye, to: b.bye}\n"
     rt, http = _rt(yaml, [{**_said(), "interrupt": "goodbye"}], http=Http())
@@ -1070,8 +1076,8 @@ async def test_goodbye_step_does_not_book_again_unasked(older_no: bool) -> None:
 @pytest.mark.parametrize("other", ["[create_booking]", "[look, create_booking]"])
 async def test_a_step_left_during_its_look_up_does_not_block_the_next(other) -> None:
     yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
-    steps = "      - {id: move, on_enter: [look, cancel, create_booking]}\n"
-    steps += f"      - {{id: again, on_enter: {other}}}\n      - id: close\n"
+    steps = "      - {id: move, on_failure: b.unbooked, on_enter: [look, cancel, create_booking]}\n"
+    steps += f"      - {{id: again, on_failure: b.unbooked, on_enter: {other}}}\n      - id: close\n"
     yaml = _swap(yaml, "      - id: close\n", steps)
 
     async def wait() -> None:
@@ -1167,9 +1173,10 @@ async def test_later_tool_may_rewrite_a_detail_of_the_booking() -> None:
 async def test_classifier_is_not_asked_about_a_booking_already_made() -> None:
     class Never:
         async def complete(self, messages, **kw):
-            return '{"allow": false}'
+            return '{"answers_permission": true, "agrees": false, "changes_or_stops": true, "declines": true}'
 
-    rt, http = await _booked_by_webhook(YAML, intercept_llm=Never())
+    rt, http = await _booked_by_webhook(YAML)
+    rt._intercept_llm = Never()  # asked now, it would say no
     said = await rt.redirect("b.confirm", "go")
     assert http.sent == ["book"] and "Booked for Asha." in said
 
@@ -1185,7 +1192,7 @@ async def test_booking_waits_for_every_cancellation_under_way() -> None:
                 await anyio.sleep(0.03 * self.sent.count("cancel"))
             return answer
 
-    undo = "      - {id: undo, pipeline: undo}\n      - id: close\n"
+    undo = "      - {id: undo, on_failure: b.unbooked, pipeline: undo}\n      - id: close\n"
     yaml = _swap(_cancellable(), "      - id: close\n", undo)
     rt, http = await _booked_by_webhook(yaml, SlowCancels())
     async with anyio.create_task_group() as tg:
@@ -1248,7 +1255,7 @@ async def test_script_of_a_cancelling_step_that_skips_the_rebooking() -> None:
     yaml = _swap(
         yaml, "slots:\n", "slots:\n          again: {type: bool, gate: soft}\n"
     )
-    undo = "      - {id: undo, on_enter: [cancel, create_booking], "
+    undo = "      - {id: undo, on_failure: b.unbooked, on_enter: [cancel, create_booking], "
     undo += "say_verbatim: 'It is cancelled.'}\n      - id: close\n"
     yaml = _swap(yaml, "      - id: close\n", undo)
     rt, http = _rt(yaml, http=Http())
@@ -1273,7 +1280,7 @@ async def test_a_step_left_still_cancels_after_the_webhook_that_books() -> None:
 
     sms = "  - {id: sms, method: POST, url: 'https://api.test/sms'}\n"
     yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK + sms)
-    move = "      - {id: move, on_enter: [look, cancel, create_booking]}\n"
+    move = "      - {id: move, on_failure: b.unbooked, on_enter: [look, cancel, create_booking]}\n"
     yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
     booking = "{id: book, steps: [{tool: create_booking}"
     yaml = _swap(yaml, booking, booking + ", {tool: sms}")
@@ -1509,7 +1516,7 @@ async def test_an_earlier_booking_does_not_stand_in_for_a_cancelled_one() -> Non
 
 async def test_cancellation_stands_when_the_caller_names_a_new_day() -> None:
     yaml = _cancellable(", tier: irreversible, requires: [name, date]")
-    undo = "      - {id: undo, on_enter: [cancel], say_verbatim: 'Cancelled.'}\n"
+    undo = "      - {id: undo, on_failure: b.unbooked, on_enter: [cancel], say_verbatim: 'Cancelled.'}\n"
     yaml = _swap(yaml, "      - id: close\n", undo + "      - id: close\n")
     rt, http = await _booked_by_webhook(yaml)
     await rt.redirect("b.undo", "cancel it")
@@ -1545,7 +1552,9 @@ async def test_the_next_booking_waits_for_a_cancellation_to_come(on_enter) -> No
     if on_enter:
         yaml = _swap(yaml, "pipeline: book\n", "on_enter: [create_booking]\n")
         yaml = _swap(yaml, '"pipeline.ok"', '"results.booking.ok"')
-    move = "      - {id: move, on_enter: [look, cancel, refund]}\n"
+    move = (
+        "      - {id: move, on_failure: b.unbooked, on_enter: [look, cancel, refund]}\n"
+    )
     yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
     rt, http = _rt(yaml, http=During(look=wait, book=slow))
     await rt.start()
@@ -1567,8 +1576,8 @@ async def test_two_steps_with_a_look_up_do_not_wait_for_each_other() -> None:
         await anyio.sleep(0.03)
 
     yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
-    steps = "      - {id: move, on_enter: [look, cancel]}\n"
-    steps += "      - {id: again, on_enter: [look, create_booking]}\n"
+    steps = "      - {id: move, on_failure: b.unbooked, on_enter: [look, cancel]}\n"
+    steps += "      - {id: again, on_failure: b.unbooked, on_enter: [look, create_booking]}\n"
     yaml = _swap(yaml, "      - id: close\n", steps + "      - id: close\n")
     rt, http = _rt(yaml, http=During(look=wait))
     await rt.start()
@@ -1606,7 +1615,7 @@ async def test_moved_booking_is_not_the_one_cancelled(refund, book_takes, date) 
     yaml = _cancellable(", body: {id: '{{ results.booking.data.id }}'}")
     yaml = _swap(_stays_open(yaml), "tools:\n", "tools:\n" + tools)
     entry = "[look, cancel, refund]" if refund else "[look, cancel]"
-    move = f"      - {{id: move, goal: g, on_enter: {entry}}}\n"
+    move = f"      - {{id: move, on_failure: b.unbooked, goal: g, on_enter: {entry}}}\n"
     yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
     http = Desk()
     http.live = {}
@@ -1629,7 +1638,7 @@ async def test_a_rewind_wakes_the_step_that_waits() -> None:
 
     yaml = _swap(_cancellable(), "pipeline: book\n", "on_enter: [create_booking]\n")
     yaml = _swap(_stays_open(yaml), "tools:\n", "tools:\n" + LOOK)
-    move = "      - {id: move, goal: g, on_enter: [look, cancel]}\n"
+    move = "      - {id: move, on_failure: b.unbooked, goal: g, on_enter: [look, cancel]}\n"
     yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
     rt, http = _rt(yaml, http=During(look=wait))
     await rt.start()
@@ -1648,7 +1657,7 @@ async def test_a_rewind_wakes_the_step_that_waits() -> None:
 
 async def test_a_line_during_the_look_up_does_not_wait_for_the_cancellation() -> None:
     yaml = _swap(_cancellable(), "tools:\n", "tools:\n" + LOOK)
-    move = "      - {id: move, goal: g, on_enter: [look, cancel]}\n"
+    move = "      - {id: move, on_failure: b.unbooked, goal: g, on_enter: [look, cancel]}\n"
     yaml = _swap(yaml, "      - id: close\n", move + "      - id: close\n")
     rt, http = await _booking(_stays_open(yaml), During(look=lambda: anyio.sleep(0.2)))
     async with anyio.create_task_group() as tg:
@@ -1670,7 +1679,7 @@ def _cancelling_step(step: str, pipelines: str = "", *tools: str) -> str:
     yaml = _swap(yaml, "pipelines:\n", "pipelines:\n" + look + pipelines)
     on_note = "  - {id: note, on: webhook.note, pipeline: look}\n"
     yaml = _swap(yaml, "handlers:\n", "handlers:\n" + on_note)
-    move = f"      - {{id: move, goal: g, {step}}}\n"
+    move = f"      - {{id: move, goal: g, on_failure: b.unbooked, {step}}}\n"
     return _swap(yaml, "      - id: close\n", move + "      - id: close\n")
 
 
@@ -1790,6 +1799,8 @@ async def test_moving_a_booking_away_and_back_as_the_guide_says() -> None:
     yaml = _swap(
         yaml, "slots:\n", "slots:\n          old_id: {type: str, gate: soft}\n"
     )
+    # A refused booking does not end the call: the caller moves it again.
+    yaml = _swap(yaml, "      - id: unbooked\n        terminal: true\n", "      - id: unbooked\n")
     rt, http = _rt(yaml, http=Desk())
     http.live = {}
     await rt.start()
@@ -1804,7 +1815,7 @@ async def test_moving_a_booking_away_and_back_as_the_guide_says() -> None:
 
 async def test_a_goodbye_does_not_drop_a_booking_that_waits() -> None:
     yaml = _cancelling_step("on_enter: [cancel]")
-    last = "      - {id: last, on_enter: [create_booking], terminal: true}\n"
+    last = "      - {id: last, on_failure: b.unbooked, on_enter: [create_booking], terminal: true}\n"
     yaml = _swap(yaml, "      - id: close\n", last + "      - id: close\n")
     yaml += "interrupts: [{id: goodbye, when: 'says goodbye', to: b.last}]\n"
     rt, http = await _booking(yaml, During(cancel=lambda: anyio.sleep(0.05)))
@@ -1853,7 +1864,7 @@ async def _note(logged: list[int], rt) -> None:
 
 @pytest.mark.parametrize("requires", [False, True])
 async def test_continue_after_no_answer_only_without_requires(requires: bool) -> None:
-    sms = ", tier: irreversible" + (", requires: [name]" if requires else "")
+    sms = ", tier: irreversible, requires: [name]" if requires else ", tier: compensable"
     steps = "[{tool: sms, on: {failed: continue}}, {tool: create_booking}]"
     yaml = _step_runs(YAML, steps, _tool("sms", sms))
     rt, http = _rt(yaml, http=Http(503))

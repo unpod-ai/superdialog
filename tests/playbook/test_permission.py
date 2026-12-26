@@ -103,7 +103,8 @@ async def test_the_agent_is_told_to_ask_for_permission() -> None:
     await rt.on_user_text("hmm, hold on")
     assert not rt.state.called_at
     prompt = render_view(rt._pb, rt.state).messages[0]["content"]
-    assert "Shall I book it?" in prompt and "has not agreed" in prompt
+    # Taking the go-ahead back leaves the step asking for the caller's yes again.
+    assert "Shall I book it?" in prompt and "confirmation of: name, date" in prompt
 
 
 @pytest.mark.parametrize(
@@ -293,7 +294,9 @@ async def test_the_caller_hears_the_question_when_entry_is_refused() -> None:
     heard = "".join([c.text async for c in agent._stream_turn("Yes") if c.text])
     assert heard.strip().endswith(ASK)
     line = next(m for m in reversed(rt.state.transcript) if m.role == "assistant")
-    assert line.text == heard.strip()  # logged as it was heard
+    # The reply the advance made stale is not logged (see the Director's turn
+    # integrity rules); what the caller was asked is, as it was heard.
+    assert line.text == ASK and heard.strip().endswith(line.text)
 
 
 async def test_the_booked_line_is_spoken_on_a_later_visit() -> None:

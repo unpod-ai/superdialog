@@ -28,7 +28,6 @@ from ..stream import StreamChunk, Turn
 from .compact import compact
 from .director import AnchorMode, CompletesLLM
 from .events import EventLog, SpeechCorrectionEvent, SummaryEvent, UtteranceEvent
-from .holds import find_hold
 from .models import Playbook
 from .render import render_view
 from .runtime import PlaybookRuntime
@@ -647,22 +646,6 @@ class PlaybookAgent:
                         mark.spoke = True
                     yield StreamChunk(text=chunk.text)
             else:
-                completed_normally = True
-            hold = find_hold(self.runtime._pb, self.runtime.state)
-            if not (completed_normally or pass_through) and hold and hold.askable:
-                # Cut off for a step that now waits for an answer: ask.
-                talker_chunks.pop()  # not spoken
-                await speech.aclose()
-                speech = self._talker.speak(self.runtime.state)
-                heard = "".join(c.text for c in talker_chunks)
-                gap = "" if heard.endswith(" ") or not heard else " "
-                async for chunk in speech:
-                    if chunk.text:
-                        chunk = chunk.model_copy(update={"text": gap + chunk.text})
-                        gap = ""
-                    talker_chunks.append(chunk)
-                    if chunk.text:
-                        yield StreamChunk(text=chunk.text)
                 completed_normally = True
         finally:
             # Runs on normal completion AND on GeneratorExit; shield so the

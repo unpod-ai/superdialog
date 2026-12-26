@@ -325,15 +325,23 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
-    if not needs and not taken_back:
-        # Asked for once the check has said no, not before it ran.
-        refused = unpermitted(pb, state) if state.permission_refused else []
-        if not refused:
-            return None
-        askable = not caller_left(pb, state)
-        first, *also = refused
-        return Hold(first, [], [], askable, permission=True, also=tuple(also))
     filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
+    # Asked for once the check has said no, not before it ran. Nothing missing:
+    # all that is left to get is the go-ahead, whoever else wants a yes.
+    refused = unpermitted(pb, state) if state.permission_refused else []
+    if refused and len(filled) == len(needs):
+        first, *also = refused
+        return Hold(
+            first,
+            [],
+            [],
+            not caller_left(pb, state),
+            taken_back=taken_back,
+            permission=True,
+            also=tuple(also),
+        )
+    if not needs and not taken_back:
+        return None
     return Hold(
         tool=next(iter(needs.values()), None) or guarded[0],
         missing=[k for k in needs if k not in filled],
