@@ -1296,7 +1296,9 @@ class Director:
             or hold.missing
             or self._owes_own_detail(state)
             or state.spoke_from_version < seen
-            or not self._said_yes(state, {t.tier for t in asked})
+            or not self._said_yes(
+                state, details, {t.tier for t in asked} == {"irreversible"}
+            )
         ):
             return []
         confirmed: list[Event] = [
@@ -1332,11 +1334,15 @@ class Director:
             for k, s in cp.slots.items()
         )
 
-    @staticmethod
-    def _said_yes(state: ConversationState, tiers: set[str | None]) -> bool:
-        """The caller's answer is a yes. It may say more when only irreversible
-        tools depend on it: those wait for the permission check as well."""
-        yes = opens_with_yes if tiers == {"irreversible"} else agrees
+    def _said_yes(self, state: ConversationState, keys: set[str], judged: bool) -> bool:
+        """The caller's answer is a yes. It may say more when the tools that wait
+        for it are ``judged`` by the permission check as well, unless a compensable
+        one, which is not, goes by one of these details (storage ``keys``) too."""
+        shared = any(
+            t.tier == "compensable" and (not t.requires or keys & set(t.requires))
+            for t in self._pb.tools
+        )
+        yes = opens_with_yes if judged and not shared else agrees
         return yes(_whole_answer(state))
 
     def _agreed_unasked(
@@ -1364,7 +1370,7 @@ class Director:
             and slot.status == "provisional"
             and self._pb.read_back(key, cp)
             and state.spoke_from_version >= max(heard, slot.version)
-            and self._said_yes(state, {"irreversible"})
+            and self._said_yes(state, {_ekey(cp.entity, key)}, judged=True)
             and self._line_can_ask(key, cp, state)
         ]
 
@@ -1422,10 +1428,10 @@ class Director:
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
                 continue
-            tier = {"irreversible"} if self._pb.read_back(key, cp) else set()
+            stored, judged = _ekey(cp.entity, key), self._pb.read_back(key, cp)
             asked = (
                 nothing_missing
-                and self._said_yes(state, tier)
+                and self._said_yes(state, {stored}, judged)
                 and state.spoke_from_version
                 >= max(state.steering_version, existing.version)
                 and self._line_can_ask(key, cp, state)

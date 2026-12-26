@@ -355,6 +355,28 @@ async def test_a_longer_yes_settles_the_date_of_an_irreversible_tool(
     assert http.sent == sent
 
 
+HOLD = """
+  - id: hold_slot
+    method: POST
+    url: "https://api.test/hold"
+    tier: compensable
+"""
+
+
+@pytest.mark.parametrize("requires", ["", "    requires: [date]\n"])
+async def test_a_detail_that_a_compensable_tool_needs_too_takes_a_plain_yes(
+    requires: str,
+) -> None:
+    """That tool runs without the permission check."""
+    yaml = _swap(YAML, "pipelines:\n", f"{HOLD[1:]}{requires}pipelines:\n")
+    rt, http, _ = await _asked(YES, yaml=yaml)
+    await rt.on_user_text("yes, that's right, the 5th please")
+    assert http.sent == [] and _status(rt, "date") == "provisional"
+    _speak(rt, ASK)
+    await rt.on_user_text("yes")
+    assert http.sent == ["book"]
+
+
 @pytest.mark.parametrize(
     "tier, line, said, step",
     [
