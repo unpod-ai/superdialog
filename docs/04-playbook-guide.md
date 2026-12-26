@@ -868,7 +868,8 @@ is that the forced target is list order, not the step's own `then:`
 routing. Only the journey's last checkpoint is exempt, having no
 successor; if a `resume: true` interrupt led there, the call returns to the
 interrupted step instead, with rule `resume`. A step whose `irreversible` tool
-was not sent, or failed, ends the call instead. Declare `on_failure` wherever the successor is the wrong place to land.
+was not sent, or failed, ends the call instead; one whose `irreversible` tool
+went through never takes `on_failure` for a spent budget. Declare `on_failure` wherever the successor is the wrong place to land.
 
 ### Reversibility: tool tiers, rewind, compensation
 
@@ -932,7 +933,8 @@ one more model call on the turn that books.
 - After two refusals the step takes `on_failure`; on a `resume: true` detour the
   call goes back to the step it left instead. Questions, corrections and
   "hold on" do not count; give the step a `turn_budget` to limit those.
-- "Yes, book it, bye!" books first. A plain goodbye ends the call as usual.
+- "Yes, book it, bye!" books first. A plain goodbye ends the call as usual, and
+  "book it, but never call me again" takes the opt-out interrupt.
 - If a step runs several `irreversible` tools, one go-ahead covers them all, and
   the Talker is told to name each. A tool its `when` skips is left out.
 - A webhook, a silence or a supervisor cannot ask: they need a go-ahead given

@@ -8,6 +8,7 @@ import pytest
 
 from superdialog.playbook.agent import PlaybookAgent
 from superdialog.playbook.events import (
+    AdvanceEvent,
     EventLog,
     ExternalEvent,
     PermissionEvent,
@@ -725,6 +726,68 @@ async def test_a_date_changed_while_it_is_sent_is_not_reported_as_unbooked() -> 
     said = " ".join(m.text for m in rt.state.transcript if m.role == "assistant")
     assert "couldn't confirm" in said and "Nothing has been booked" not in said
     assert "result unknown" in rt.state.slot_value("error_context")
+
+
+@pytest.mark.parametrize(
+    "line, outcome, sent",
+    [
+        ("yes, book it, but never call me again", "opted_out", []),
+        ("yes, book it, bye", "booked", ["book"]),
+    ],
+)
+async def test_an_opt_out_that_mentions_goodbyes_is_not_dropped(
+    line: str, outcome: str, sent: list[str]
+) -> None:
+    removed = "      - {id: removed, terminal: true, outcome: opted_out}\n"
+    interrupts = (
+        "interrupts:\n"
+        "  - {id: goodbye, when: 'says goodbye', to: b.close}\n"
+        "  - {id: opt_out, when: 'no more calls, not just a goodbye', to: b.removed}\n"
+    )
+    yaml = _swap(YAML, "tools:\n", removed + interrupts + "tools:\n")
+    verdict = {
+        **_said(),
+        "interrupt": "goodbye" if sent else "opt_out",
+        "goodbye": True,  # what the check on a call-ending interrupt answers
+        "match": True,
+    }
+    rt, http, _ = await _asked(
+        ASIDE, YES, yaml=yaml, verdicts=[verdict] * 3, date="confirmed"
+    )
+    await rt.on_user_text(line)
+    assert rt.state.outcome == outcome and http.sent == sent
+
+
+async def test_a_spent_budget_does_not_deny_the_booking() -> None:
+    route = '{when: "pipeline.ok", judge: expr, to: b.close}'
+    yaml = _swap(YAML, route, '{when: "is done", judge: llm, to: b.close}')
+    yaml = _swap(yaml, "gate: hard\n", "gate: hard\n        turn_budget: 1\n")
+    rt, http, _ = await _asked(YES, yaml=yaml, date="confirmed")
+    for line in ("yes", "is there parking?", "and a shower?", "and towels?"):
+        await rt.on_user_text(line)
+    visited = [e.to_checkpoint for e in rt.log.events if isinstance(e, AdvanceEvent)]
+    assert http.sent == ["book"] and "b.unbooked" not in visited
+    assert rt.state.outcome == "booked"
+
+
+async def test_a_spent_budget_waits_for_the_request_on_its_way() -> None:
+    class Slow(Http):
+        async def __call__(self, **request):
+            await anyio.sleep(0.03)
+            return await super().__call__(**request)
+
+    yaml = _swap(YAML, "gate: hard\n", "gate: hard\n        turn_budget: 1\n")
+    http = Slow()
+    asides = [ASIDE] * 3  # on entry, then once per line
+    rt, _, _ = await _asked(*asides, YES, yaml=yaml, http=http, date="confirmed")
+    for line in ("hello?", "one moment"):
+        await rt.on_user_text(line)
+        _speak(rt, ASK)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rt.on_user_text, "yes")
+        await anyio.sleep(0.01)
+        tg.start_soon(rt.on_user_text, "hello, are you there?")
+    assert http.sent == ["book"] and rt.state.outcome == "booked"
 
 
 # -- load-time checks --------------------------------------------------------

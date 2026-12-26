@@ -17,9 +17,11 @@ from pydantic import BaseModel, Field
 from ._canon import canonical_json
 from .decider import TypedDecider
 from .director import (
+    _OPT_OUT_RE,
     AnchorMode,
     CompletesLLM,
     Director,
+    _last_user_text,
     _strip_fences,
     _whole_answer,
     _with_slot_writes,
@@ -1092,10 +1094,13 @@ class PlaybookRuntime:
         the question: a detail is still open after ``events``, or they leave the
         step for more than a plain "yes". A goodbye may follow a "book it"."""
         move = next((e for e in events if isinstance(e, AdvanceEvent)), None)
-        goodbyes = {f"interrupt:{i.id}" for i in self._pb.interrupts if i.is_goodbye}
         if move is not None and move.rule.startswith("interrupt:"):
-            if move.rule not in goodbyes:
+            bye = self._director._goodbye_interrupt()
+            if bye is None or move.rule != f"interrupt:{bye.id}":
                 return None
+            said = _last_user_text(self.state)
+            if "bye" not in bye.id.lower() and _OPT_OUT_RE.search(said):
+                return None  # "book it, and never call me again" is more than bye
         elif move is not None and not agrees(_whole_answer(self.state)):
             return None
         after = _with_slot_writes(self._pb, self.state, events)
@@ -1771,6 +1776,8 @@ class PlaybookRuntime:
         cp = self._pb.checkpoint(cp_ref)
         if not cp.turn_budget or state.user_turns_in_checkpoint <= cp.turn_budget:
             return
+        if self._sending():
+            return  # its result decides where the call goes
         self.log.append(SteeringNoteEvent(text=_WRAP_UP_NOTE, kind="steer"))
         if state.user_turns_in_checkpoint <= cp.turn_budget + _TURN_BUDGET_GRACE:
             return
@@ -1782,15 +1789,22 @@ class PlaybookRuntime:
         # The next step in order is often the success one ("you're booked").
         undone = undone_tools(self._pb, state)
         in_order = None if undone else self._pb.next_checkpoint_id(cp_ref)
-        target = cp.on_failure or in_order
-        rule = "policy:turn_budget" if cp.on_failure else "policy:turn_budget_forced"
+        on_failure = cp.on_failure
+        if not undone and any(
+            t.tier == "irreversible" and went_through(t, state)
+            for t in self._pb.step_tools(cp)
+        ):  # it did its job: the failure step would deny that
+            on_failure = None
+            in_order = None if in_order == cp.on_failure else in_order
+        target = on_failure or in_order
+        rule = "policy:turn_budget" if on_failure else "policy:turn_budget_forced"
         if target is None and state.entered_via_resume and state.resume_stack:
             target, rule = state.resume_stack[-1], "resume"  # a detour that camps
         if target is None:
             if undone and not self._sending():
                 self._finish(cp, pass_through)
             return
-        if cp.on_failure is None:
+        if on_failure is None:
             self.log.append(
                 DegradedEvent(
                     component="runtime",
