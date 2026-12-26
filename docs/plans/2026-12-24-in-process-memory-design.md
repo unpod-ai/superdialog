@@ -2,7 +2,8 @@
 
 *   **Status:** Draft. The speed test (#21), the prompt agent hook (#22) and the memory
     files (#23) are in their own draft pull requests. Search during calls (#24) is merged
-    into #23. It missed two goals on servers, and the fixes are being tested
+    into #23. The fixes for late audio (#28) meet the goal on AMD and ARM servers, and
+    have not run on Intel yet
 *   **Date:** 2026-12-24, updated 2026-12-26 for search during calls as it was built
 
 --------------------------------------------------------------------------------
@@ -136,7 +137,22 @@ five of them a short reply:
     So Intel missed the goal in one of three runs. Audio met its goal with ordinary
     lookups, but missed it on Intel, AMD and the Neoverse-N2 while documents were being
     indexed (up to 8 ms later than idle), and on AMD when the files had left RAM (7 ms).
-    Fixes for both are written and pass on a laptop. Servers have not tested them yet.
+    Later runs of the same code on Intel took 44 to 49 ms and were 6 to 7 ms late.
+
+    With the fixes (#28), audio meets the goal on AMD and ARM. The table has the
+    milliseconds that audio is later than idle, before and after, on the same types of
+    processor:
+
+    | | AMD EPYC 7763 | ARM Neoverse-N2 |
+    |---|---|---|
+    | While documents are indexed | **7.5, 5.8, 6.9** → 3.5, 2.7, 4.3 | **5.6**, 4.6, **5.2** → 2.1, 3.2, 2.5 |
+    | First lookups after the files left RAM | **35, 49, 33** → 3.3, 1.7, 1.0 | 4.5, 2.4, 2.1 → 1.0, 2.3, 1.4 |
+
+    One of these AMD runs missed the goal in another case, with 10 memories open (5.7 ms).
+    Three runs on an AMD EPYC 9V74 met every audio goal. Intel has not run the fixes yet.
+*   **Indexing under load.** Lookups go before indexing. On a laptop, indexing ran at half
+    speed when lookups took 72% of the threads' time with 2 threads, or 82% with 4. It
+    stopped only at 99%, when lookups were overloaded too. Servers have not been measured.
 *   **Speed on ARM servers.** The author decided on 25 December 2026 that the 50 ms goal
     covers Intel servers only. ARM servers work and keep the audio goal, but a host on ARM
     should expect the times above, or plan for fewer calls on each server. Only one Intel
@@ -828,7 +844,7 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 |---|---|---|---|---|---|
 | 0. Prove it | Run the speed test in a container on server hardware, first without word search and then with it. Test the languages on public questions | 2 | Nothing | The speed goal on Intel and the audio goal are met with word search, before step 2 starts | Done. Draft pull request #21 |
 | 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes | Done. Draft pull request #23 |
-| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 2 to 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Merged into #23 with #24. The speed test missed two goals, see below. The fixes are being tested |
+| 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 2 to 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Merged into #23 with #24. The speed test missed two goals, see below. The fixes (#28) meet the audio goal on AMD and ARM, and have not run on Intel yet |
 | 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass | Done. Draft pull request #22 |
 | 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Not started |
 | 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded | Not started |
@@ -1139,7 +1155,8 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 *   **Proposed Changes**:
     *   **Shared folders:** a process-wide table keyed by the folder's real path, content ID
         and the inode numbers of its two data files, with a count of users. So new calls read
-        a file that was repaired at the same path. Not by content ID alone: only a zip is compared with its
+        a file that was repaired at the same path. If the folder is replaced while it is
+        opened, it is opened again, up to 3 times. Not by content ID alone: only a zip is compared with its
         checksums, and a damaged folder that a host passes must not reach other calls. Links
         are followed once, on opening, so a link that is moved to a new version is for new
         calls only. `close()` can be called twice safely. When the last user closes, lookups
