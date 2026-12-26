@@ -1391,7 +1391,8 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         in either script to a rough sound. Both are under "Word rules, as tested". The code
         differs in four small ways: `।` is just removed, letter names become small letters,
         `बीवी`, `बीबी` and `सीटी` are words and not letter names, and a final `ः` after a vowel
-        sign is taken for a colon.
+        sign is taken for a colon. Only the first 100
+        characters of a word count for its sound.
     *   **Script:** the one that most of a text's letters are in. A script with under 1% of
         the texts joins the largest one.
     *   **Tables:** one table of words for each script, and one of sounds for Latin and Hindi
