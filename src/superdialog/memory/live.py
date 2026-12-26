@@ -10,6 +10,7 @@ import asyncio
 import atexit
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -21,7 +22,7 @@ from itertools import islice, pairwise
 from pathlib import Path
 from queue import SimpleQueue
 from typing import Any, Literal
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, finalize
 
 import faiss
 import numpy as np
@@ -139,6 +140,11 @@ class _SharedFolder:
     key: _Key
     users: int = 0
 
+    def __post_init__(self) -> None:
+        # One for all threads: opening it for each lookup made them wait for each other.
+        self._db, self._reading = self.folder.connect(), threading.Lock()
+        finalize(self, self._db.close).atexit = False
+
     def search(self, vector: np.ndarray, text: str) -> list[Passage]:
         """The best passages for ``vector`` and the words of ``text``."""
         index = self.folder.index
@@ -164,8 +170,9 @@ class _SharedFolder:
             "SELECT id, text, title, source FROM passages "
             f"WHERE id IN ({','.join('?' * len(ids))})"
         )
-        with closing(self.folder.connect()) as db:  # takes less than 0.1 ms
-            return {number: row for number, *row in db.execute(query, ids)}
+        with self._reading:
+            rows = self._db.execute(query, ids).fetchall()
+        return {number: row for number, *row in rows}
 
 
 def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
@@ -336,6 +343,10 @@ class _Process:
 
     def _index(self) -> None:
         """Index the documents of all calls, one passage of each call in turn."""
+        if sys.platform == "linux":  # where a thread has a priority of its own
+            # Or this one makes audio late when lookups keep every processor busy.
+            with suppress(OSError):
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
         while (documents := self._not_indexed.get()) and not self.stopped:
             if documents.index_next():
                 self._not_indexed.put(documents)

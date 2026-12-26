@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -316,6 +317,45 @@ async def test_a_folder_that_was_repaired_is_for_new_calls(
         assert texts(await memory.search("the pool is open"))[0] == POOL.text
         memory.close()
     await until(lambda: users() == [])
+
+
+async def test_a_call_goes_on_when_its_folder_is_deleted(
+    acme: Path, embedder: FakeEmbedder
+) -> None:
+    memory = await Memory.open(acme, embedder=embedder)
+    shutil.rmtree(unpack(acme))
+    assert texts(await memory.search("the pool is open"))[0] == POOL.text
+
+
+async def test_the_passages_are_closed_after_the_last_call(
+    acme: Path, embedder: FakeEmbedder
+) -> None:
+    one, other = [await Memory.open(acme, embedder=embedder) for _ in range(2)]
+    db = one._shared._db
+    assert other._shared._db is db, "one open file for all calls"
+    one.close()
+    assert texts(await other.search("the pool is open"))[0] == POOL.text
+    other.close()
+
+    def is_closed() -> bool:
+        try:
+            db.execute("SELECT 1")
+        except sqlite3.ProgrammingError:
+            return True
+        return False
+
+    await until(is_closed)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only there it is per thread")
+async def test_indexing_gives_way_to_lookups(embedder: FakeEmbedder) -> None:
+    memory = await Memory.open(documents=[POOL], embedder=embedder)
+    await until(lambda: memory._documents.indexed == 1)
+    *lookups, indexing = [
+        os.getpriority(os.PRIO_PROCESS, thread.native_id)
+        for thread in process()._threads
+    ]
+    assert indexing > max(lookups) == os.getpriority(os.PRIO_PROCESS, 0)
 
 
 async def test_a_folder_that_was_changed_does_not_reach_other_calls(
