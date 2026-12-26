@@ -1,6 +1,6 @@
 """SuperDialog -- standalone dialog state machine framework."""
 
-__version__ = "0.4.3"
+__version__ = "0.5.0"
 
 from .agent import Agent, TurnResult
 from .agents import ROUND_BREAK, LLMAgent, PromptAgent, PromptHooks
