@@ -473,6 +473,9 @@ class ConversationState(BaseModel):
                 s.checkpoint_entered_version = e.version
                 s.visit = {}
                 s.entered_rule = e.rule
+                if s.permission_refused and s.user_turns_in_checkpoint:
+                    # They said no: no later step acts on what was agreed before.
+                    s.agree(AgreementEvent(given=False, version=e.version))
                 s.permission, s.permission_refused, s.refusals = None, False, 0
                 s.user_turns_in_checkpoint = 0
                 s.silence_count = 0

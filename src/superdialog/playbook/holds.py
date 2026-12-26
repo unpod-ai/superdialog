@@ -199,7 +199,7 @@ def _pipeline_failed(state: ConversationState) -> bool:
     )
 
 
-def _went_through(tool: ToolSpec, state: ConversationState) -> bool:
+def went_through(tool: ToolSpec, state: ConversationState) -> bool:
     """``tool`` was done with the current details, perhaps by another run."""
     details = details_of(tool, state)
     sent = state.sent.get(sent_key(tool.id, details)) if details is not None else None
@@ -222,7 +222,7 @@ def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
             else _pipeline_failed(state)
             and (t.id not in state.tools_called or t.id in state.failed_tools)
         )
-        and not _went_through(t, state)
+        and not went_through(t, state)
     ]
 
 
@@ -232,7 +232,7 @@ def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     unsent = [
         t
         for t in unsent_tools(pb, state)
-        if t.tier == "irreversible" and not _went_through(t, state)
+        if t.tier == "irreversible" and not went_through(t, state)
     ]
     return unsent + failed_tools(pb, state)
 
