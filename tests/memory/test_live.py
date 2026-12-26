@@ -320,6 +320,21 @@ async def test_a_folder_that_was_repaired_is_for_new_calls(
     await until(lambda: users() == [])
 
 
+async def test_new_calls_read_passages_that_were_repaired(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path
+) -> None:
+    folder = tmp_path / "of_the_host"
+    shutil.copytree(unpack(acme), folder)
+    passages, repaired = folder / "passages.db", tmp_path / "repaired"
+    repaired.write_bytes(passages.read_bytes())
+    passages.write_bytes(passages.read_bytes().replace(b"9 am", b"9 XX"))
+    old = await Memory.open(folder, embedder=embedder)
+    repaired.replace(passages)  # as a tool does that copies only what differs
+    new = await Memory.open(folder, embedder=embedder)
+    assert "9 XX" in texts(await old.search("the pool is open"))[0]
+    assert texts(await new.search("the pool is open"))[0] == POOL.text
+
+
 async def test_a_call_goes_on_when_its_folder_is_deleted(
     acme: Path, embedder: FakeEmbedder
 ) -> None:
@@ -1201,7 +1216,9 @@ def fork_after_opening(zip_path: str, cache_dir: str) -> None:
     of_the_parent = asyncio.run(ask())
     live_module._process_lock.acquire()
     live_module.words._making.acquire()
+    process()._work.mutex.acquire()
     if child := os.fork():
+        process()._work.mutex.release()  # its own end needs it
         sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
     signal.alarm(30)  # or it would stay for ever if it hangs
     asyncio.run(ask())

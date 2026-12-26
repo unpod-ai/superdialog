@@ -22,6 +22,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -59,7 +60,7 @@ def load(language: str) -> tuple[list[str], list[tuple[str, str]]]:
             with urlopen(TEXTS_URL + name, timeout=60) as response:
                 raw = response.read()
             break
-        except OSError:
+        except (OSError, HTTPException):
             if wait is None:
                 raise
             time.sleep(wait)

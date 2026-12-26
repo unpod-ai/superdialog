@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -64,9 +65,13 @@ def test_a_worse_memory_from_elsewhere_fails(
     assert script.compare(elsewhere, here), "a better one is not a problem"
 
 
+BUSY = HTTPError("url", 503, "busy", None, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("error", [BUSY, IncompleteRead(b"cut short")])
 @pytest.mark.parametrize("failures", [0, 3, 4])
-def test_a_busy_server_is_asked_again(
-    failures: int, monkeypatch: pytest.MonkeyPatch
+def test_a_download_that_fails_is_tried_again(
+    failures: int, error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     part = {"context": "The pool opens at 7.", "qas": [{"question": "When?"}]}
     raw = json.dumps({"data": [{"paragraphs": [part]}]}).encode()
@@ -74,7 +79,7 @@ def test_a_busy_server_is_asked_again(
 
     def urlopen(url: str, timeout: float) -> io.BytesIO:
         if len(waits) < failures:
-            raise HTTPError(url, 503, "busy", None, None)  # type: ignore[arg-type]
+            raise error
         return io.BytesIO(raw)
 
     script = load_script()
@@ -82,7 +87,7 @@ def test_a_busy_server_is_asked_again(
     monkeypatch.setattr(script.time, "sleep", waits.append)
     monkeypatch.setitem(script.TEXTS, "English", ("x", hashlib.sha256(raw).hexdigest()))
     if failures == 4:
-        with pytest.raises(HTTPError):
+        with pytest.raises(type(error)):
             script.load("English")
     else:
         assert script.load("English") == (["The pool opens at 7."], [("When?", "0")])

@@ -32,6 +32,7 @@ from .embed import Embedder, default_embedder
 from .errors import TooManyDocuments
 from .folder import (
     _INDEX,
+    _PASSAGES,
     Document,
     OpenFolder,
     PassageRow,
@@ -120,11 +121,11 @@ def _joint_scores(
     return cosines + _WORD_WEIGHT * word_scores.sum(axis=0)
 
 
-#: What calls must have in common to share a folder: its path, content ID and the number
-#: of its index file. The content ID is not enough: only a zip was compared with its
-#: checksums, and a damaged folder that a host passes must not reach other calls. One that
-#: was repaired at the same path has another index file.
-_Key = tuple[Path, str, int]
+#: What calls must have in common to share a folder: its path, its content ID and the
+#: numbers of its index and passages files. The content ID is not enough: only a zip was
+#: compared with its checksums, and a damaged folder that a host passes must not reach
+#: other calls. A file that was repaired at the same path has another number.
+_Key = tuple[Path, str, int, int]
 
 
 @dataclass(eq=False)
@@ -407,8 +408,10 @@ class _Process:
             folder = open_folder(path if path.is_dir() else unpack(path), embedder)
             cache = cache_folder()
             tables = words.open_tables(folder, cache)
-            file = (folder.path / _INDEX).stat().st_ino
-            key = folder.path, folder.manifest.content_id, file
+            index, passages = (
+                (folder.path / name).stat().st_ino for name in (_INDEX, _PASSAGES)
+            )
+            key = folder.path, folder.manifest.content_id, index, passages
             with self.lock:
                 if shared := self.folders.get(key):
                     shared.users += 1
@@ -436,6 +439,7 @@ def _start_anew() -> None:
     _process_lock, words._making = threading.Lock(), threading.Lock()
     if _process is not None:
         _process.stopped = True
+        _process._work = PriorityQueue()  # it has a lock too
         _process = None
 
 
@@ -452,14 +456,18 @@ def configure(
 ) -> None:
     """Set how memory works in this process, before the first ``Memory.open``.
 
-    ``threads`` is how many lookups run at once. A call's own documents are indexed on
-    one of them while no lookup waits, about 50 ms at a time. ``cache_dir`` holds unpacked memories
-    and word tables, ``~/.cache/superdialog/memory`` by default, and ``model_dir`` the
-    embedding model, ``~/.cache/superdialog/models`` by default. A memory whose files
-    are longer than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
-    ``unpack``, ``verify`` and ``fetch_model`` use these settings too. ``on_lookup`` gets a report
-    of every lookup. It is called on the event loop, so it must be quick. Raises
-    ``RuntimeError`` after the first ``Memory.open``.
+    ``threads`` is how many lookups run at once. While no lookup waits, one of the
+    threads indexes the documents that calls bring, one passage at a time. That takes
+    the default model about 50 ms, and with one thread, lookups of all calls wait for it.
+
+    ``cache_dir`` holds unpacked memories and word tables, and is
+    ``~/.cache/superdialog/memory`` by default. ``model_dir`` holds the embedding model,
+    and is ``~/.cache/superdialog/models`` by default. A memory whose files are longer
+    than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
+    ``unpack``, ``verify`` and ``fetch_model`` use these settings too.
+
+    ``on_lookup`` gets a report of every lookup. It is called on the event loop, so it
+    must be quick. Raises ``RuntimeError`` after the first ``Memory.open``.
     """
     if threads < 1:
         raise ValueError("threads must be at least 1")
@@ -518,6 +526,8 @@ class Memory:
         ``documents`` are for this call only, 500 passages at most with any repeats, or
         ``TooManyDocuments`` is raised. They are indexed after this returns, and results
         are incomplete until then. ``embedder`` is the default model unless it is given.
+        One that you give needs a time limit of its own: while it works on a passage, it
+        keeps a thread from the lookups of all calls.
         Raises ``ValueError`` for a document without text, and without any of the two.
 
         The first call that uses the default model loads it. That can stop the whole
