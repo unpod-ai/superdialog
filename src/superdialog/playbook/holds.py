@@ -32,7 +32,7 @@ _YES = (
 )
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
-    r"it is(?! (?:right|correct))|and(?=[\s,]+\w)|"
+    r"it is(?! (?:right|correct))|and(?=[\s,]+(?!u+m|u+h)\w)|"
     r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam"
 )
 _GAP = r"(?:[\s,.!:।-]+|$)"
@@ -50,10 +50,12 @@ class Hold:
     missing: list[str]  # storage keys without a value
     unconfirmed: list[str]  # storage keys the caller has not agreed to
     askable: bool  # the caller can settle all of it on this step
+    taken_back: bool = False  # they had agreed: ask again, even if strict
 
     @property
     def needs(self) -> str:
-        return needs_text(self.missing, self.unconfirmed)
+        needs = needs_text(self.missing, self.unconfirmed)
+        return needs or "still need the caller's yes"
 
     @property
     def note(self) -> str:
@@ -94,8 +96,23 @@ def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
     return "; ".join(parts)
 
 
+def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
+    """The caller took their agreement back: no step runs a tool with ``requires``
+    before the next yes. A goodbye step cannot ask, so what was said before it
+    does not count there."""
+    since = state.checkpoint_entered_version if caller_left(pb, state) else 0
+    return state.taken_back > since and tool.id not in state.agreed_tools
+
+
+def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    """``tool.requires`` keys that keep a step from running it."""
+    if awaits_yes(pb, tool, state):
+        return list(tool.requires)
+    return unmet_requires(pb, tool, state)
+
+
 def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
-    """``tool.requires`` keys not settled enough for it to run."""
+    """``tool.requires`` keys whose value is missing or not confirmed."""
     unmet = []
     for key in tool.requires:
         slot = state.slots.get(key)
@@ -135,6 +152,18 @@ def tool_waits(pb: Playbook, state: ConversationState) -> bool:
     return any(t.tier not in (None, "reversible") for t in _to_run(pb, state))
 
 
+def script_untrue(pb: Playbook, state: ConversationState) -> bool:
+    """The step's scripted line announces something that has not happened."""
+    if state.checkpoint_id is None:
+        return False
+    run = state.tool_results.get("pipeline")
+    failed = (
+        run is not None and run.version > state.checkpoint_entered_version
+    ) and not run.ok
+    tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
+    return bool(unsent_tools(pb, state)) or (failed and any(t.requires for t in tools))
+
+
 def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     """Why the current step waits, or None.
 
@@ -144,23 +173,30 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     if state.checkpoint_id is None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
+    guarded = unsent_tools(pb, state)
+    taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
     for tool in _to_run(pb, state):
-        for key in unmet_requires(pb, tool, state):
+        for key in unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
-    if not needs:
+    if not needs and not taken_back:
         return None
     filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
     return Hold(
-        tool=next(iter(needs.values())),
+        tool=next(iter(needs.values()), None) or guarded[0],
         missing=[k for k in needs if k not in filled],
         unconfirmed=filled,
         askable=not caller_left(pb, state)
-        and all(_askable(pb, cp, k, k in filled) for k in needs),
+        and all(
+            # "Shall I still?" can be asked about a looked-up id too.
+            taken_back and k in filled or _askable(pb, cp, k, k in filled)
+            for k in needs
+        ),
+        taken_back=taken_back,
     )
 
 

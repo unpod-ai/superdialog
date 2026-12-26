@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
-from typing import Literal
+from typing import ContextManager, Literal
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -19,11 +19,12 @@ from .director import (
     AnchorMode,
     CompletesLLM,
     Director,
-    _last_user_text,
     _strip_fences,
+    _whole_answer,
 )
 from .events import (
     AdvanceEvent,
+    AgreementEvent,
     DegradedEvent,
     EnvWriteEvent,
     Event,
@@ -43,15 +44,18 @@ from .holds import (
     DENY_PREFIX,
     Hold,
     agrees,
+    awaits_yes,
     caller_left,
     deny_text,
     find_hold,
     needs_text,
     not_done_text,
+    script_untrue,
     unmet_requires,
     unsent_tools,
+    unsettled,
 )
-from .models import Checkpoint, Playbook, ToolSpec
+from .models import Checkpoint, Playbook, RetrySpec, ToolSpec
 from .pipeline import PipelineRunner
 from .render import render_template
 from .state import ConversationState, _ekey, _superseded_versions
@@ -60,6 +64,7 @@ from .toolexec import HttpFn, PythonToolFn, ToolExecutor, skips
 _log = logging.getLogger(__name__)
 
 _WRAP_UP_NOTE = "wrap this step up; offer the essentials and move on"
+_JUDGE_WAIT_S = 3.0  # longest a webhook's guarded tool waits for a verdict
 _TURN_BUDGET_GRACE = 2  # extra turns past budget before on_failure routing
 
 #: Prefix of the compensation-confirmation steer; its presence in the live
@@ -71,6 +76,7 @@ _RISKY = ("compensable", "irreversible")
 _CUT = "%s: cut short, not repeatable"
 #: Deny reason when the step changed during the classifier call.
 _MOVED_ON = "the call has moved on"
+_BEING_SENT = "it is already being sent"
 
 
 class ExternalResult(BaseModel):
@@ -127,6 +133,14 @@ class PlaybookRuntime:
         # Tools being checked or sent, by the entry of the step they run for
         # (None: a webhook handler's).
         self._in_flight: list[tuple[int | None, tuple[str, ...]]] = []
+        #: Details some tool lists in ``requires``; empty: nothing is held back.
+        self.guarded = {k for t in playbook.tools for k in t.requires}
+        # Caller lines still to be judged, by version; set when that is over.
+        self._judging: dict[int, anyio.Event] = {}
+        # Those among them that are no plain yes and took nothing back so far.
+        self._doubts: set[int] = set()
+        self._told: dict[str, int] = {}  # detail: last line that gave it
+        self._moves = 0  # runs that are taking the call somewhere
         self._landed: anyio.Event | None = None  # set when one of them is done
         self._listening: list[list[str]] = []  # caller turns waiting for that
 
@@ -169,12 +183,18 @@ class PlaybookRuntime:
         return pass_through
 
     async def on_user_text(
-        self, text: str, *, record: bool = True, language: str | None = None
+        self,
+        text: str,
+        *,
+        record: bool = True,
+        language: str | None = None,
+        line: int | None = None,
     ) -> list[str]:
         """Process one user utterance: Director verdict, policies, quiescence.
 
         Returning implies the runtime is quiescent: all hops and policies have
-        resolved (Task 11's barrier relies on this as API).
+        resolved (Task 11's barrier relies on this as API). Except in a playbook
+        with ``requires`` when a newer line came meanwhile: that call resolves them.
 
         ``record`` defaults to True so the utterance is appended to the log.
         The streaming agent appends it itself BEFORE snapshotting the Talker's
@@ -186,20 +206,49 @@ class PlaybookRuntime:
         stamped on the recorded utterance and folds into the sticky
         ``state.language``. When ``record=False`` the append is skipped, so
         ``language`` is dropped here (the streaming agent carries language on
-        its own append — see ``PlaybookAgent._stream_turn``).
+        its own append — see ``PlaybookAgent._stream_turn``). ``line`` is then
+        what ``hear`` returned: a newer line may be logged by now.
         """
         if record:
             self.log.append(UtteranceEvent(role="user", text=text, language=language))
-        hold = find_hold(self._pb, self.state)
-        held = hold is not None and hold.askable
-        judged = self.state
+        if line is None:
+            line = self.hear()
         pass_through: list[str] = []
         with self._listen() as heard:
-            decision = await self._director.evaluate(judged)
+            try:
+                hold = find_hold(self._pb, self.state)
+                held = hold is not None and hold.askable
+                judged = self.state
+                decision = await self._director.evaluate(judged)
+            finally:
+                self._judging.pop(line, anyio.Event()).set()
+                self._doubts.discard(line)
+        guarded = self.guarded
+        writes = [e for e in decision.events if isinstance(e, SlotWriteEvent)]
+        told = {_ekey(e.entity, e.key): e for e in writes}
+        if guarded and self.spoke_since(line):
+            # The caller went on: the verdict on their last line decides where
+            # the call goes. What they gave or corrected here must not get lost,
+            # but what the rule not taken would ``set`` does not count.
+            for key in self._set_by_rule(judged, decision.events):
+                told.pop(key, None)
+            self._fill_from_older_line(line, told, judged)
+            return heard
+        self._told.update(dict.fromkeys([*told, *decision.repeated], line))
         if self.state.ended and not judged.ended:
             # A webhook finished the call meanwhile. Say what it said: a verdict
             # on the step before could contradict it ("nothing was booked").
             return heard
+        if self._waits_for_own(judged, told) and not agrees(_whole_answer(judged)):
+            # No answer to what the step still asks for: it may be a "no".
+            self.log.append(AgreementEvent(given=False))
+        overruled = self.state.taken_back > judged.version or any(
+            self.state.slot_value(k) != judged.slot_value(k) for k in guarded
+        )
+        if overruled:
+            # The "yes" was to what they had heard, not to what is new since.
+            kept = [e for e in decision.events if not isinstance(e, AgreementEvent)]
+            decision = decision.model_copy(update={"events": kept})
         if decision.degraded:
             # Loud by design: a silently-degraded Director re-speaks the current
             # checkpoint every turn (greeting loop) with zero console evidence.
@@ -216,6 +265,16 @@ class PlaybookRuntime:
         advance = next(
             (e for e in decision.events if isinstance(e, AdvanceEvent)), None
         )
+        if (
+            advance is not None
+            and self._runs_guarded(advance.to_checkpoint)
+            and self._left(judged.checkpoint_entered_version)
+        ):
+            # A webhook moved the call meanwhile: this verdict was on another
+            # step and no longer leads into one that books.
+            moves = (AdvanceEvent, SteeringNoteEvent)
+            kept = [e for e in decision.events if not isinstance(e, moves)]
+            decision, advance = decision.model_copy(update={"events": kept}), None
         _adv = advance and (
             getattr(advance, "to", None)
             or getattr(advance, "target", None)
@@ -268,10 +327,12 @@ class PlaybookRuntime:
                 or _ekey(e.entity, e.key) not in stale
             ]
             answered = any(
-                isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in needed
+                isinstance(e, AgreementEvent)
+                or isinstance(e, SlotWriteEvent)
+                and _ekey(e.entity, e.key) in needed
                 for e in events
             )
-            if (answered or stale) and agrees(_last_user_text(state)):
+            if (answered or stale or overruled) and agrees(_whole_answer(judged)):
                 # A plain "yes" is to the tool, which runs next: the step's rules
                 # judge its result, not this turn's guess, and an older correction
                 # is no longer in flight. Any other move (a refusal) stands.
@@ -280,12 +341,7 @@ class PlaybookRuntime:
                 self._log_note("")
                 events = []
         # A "yes" re-writes the value it was said to: drop it when something
-        # newer settled the detail meanwhile, or the caller has spoken again
-        # (the tool's own check then waits).
-        spoke_again = any(
-            m.role == "user" and m.version > judged.version for m in state.transcript
-        )
-        guarded = {k for t in self._pb.tools for k in t.requires}
+        # newer changed the detail meanwhile.
         events = [
             e
             for e in events
@@ -293,7 +349,7 @@ class PlaybookRuntime:
             or (k := _ekey(e.entity, e.key)) not in guarded
             or (was := judged.slots.get(k)) is None
             or was.value != e.value
-            or (state.slots.get(k) == was and not spoke_again)
+            or state.slots.get(k) == was
         ]
         if (
             decision.exit_open
@@ -368,12 +424,14 @@ class PlaybookRuntime:
         if cp_id is None:
             return
         cp = self._pb.checkpoint(cp_id)
+        taken_back = self.guarded if self.state.taken_back else set()
         for e in self.log.events:
             if (
                 isinstance(e, SlotWriteEvent)
                 and e.version > last.spoke_from_version
                 and e.status == "confirmed"
                 and e.key in cp.slots
+                and _ekey(e.entity, e.key) not in taken_back
             ):
                 self.log.append(
                     SteeringNoteEvent(
@@ -546,7 +604,7 @@ class PlaybookRuntime:
             and not state.steering_note.startswith(DENY_PREFIX)
         ):
             return "a correction is in flight"
-        if unmet := unmet_requires(self._pb, spec, state):
+        if unmet := unsettled(self._pb, spec, state):
             return self._needs(unmet)
         required = [k for k, s in cp.slots.items() if s.required]
         if spec.tier == "irreversible":
@@ -567,9 +625,9 @@ class PlaybookRuntime:
                 if not allowed:
                     return "the caller has not clearly asked for this yet"
                 # A webhook or correction may have landed during that call.
-                if self._left(state.checkpoint_entered_version):
+                if spec.requires and self._left(state.checkpoint_entered_version):
                     return _MOVED_ON
-                if unmet := unmet_requires(self._pb, spec, self.state):
+                if unmet := unsettled(self._pb, spec, self.state):
                     return self._needs(unmet)
         elif not self._director._requires_met(required, cp, state):
             # same per-slot gate basis as advance gating (hard→confirmed)
@@ -581,6 +639,10 @@ class PlaybookRuntime:
             ]
             return f"missing or unconfirmed: {', '.join(missing or required)}"
         return None
+
+    def _why_not(self, tool: ToolSpec) -> str:
+        keys = unsettled(self._pb, tool, self.state)
+        return self._needs(keys) if keys else "refused"
 
     def _needs(self, keys: list[str]) -> str:
         slots = self.state.slots
@@ -637,31 +699,179 @@ class PlaybookRuntime:
                 self._landed = None
 
     @contextmanager
-    def _listen(self) -> Iterator[list[str]]:
+    def _listen(self, heard: list[str] | None = None) -> Iterator[list[str]]:
         """Collect what a webhook's run says: only a caller's turn can speak it."""
-        heard: list[str] = []
+        heard = [] if heard is None else heard
         self._listening.append(heard)
         try:
             yield heard
         finally:
             self._listening = [h for h in self._listening if h is not heard]
 
-    async def _until_landed(self) -> list[str]:
-        """Wait out the current step's request; what was said meanwhile."""
-        with self._listen() as heard:
-            while self._busy():
-                await self._next_landing()
-        return heard
+    async def _details_agreed(self, tools: list[ToolSpec]) -> None:
+        """Let a webhook wait for the "yes" being judged that settles its details:
+        refused, the event would be lost. Not when a step sends one of its
+        requests: that step acts on the "yes", and both would send it."""
+        effects = {t.id for t in tools if t.effective_tier != "reversible"}
+        if not any(t.requires for t in tools) or effects & self._pb.tools_in_steps():
+            return
+        with anyio.move_on_after(_JUDGE_WAIT_S):
+            while self._judging and any(
+                unmet_requires(self._pb, tool, self.state) for tool in tools
+            ):
+                await next(iter(self._judging.values())).wait()
+
+    async def _caller_heard(self, tool: ToolSpec) -> None:
+        """Let what the caller just said be judged before a webhook sends
+        ``tool``: refused, the event would be lost."""
+        if tool.requires:
+            with anyio.move_on_after(_JUDGE_WAIT_S):
+                while self._judging:
+                    await next(iter(self._judging.values())).wait()
+
+    def hear(self) -> int:
+        """Take note of the caller's last line, the moment it is logged. Returns
+        its version.
+
+        Said while a step runs, an earlier line is still being judged or a tool
+        was refused with its details agreed to (it is tried again this turn),
+        anything but a plain yes takes back what was agreed for tools not sent
+        yet. That needs no verdict, so nothing waits for one.
+        """
+        said = [m for m in self.state.transcript if m.role == "user"]
+        line = said[-1].version if said else 0
+        self._judging.setdefault(line, anyio.Event())
+        if said and not agrees(said[-1].text):
+            self._doubts.add(line)
+        if self._moves or self._refused() or len(self._judging) > 1:
+            self._take_back()
+        return line
+
+    def _refused(self) -> bool:
+        """The step's tool was refused with all details settled, its own too."""
+        return self._own_open(self.state) == set()
+
+    def _waits_for_own(self, judged: ConversationState, told: Iterable[str]) -> bool:
+        """The step's tool waits only for the step's own slots, and the line
+        judged on it gave none of them."""
+        own = self._own_open(judged)
+        return bool(own) and own.isdisjoint(told)
+
+    def _own_open(self, state: ConversationState) -> set[str] | None:
+        """The step's own required slots without a value, when they are all that
+        its guarded tools wait for; None when it has none or waits for more."""
+        if find_hold(self._pb, state) or not unsent_tools(self._pb, state):
+            return None
+        cp = self._pb.checkpoint(state.checkpoint_id or "")
+        own = {_ekey(cp.entity, k) for k, s in cp.slots.items() if s.required}
+        return {k for k in own if state.slot_value(k) is None}
+
+    def _take_back(self) -> None:
+        """Have the caller agree again before a step sends a guarded tool if they
+        said something without a verdict yet that is no plain yes. Once per line,
+        or a verdict that never comes would hold the tool back for ever."""
+        if not self._doubts:
+            return
+        self._doubts.clear()
+        state = self.state
+        # On the first line of the call nothing can have been agreed to, unless
+        # a detail is known or the step is about to send a guarded tool.
+        spoke = sum(m.role == "user" for m in state.transcript) > 1
+        at_stake = self._moves and spoke or unsent_tools(self._pb, state)
+        if self.guarded and (at_stake or self.guarded & state.slots.keys()):
+            self.log.append(AgreementEvent(given=False))
+
+    def spoke_since(self, line: int) -> bool:
+        """The caller said something after ``line``."""
+        return any(m.role == "user" and m.version > line for m in self.state.transcript)
+
+    def _fill_from_older_line(
+        self, line: int, told: dict[str, SlotWriteEvent], judged: ConversationState
+    ) -> None:
+        """Keep the details given in ``line``, unless a newer line gave them or
+        something else changed them since. One of a guarded tool that replaces a
+        value is asked about again: a newer "yes" was to the old value."""
+        for k, e in told.items():
+            was, now = judged.slots.get(k), self.state.slots.get(k)
+            if was is not None and was.value == e.value:
+                continue  # a "yes", or nothing new
+            if self._told.get(k, 0) > line:
+                continue
+            if (was and was.value) != (now and now.value):
+                continue
+            replaces = now is not None and now.value is not None
+            self._apply([e.model_copy(update={"correction": replaces})])
+            if k in self.guarded and replaces:
+                self.log.append(AgreementEvent(given=False))
+            self._told[k] = line
+
+    @contextmanager
+    def _moving(self) -> Iterator[None]:
+        """What the caller says from here on may come too late for a verdict."""
+        self._moves += 1
+        try:
+            yield
+        finally:
+            self._moves -= 1
+
+    def _set_by_rule(self, judged: ConversationState, events: list[Event]) -> set[str]:
+        """Details that the rule taken in ``events`` sets."""
+        taken = {e.rule for e in events if isinstance(e, AdvanceEvent)}
+        if not taken or judged.checkpoint_id is None:
+            return set()
+        cp = self._pb.checkpoint(judged.checkpoint_id)
+        rules = [rule for rule in cp.advance_when if rule.rule_id in taken]
+        return {_ekey(cp.entity, key) for rule in rules for key in rule.set}
+
+    def judging(self, version: int) -> bool:
+        """The caller line logged at ``version`` has no verdict yet."""
+        return version in self._judging
+
+    def _runs_guarded(self, checkpoint_id: str) -> bool:
+        tools = self._pb.step_tools(self._pb.checkpoint(checkpoint_id))
+        return any(t.requires for t in tools)
+
+    def step_acts(self) -> bool:
+        """The current step runs a tool with an effect."""
+        cp = self.state.checkpoint_id
+        return cp is not None and any(
+            t.effective_tier != "reversible"
+            for t in self._pb.step_tools(self._pb.checkpoint(cp))
+        )
+
+    def guarding(self) -> bool:
+        """A tool with ``requires`` is part of a run in flight."""
+        return any(self._pb.tool(t).requires for _, ids in self._in_flight for t in ids)
+
+    def must_stand(self, version: int) -> bool:
+        """What happened after ``version`` cannot be undone: a risky tool was
+        called, whatever came back, a detail of a guarded one was written, or the
+        caller left a step that runs one."""
+        return any(
+            (isinstance(e, ToolCallEvent) and self._pb.tool(e.tool).tier in _RISKY)
+            or (
+                isinstance(e, SlotWriteEvent) and _ekey(e.entity, e.key) in self.guarded
+            )
+            or (
+                isinstance(e, AdvanceEvent)
+                and e.from_checkpoint is not None
+                and self._runs_guarded(e.from_checkpoint)
+            )
+            for e in self.log.events[version:]
+        )
 
     async def _next_landing(self) -> None:
         self._landed = self._landed or anyio.Event()
         await self._landed.wait()
 
-    async def _run_once_landed(self, *tools: ToolSpec) -> bool:
-        """Wait for ``run_once`` tools being sent elsewhere: they count as sent
-        only once that is logged. True when there was something to wait for."""
+    async def _run_once_landed(self, *tools: ToolSpec, own: int | None = -1) -> bool:
+        """Wait for ``run_once`` tools being sent elsewhere (not by the step
+        entered at ``own``): they count as sent only once that is logged. True
+        when there was something to wait for."""
         once, waited = {t.id for t in tools if t.run_once}, False
-        while any(once & set(ids) for _, ids in self._in_flight):
+        while any(once & set(ids) for at, ids in self._in_flight if at != own):
+            if own != -1 and tools[0].requires and self._left(own):
+                break  # entered again meanwhile: that entry waits for this one
             waited = True
             await self._next_landing()
         return waited
@@ -670,18 +880,28 @@ class PlaybookRuntime:
         for heard in self._listening:
             heard.extend(speech)
 
+    def _entry_flight(self, cp: Checkpoint, entered: int) -> ContextManager[None]:
+        """Mark the step's guarded on_enter tools for the whole run, as for a
+        pipeline: an earlier one may be a slow look-up."""
+        due = [t.id for t in unsent_tools(self._pb, self.state) if t.id in cp.on_enter]
+        return self._flight(entered, *due) if due else nullcontext()
+
     async def _run_on_enter(self, spec: ToolSpec, cp: Checkpoint, entered: int) -> bool:
         """Check and run one on_enter tool; False when it did not run."""
-        if await self._run_once_landed(spec) and skips(spec, self.state):
+        waited = await self._run_once_landed(spec, own=entered)
+        if waited and skips(spec, self.state):
             return False
-        if spec.requires and self._left(entered):
-            return False  # reported when the call left; the others still run
         # An unguarded tool is not re-sent by a hop, so no caller has to wait for
         # it; a run_once one is marked without its step, for other senders only.
         guarded = spec.tier in _RISKY or bool(unsent_tools(self._pb, self.state))
         marked = guarded or spec.run_once
         flight = self._flight(entered if guarded else None, spec.id)
         with flight if marked else nullcontext():
+            if spec.requires and self._left(entered):
+                self._log_unsent(spec.id, _MOVED_ON)
+                return False  # the others still run
+            if spec.requires:
+                self._take_back()
             deny = await self._intercept(spec, cp)
             if deny is not None and self._left(entered):
                 self._log_unsent(spec.id, deny)  # no steer: not the live step's
@@ -780,15 +1000,16 @@ class PlaybookRuntime:
         waits for that; a webhook has nobody to speak to and stands back.
         """
         pass_through: list[str] = []
-        for _ in range(self._max_hops):
-            if caller:
-                pass_through.extend(await self._until_landed())
-            if not await self._hop(pass_through, hold_resume, stay):
-                break
-        else:  # never went quiescent: audit the runaway hop loop
-            self.log.append(
-                DegradedEvent(component="director", detail="quiesce_hop_exhaustion")
-            )
+        with self._listen(pass_through) if caller else nullcontext(), self._moving():
+            for _ in range(self._max_hops):
+                while caller and self._busy():
+                    await self._next_landing()
+                if not await self._hop(pass_through, hold_resume, stay):
+                    break
+            else:  # never went quiescent: audit the runaway hop loop
+                self.log.append(
+                    DegradedEvent(component="director", detail="quiesce_hop_exhaustion")
+                )
         return pass_through
 
     async def _hop(
@@ -913,18 +1134,19 @@ class PlaybookRuntime:
             for e in self.log.events
         )
         moved, entered = False, state.checkpoint_entered_version
-        for tool_id in cp.on_enter:
-            spec = self._pb.tool(tool_id)
-            if spec.tier not in _RISKY and not held_at_entry:
-                continue
-            state = self.state
-            if (
-                tool_id in state.tools_called
-                or skips(spec, state)
-                or unmet_requires(self._pb, spec, state)  # its hold says why
-            ):
-                continue
-            moved = await self._run_on_enter(spec, cp, entered) or moved
+        with self._entry_flight(cp, entered):
+            for tool_id in cp.on_enter:
+                spec = self._pb.tool(tool_id)
+                if spec.tier not in _RISKY and not held_at_entry:
+                    continue
+                state = self.state
+                if (
+                    tool_id in state.tools_called
+                    or skips(spec, state)
+                    or unsettled(self._pb, spec, state)  # its hold says why
+                ):
+                    continue
+                moved = await self._run_on_enter(spec, cp, entered) or moved
         return moved or self._left(entered)
 
     async def _run_checkpoint_pipeline(
@@ -953,13 +1175,15 @@ class PlaybookRuntime:
 
             before, stopped = self.state, False
 
-            def stop_before(tool: ToolSpec) -> bool:
+            async def stop_before(tool: ToolSpec) -> bool:
                 nonlocal stopped
                 if tool.requires and self._left(entered):
                     self._log_unsent(tool.id, _MOVED_ON)
                     stopped = True
                 elif tool.requires:
-                    stopped = self._outdated(tool, before)
+                    self._take_back()
+                    stopped = awaits_yes(self._pb, tool, self.state)
+                    stopped = stopped or self._outdated(tool, before)
                 return stopped
 
             result = await self._pipelines.run(pipeline_id, before, stop_before)
@@ -1000,7 +1224,23 @@ class PlaybookRuntime:
         """A run was stopped partway. True, and noted in the log, when it already
         did something, such as a charge, that a new run would repeat or, with
         ``run_once``, would count towards other details."""
-        called = [self._pb.tool(e.tool) for e in events if isinstance(e, ToolCallEvent)]
+        mw = self._pb.middleware
+        last = {e.tool: e.status for e in events if isinstance(e, ToolResultEvent)}
+        done = {e.tool for e in events if isinstance(e, ToolResultEvent) and e.ok}
+        again = {  # every request failed and the author has it sent again
+            s.tool
+            for s in self._pb.pipeline(pipeline_id).steps
+            if s.tool not in done
+            and any(isinstance(to, RetrySpec) for to in s.on.values())
+        }
+        called = [
+            self._pb.tool(e.tool)
+            for e in events
+            if isinstance(e, ToolCallEvent)
+            and e.tool not in again
+            # turned away for its token: it did nothing
+            and not (mw and last.get(e.tool) == mw.on_status)
+        ]
         if all(t.effective_tier == "reversible" for t in called):
             return False
         self.log.append(DegradedEvent(component="runtime", detail=_CUT % pipeline_id))
@@ -1070,8 +1310,8 @@ class PlaybookRuntime:
         # loudly. Only ``requires`` applies, the running step is unrelated.
         steps = self._pb.pipeline(handler.pipeline).steps
         tools = [self._pb.tool(step.tool) for step in steps]
+        await self._details_agreed(tools)
         await self._run_once_landed(*tools)
-        marked = [t.id for t in tools if t.tier in _RISKY or t.run_once]
         if self._must_not_rerun(handler.pipeline):
             for tool in tools:
                 if tool.requires:
@@ -1081,18 +1321,27 @@ class PlaybookRuntime:
         for step in steps:
             tool = self._pb.tool(step.tool)
             why = self._needs(unmet_requires(self._pb, tool, self.state))
-            if tool.tier in _RISKY and any(
-                tool.id in ids and (entered is not None or tool.requires)
-                for entered, ids in self._in_flight
-            ):
-                why = "it is already being sent"
+            if tool.requires and any(tool.id in ids for _, ids in self._in_flight):
+                why = _BEING_SENT
             if why:
                 self._log_unsent(f"handler {handler.id}: {tool.id}", why)
                 return ExternalResult()
         before, stopped = self.state, False
+        by_step = {t for at, ids in self._in_flight if at is not None for t in ids}
+        marked = [
+            t.id
+            for t in tools
+            if t.id not in by_step and (t.tier in _RISKY or t.run_once)
+        ]
 
-        def stop_before(tool: ToolSpec) -> bool:
+        async def stop_before(tool: ToolSpec) -> bool:
             nonlocal stopped
+            if tool.tier in _RISKY and tool.id in by_step:
+                # The rest may depend on its result; what came before it stands.
+                for late in tools[tools.index(tool) :]:
+                    self._log_unsent(f"handler {handler.id}: {late.id}", _BEING_SENT)
+                return True
+            await self._caller_heard(tool)
             if not tool.requires or not self._outdated(tool, before):
                 return False
             self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
@@ -1216,11 +1465,12 @@ class PlaybookRuntime:
         if hold is not None and hold.askable:
             self._log_hold(hold)
             return
-        for tool_id in cp.on_enter:
-            spec = self._pb.tool(tool_id)
-            if skips(spec, self.state) or unmet_requires(self._pb, spec, self.state):
-                continue
-            await self._run_on_enter(spec, cp, entered)
+        with self._entry_flight(cp, entered), self._moving():
+            for tool_id in cp.on_enter:
+                spec = self._pb.tool(tool_id)
+                unmet = unsettled(self._pb, spec, self.state)
+                if not unmet and not skips(spec, self.state):
+                    await self._run_on_enter(spec, cp, entered)
         guarded = any(t.requires for t in self._pb.step_tools(cp))
         if cp.terminal and not guarded:
             self._finish(cp, pass_through)  # even if a webhook moved the call
@@ -1248,7 +1498,7 @@ class PlaybookRuntime:
         entered = self.state.checkpoint_entered_version
         on_its_way = {t for e, ids in self._in_flight if e == entered for t in ids}
         return [
-            (t, self._needs(unmet_requires(self._pb, t, self.state)) or "refused")
+            (t, self._why_not(t))
             for t in unsent_tools(self._pb, self.state)
             if t.id not in on_its_way
         ]
@@ -1277,11 +1527,7 @@ class PlaybookRuntime:
         if not cp.say_verbatim:
             return
         state = self.state
-        if unsent_tools(self._pb, state) or (
-            any(t.requires for t in self._pb.step_tools(cp))
-            and self._pipeline_ran_this_entry(state)
-            and not state.tool_results["pipeline"].ok
-        ):
+        if script_untrue(self._pb, state):
             return  # the line announces something that has not happened
         text = render_template(cp.say_verbatim, self._pb, state)
         for e in self.log.events:
