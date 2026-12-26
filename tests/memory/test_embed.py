@@ -72,9 +72,9 @@ def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setattr(embed_module, "_FILES", files)
     monkeypatch.setattr(embed_module, "_SOURCE", folder.as_uri() + "/")
     monkeypatch.setattr(embed_module.ort, "InferenceSession", FakeSession)
-    default_embedder.cache_clear()
+    embed_module._load.cache_clear()
     yield folder
-    default_embedder.cache_clear()
+    embed_module._load.cache_clear()
 
 
 def files_in(folder: Path) -> list[str]:
@@ -270,6 +270,16 @@ def test_a_user_without_a_home_folder_is_told_to_name_one(
 
 
 # ---- default_embedder --------------------------------------------------------
+
+
+def test_configure_counts_after_a_model_was_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(embed_module, "_E5Embedder", lambda folder: folder)
+    configure(model_dir=tmp_path / "one")
+    first = default_embedder()
+    configure(model_dir=tmp_path / "two")
+    assert default_embedder() != first
 
 
 def test_a_missing_model_names_the_command(tmp_path: Path) -> None:

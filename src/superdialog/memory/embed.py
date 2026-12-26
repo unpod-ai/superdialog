@@ -166,12 +166,17 @@ class _E5Embedder:
 
 
 @cache
+def _load(folder: Path) -> Embedder:
+    return _E5Embedder(folder)
+
+
 def default_embedder(model_dir: str | Path | None = None) -> Embedder:
-    """The default model, loaded once per process. It is never downloaded here.
+    """The default model, loaded once for each folder. It is never downloaded here.
 
     Raises ``MemoryModelMissing`` when ``fetch_model`` has not been run.
     """
-    return _E5Embedder(_model_folder(model_dir))
+    # Not cached by model_dir: without one, configure decides which folder it is.
+    return _load(_model_folder(model_dir))
 
 
 __all__ = ["Embedder", "default_embedder", "fetch_model"]
