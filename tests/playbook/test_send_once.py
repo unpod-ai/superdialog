@@ -325,6 +325,59 @@ async def test_booked_and_cancelled_in_turn(cancel_tier: str) -> None:
     assert http.sent == ["book", "cancel", "book", "cancel"]
 
 
+class Server(Http):
+    """Answers a known Idempotency-Key with its first answer, and does nothing."""
+
+    def __init__(self, *answers: int | Exception) -> None:
+        super().__init__(*answers)
+        self.keys: dict[str, tuple] = {}
+        self.booked = 0
+
+    async def __call__(self, *, method, url, headers, body, timeout):
+        key = headers["Idempotency-Key"]
+        if key not in self.keys:
+            kw = {"headers": headers, "body": body, "timeout": timeout}
+            answer = await super().__call__(method=method, url=url, **kw)
+            self.keys[key] = answer
+            self.booked += 1 if url.endswith("book") else -1
+        return self.keys[key]
+
+
+@pytest.mark.parametrize("cancel_tier", ["", CANCEL_ONCE])
+@pytest.mark.parametrize("rewind", [False, True])
+async def test_booking_the_same_again_is_new_to_the_server(
+    cancel_tier: str, rewind: bool
+) -> None:
+    """Also the second cancellation, whose request is the same as the first."""
+    server = Server()
+    yaml = _cancellable(cancel_tier).replace("required: true}", "gate: soft}")
+    rt, _ = _rt(yaml, http=server)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    start = rt.state.version
+    for event, booked in ((PAID, 1), (OFF, 0), (PAID, 1), (OFF, 0), (PAID, 1)):
+        _hear(rt, "yes, do that")
+        await rt.on_external(event.model_copy())
+        assert server.booked == booked
+        if rewind:
+            span = {"superseded_from": start + 1, "superseded_to": rt.state.version}
+            rt.log.append(RevertEvent(**span))
+
+
+async def test_a_retry_keeps_its_key_and_so_does_a_refused_cancellation() -> None:
+    server = Server(200, 409)
+    yaml = _cancellable().replace("required: true}", "gate: soft}")
+    yaml = _swap(yaml, "tier: irreversible", "tier: compensable")
+    rt, _ = _rt(yaml, http=server)
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    for event in (PAID, OFF, PAID):
+        await rt.on_external(event.model_copy())
+    assert server.sent == ["book", "cancel"]  # the second one was a repeat
+
+
 async def test_cancelling_one_booking_leaves_the_other_one_sent() -> None:
     rt, http = _rt(_cancellable(), http=Http())
     await rt.start()

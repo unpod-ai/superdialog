@@ -30,6 +30,7 @@ from tests.playbook.test_send_once import (
 )
 from tests.playbook.test_tool_requires import (
     _DECLINE,
+    _IDLE,
     DECLINE_YAML,
     ON_ENTER_YAML,
     YAML,
@@ -185,6 +186,63 @@ async def test_caller_can_leave_after_a_refusal() -> None:
     rt, http, _ = await _asked(NO, yaml=DECLINE_YAML, verdicts=[_said(), _DECLINE])
     await rt.on_user_text("not yet")
     await rt.on_user_text("no, leave it")
+    assert rt.state.outcome == "declined" and http.sent == []
+
+
+@pytest.mark.parametrize(
+    "answer, outcome", [(NO, "declined"), (ASIDE, None), (WAIT, None)]
+)
+async def test_yes_to_shall_i_leave_it_leaves(answer, outcome) -> None:
+    """Only when it is about the booking: "yes" to anything else is no refusal."""
+    rt, http, _ = await _asked(
+        answer, yaml=DECLINE_YAML, verdicts=[_DECLINE], date="confirmed"
+    )
+    _speak(rt, "No problem. Shall I leave it, then?")
+    await rt.on_user_text("yes")
+    assert rt.state.outcome == outcome and http.sent == []
+
+
+OWN = "        slots: {diet: {type: str, required: true SLOT}}\n"
+
+
+async def _with_own_detail(step: str, slot: str, *verdicts: dict):
+    """The booking step asks for one more detail, which the tool does not list."""
+    own = f"        gate: {step}\n" + OWN.replace(" SLOT", slot)
+    yaml = _swap(
+        DECLINE_YAML, "        pipeline: book\n", own + "        pipeline: book\n"
+    )
+    rt, http, _ = await _asked(YES, yaml=yaml, verdicts=verdicts, date="confirmed")
+    assert http.sent == []
+    _speak(rt, "Any diet I should note?")
+    return rt, http
+
+
+@pytest.mark.parametrize("step", ["hard", "soft"])
+@pytest.mark.parametrize("slot", ["", ", gate: hard", ", gate: soft"])
+async def test_a_detail_of_the_booking_step_itself_can_be_agreed_to(
+    step: str, slot: str
+) -> None:
+    diet = {**_IDLE, "slots": {"diet": "vegan"}}
+    rt, http = await _with_own_detail(step, slot, diet, _IDLE)
+    await rt.on_user_text("vegan")
+    if not http.sent:
+        _speak(rt, f"Vegan. {ASK}")
+        await rt.on_user_text("yes")
+    assert http.sent == ["book"] and rt.state.outcome == "booked"
+
+
+async def test_a_yes_before_the_own_detail_was_read_back_does_not_settle_it() -> None:
+    diet = {**_IDLE, "slots": {"diet": "vegan"}}
+    rt, http = await _with_own_detail("hard", "", diet, _IDLE)
+    await rt.on_user_text("vegan")
+    await rt.on_user_text("yes")  # the agent has not spoken since
+    assert http.sent == [] and _status(rt, "diet") == "provisional"
+
+
+async def test_caller_can_decline_while_the_own_detail_is_missing() -> None:
+    rt, http = await _with_own_detail("soft", "", _DECLINE)
+    assert "diet" in (rt.state.steering_note or "")
+    await rt.on_user_text("no, leave it, I don't want it any more")
     assert rt.state.outcome == "declined" and http.sent == []
 
 

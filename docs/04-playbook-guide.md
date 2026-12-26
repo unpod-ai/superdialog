@@ -981,6 +981,8 @@ tool, so it holds wherever the tool runs:
   that line counts, so "no" and then "okay" is not a yes. The engine does not
   check that the line named the value. Then the tools run. A terminal step
   ends only after that.
+- The running step's own required slots count too: before an `irreversible` tool
+  they are read back with the rest, also when `requires` does not list them.
 - The caller can still decline, say goodbye or ask something else: `llm`
   rules and interrupts work on a held step. Leaving it logs what was not sent
   as a `DegradedEvent` and tells the Talker not to claim it. A terminal step
@@ -1054,6 +1056,8 @@ tool, so it holds wherever the tool runs:
   in `compensate`, or the same details cannot be booked again in that call.
   A cancellation frees the booking that matched the details when it was sent,
   else the latest one, and a step asks again before it makes the same booking.
+  The new booking gets a new `Idempotency-Key`, so that the server does not
+  answer it with the cancelled one; a retry keeps its key.
   If no clear answer came to the cancellation, the booking counts as unknown.
   The two wait for each other: a cancellation goes out once a pipeline that
   books has finished, its slow last tool included. When the caller leaves a step

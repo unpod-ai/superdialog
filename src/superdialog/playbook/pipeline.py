@@ -44,6 +44,8 @@ def _refold(
         merged.tool_call_counts[tool] = merged.tool_call_counts.get(tool, 0) + n
         merged.failed_tools.pop(tool, None)
     merged.failed_tools.update(overlay.failed_tools)
+    for tool, n in overlay.times_done.items():
+        merged.times_done[tool] = merged.times_done.get(tool, 0) + n
     merged.unsure_tools |= overlay.unsure_tools
     sending: dict[str, ToolCallEvent] = {}
     for e in events:

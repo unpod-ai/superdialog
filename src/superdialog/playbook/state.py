@@ -242,6 +242,8 @@ class ConversationState(BaseModel):
     # Irreversible requests that were, or may have been, carried out, by
     # ``sent_key``. Kept across a rewind: that does not un-send them.
     sent: dict[str, ToolResult] = Field(default_factory=dict)
+    # Tool -> how often it was, or may have been, done; also kept.
+    times_done: dict[str, int] = Field(default_factory=dict)
     called_at: dict[str, int] = Field(default_factory=dict)  # tool -> last request
     # The caller's answer to the irreversible tools of this step: the tools and
     # details agreed to; else whether that was refused, and how often.
@@ -329,6 +331,8 @@ class ConversationState(BaseModel):
                         if k not in s.slots or s.slots[k].by == "tool":
                             now[k] = v
             # Before the revert check: a revert does not un-send a request.
+            if isinstance(e, ToolResultEvent) and not e.reused and (e.ok or e.unknown):
+                s.times_done[e.tool] = s.times_done.get(e.tool, 0) + 1
             freed = track_sent(s.sent, sending, e, cancelled_by, s.slots)
             s.freed_tools.update(dict.fromkeys(freed, e.version))
             if isinstance(e, ToolResultEvent) and now:

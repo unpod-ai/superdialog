@@ -24,6 +24,7 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .holds import (
+    DENY_PREFIX,
     Hold,
     agrees,
     caller_left,
@@ -1281,7 +1282,7 @@ class Director:
         reads back only what was taken back.
         """
         asked = unsent_tools(self._pb, state)
-        details = {k for t in asked for k in t.requires}
+        details = {k for t in asked for k in t.requires} | set(hold.unconfirmed)
         seen = max(
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
@@ -1783,6 +1784,8 @@ class Director:
                         self._pb.checkpoint(rule.to).terminal
                         and state.steering_kind == "repair"
                         and state.steering_note
+                        # that note is about a tool, not about the caller
+                        and not state.steering_note.startswith(DENY_PREFIX)
                     ):
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")

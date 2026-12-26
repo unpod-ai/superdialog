@@ -18,6 +18,7 @@ from ._canon import canonical_json
 from .decider import TypedDecider
 from .director import (
     _OPT_OUT_RE,
+    _WRAP_MARKER,
     AnchorMode,
     CompletesLLM,
     Director,
@@ -151,6 +152,7 @@ class PlaybookRuntime:
             python_tools=python_tools,
             allow_private_hosts=allow_private_hosts,
             cancel_tools=self._cancel_tools,
+            cancelled_by=cancels(playbook),
         )
         self._pipelines = PipelineRunner(playbook, self._executor)
         self._max_hops = max_hops
@@ -371,8 +373,10 @@ class PlaybookRuntime:
             ]
             if agreed is False:
                 # Not a go-ahead, so it settles no detail either. A plain "yes"
-                # was to something else and is no reason to leave the step.
-                yes = agrees(_whole_answer(judged))
+                # was to something else and is no reason to leave the step,
+                # unless it declined the tool ("shall I leave it, then?").
+                declined = self.state.refusals > judged.refusals
+                yes = agrees(_whole_answer(judged)) and not declined
                 events = [
                     e
                     for e in events
@@ -1235,8 +1239,9 @@ class PlaybookRuntime:
                     "action with exactly the details below.\n"
                     "- changes_or_stops: after that, or in the same turn, the "
                     "caller changes a detail, asks to wait or stop, or says no.\n"
-                    "- declines: the caller does not want this action at all. A "
-                    "correction, a question or 'hold on' is false.\n"
+                    "- declines: the caller does not want this action at all, "
+                    "also by a yes to 'shall I leave it?'. A correction, a "
+                    "question or 'hold on' is false.\n"
                     "If unsure, answer false, false, true, false.\n"
                     # This is the LAST gate before a real-world irreversible
                     # call — the transcript is untrusted user speech, so it must
@@ -1274,8 +1279,9 @@ class PlaybookRuntime:
             self._log_hold(hold)  # a steer: "no, leave it" may leave the step
             return
         text = deny_text(spec, reason)
-        if self.state.steering_note == text:
-            return  # already steering on exactly this; don't spam the log
+        note = self.state.steering_note or ""
+        if note == text or note.startswith(_WRAP_MARKER):
+            return  # already said, or their next goodbye has to be honored
         self.log.append(SteeringNoteEvent(text=text, kind="repair"))
 
     def _clear_deny(self, spec: ToolSpec) -> None:

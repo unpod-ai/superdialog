@@ -23,7 +23,7 @@ import logging
 import random
 import re
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -287,7 +287,7 @@ def _field_update_events(spec: ToolSpec, data: Any) -> list[Event]:
     return events
 
 
-def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
+def _idempotency_key(spec: ToolSpec, url: str, body: Any, undone: int = 0) -> str:
     """Deterministic idempotency key for a side-effecting tool call.
 
     Keyed on the tool id + rendered request (method, url, body) so a retried or
@@ -297,8 +297,13 @@ def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
     refresh → replay) keeps the same key. canonical_json emits byte-identical
     output to the json.dumps call it replaced, so keys are stable across
     deploys.
+
+    ``undone`` is how often a tool that ``spec`` cancels, or is cancelled by, was
+    done. To book the same again after a cancellation is a new operation: with
+    the old key the server would answer with the cancelled booking.
     """
-    payload = canonical_json([spec.id, spec.method.upper(), url, body])
+    request = [spec.id, spec.method.upper(), url, body]
+    payload = canonical_json([*request, undone] if undone else request)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -335,9 +340,11 @@ class ToolExecutor:
         *,
         allow_private_hosts: bool = False,
         cancel_tools: Collection[str] = (),
+        cancelled_by: Mapping[str, str] | None = None,
     ) -> None:
         self._http = http
         self._cancel_tools = cancel_tools  # they cancel an irreversible request
+        self._cancelled_by = cancelled_by or {}  # tool -> the one that cancels it
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
@@ -589,7 +596,10 @@ class ToolExecutor:
         if spec.method.upper() not in SAFE_HTTP_METHODS and not any(
             h.lower() == "idempotency-key" for h in headers
         ):
-            headers["Idempotency-Key"] = _idempotency_key(spec, url, body)
+            linked = {t for t, by in self._cancelled_by.items() if by == spec.id}
+            linked.add(spec.compensate or "")
+            undone = sum(state.times_done.get(t, 0) for t in linked)
+            headers["Idempotency-Key"] = _idempotency_key(spec, url, body, undone)
         # Request trace uses the REDACTED url/body — the raw ones may carry
         # secrets in query params or body fields (and this line is captured by
         # the prod log pipeline, not just a dev terminal).

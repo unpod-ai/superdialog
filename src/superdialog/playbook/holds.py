@@ -325,7 +325,7 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
     for tool in due:
-        for key in _unsettled(pb, tool, state):
+        for key in (*_unsettled(pb, tool, state), *_own_unconfirmed(pb, tool, state)):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
@@ -351,6 +351,27 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
         ),
         taken_back=taken_back,
     )
+
+
+def _own_unconfirmed(
+    pb: Playbook, tool: ToolSpec, state: ConversationState
+) -> list[str]:
+    """Required details of the current step that irreversible ``tool`` does not
+    ask for, but which have to be confirmed before it runs, and are not yet."""
+    if tool.tier != "irreversible" or not tool.requires or not state.checkpoint_id:
+        return []
+    cp = pb.checkpoint(state.checkpoint_id)
+    return [
+        key
+        for bare, spec in cp.slots.items()
+        if spec.required
+        and not spec.authoritative
+        # another tool's detail, which it only has to be filled for
+        and not (pb.read_back(bare, cp) and pb.slot_gate(bare, cp) != "hard")
+        and (slot := state.slots.get(key := _ekey(cp.entity, bare))) is not None
+        and slot.value is not None
+        and slot.status != "confirmed"
+    ]
 
 
 def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
