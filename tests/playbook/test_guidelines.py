@@ -138,6 +138,30 @@ def test_normalize_date_relative_and_absolute() -> None:
     assert normalize_date(None, now) is None
 
 
+def test_normalize_date_spoken_with_year_or_weekday() -> None:
+    """A date the caller gives in full was dropped: the call asked for it for ever."""
+    now = datetime(2026, 12, 26, 15)
+    for said in (
+        "January 5th, 2027",
+        "january 5th 2027",
+        "5th of January, 2027",
+        "the fifth of January 2027",
+        "January fifth, twenty twenty-seven",
+        "on Tuesday, January 5th",
+        "Tuesday the 5th of January",
+        "tuesday 5 january 2027.",
+    ):
+        assert normalize_date(said, now) == "2027-01-05", said
+    assert normalize_date("June 3rd, 1990", now) == "1990-06-03"
+    for unclear in (
+        "Monday, January 5th",  # it is a Tuesday
+        "February 30th, 2027",
+        "January 0",
+        "January 5th or 6th",
+    ):
+        assert normalize_date(unclear, now) == unclear
+
+
 def test_normalize_date_weekday_names() -> None:
     # Real production case: caller says bare "Monday?" on a Friday and the
     # Director LLM's own weekday arithmetic resolved it to Wednesday (three
