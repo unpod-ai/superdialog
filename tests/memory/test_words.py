@@ -431,8 +431,9 @@ def test_incomplete_tables_are_made_again(
         ("1" + ",11" * 20_000, 20_001),
         ("pool a" + "\u035f" * 50_000 + "\u0338" * 50_000, 2),  # an accent below, above
         ("पूल क" + "\u0951" * 50_000 + "\u0952" * 50_000, 2),
+        ("pool " + "\uff9e\u0338" * 50_000, 2),  # a letter that turns into an accent
     ],
-    ids=["numbers", "accents", "Hindi accents"],
+    ids=["numbers", "accents", "Hindi accents", "hidden accents"],
 )
 def test_unusual_text_takes_no_time(text: str, words: int) -> None:
     started = time.monotonic()

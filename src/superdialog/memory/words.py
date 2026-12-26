@@ -186,6 +186,7 @@ def _sound(word: str) -> str:
     A number keeps its digits. A word with only one sound says too little, so its sound
     is an empty string.
     """
+    word = word[:100]  # no real word is longer, and the rules are slow for endless ones
     if any(map(str.isdigit, word)):
         return "".join(str(unicodedata.digit(char, char)) for char in word)
     if _HINDI_LETTER.search(word):
