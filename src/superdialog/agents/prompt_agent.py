@@ -17,6 +17,7 @@ What it owns, and :class:`~superdialog.agents.LLMAgent` does not:
 * a system note for each tool a barge-in hid from history;
 * cued replies (:meth:`greet`, :meth:`recover`) whose cue is never recorded;
 * :meth:`correct_last_reply`, to make history match what was heard;
+* one lookup per caller turn in an optional memory, never kept in history;
 * synchronous observation hooks (:class:`PromptHooks`) for the host's
   telemetry, liveness and metering.
 
@@ -41,6 +42,15 @@ from ..agent import TurnResult
 from ..chat_context import ChatContext, ChatMessage
 from ..llm.provider import LLMProvider
 from ..llm.resolver import resolve_llm
+from ..memory.protocol import (
+    MemoryQuery,
+    MemoryResult,
+    TurnMemory,
+    build_query,
+    passages_block,
+    recall_safely,
+    remember_safely,
+)
 from ..stream import StreamChunk
 
 if TYPE_CHECKING:
@@ -170,8 +180,20 @@ def _tool_request(reply: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _system(*contents: str | None) -> list[dict[str, Any]]:
+    """A system message for each of ``contents`` that is not empty."""
+    return [{"role": "system", "content": c} for c in contents if c]
+
+
 def _joined(parts: list[str]) -> str:
     return " ".join(p for p in parts if p).strip()
+
+
+def _content_text(content: Any) -> str:
+    """The words in a message's content: a string, or the text parts of a list."""
+    parts = content if isinstance(content, list) else [{"text": content}]
+    texts = [p.get("text") for p in parts if isinstance(p, dict)]
+    return _joined([t for t in texts if isinstance(t, str)])
 
 
 #: A tool call the model wrote as TEXT: Gemma's ``<|tool_call>call:name{...}``
@@ -242,7 +264,8 @@ class PromptAgent:
             implementation and a schema are offered to the model.
         system_extras: Called per request; its system messages follow the
             prompt. Keeps the prompt byte-stable (cacheable) while per-request
-            facts such as today's date stay current.
+            facts such as today's date stay current. With a ``memory``,
+            :attr:`turn_no` already counts the turn when :meth:`stream` calls it.
         hooks: Optional observation hooks.
         closing_round_tools: Offer the tools (with ``tool_choice="none"``) on
             the closing round. Pass ``False`` for a backend that ignores
@@ -250,6 +273,10 @@ class PromptAgent:
         ends_call: ``(tool name, result) -> bool``: True when that result ends
             the conversation (a successful hang-up). The turn then stops
             instead of asking the model for another round.
+        memory: Optional :class:`~superdialog.TurnMemory`, asked once per caller
+            turn. Load only documents you trust: this model also picks the tools.
+        memory_timeout: Longest wait for a lookup, in seconds. After it the
+            agent replies without passages.
     """
 
     #: Bound on tool rounds in one turn. After the last one, a single closing
@@ -284,6 +311,8 @@ class PromptAgent:
         hooks: PromptHooks | None = None,
         closing_round_tools: bool = True,
         ends_call: Callable[[str, str], bool] | None = None,
+        memory: TurnMemory | None = None,
+        memory_timeout: float = 0.5,
     ) -> None:
         self._prompt = prompt
         self._provider: LLMProvider = resolve_llm(llm) if isinstance(llm, str) else llm
@@ -291,6 +320,10 @@ class PromptAgent:
         self.hooks = hooks or PromptHooks()
         self._closing_round_tools = closing_round_tools
         self._ends_call = ends_call
+        self._memory = memory
+        self._memory_timeout = memory_timeout
+        #: The last lookup's block, which :meth:`recover` sends again.
+        self._last_passages = ""
         self._python_tools: dict[str, Any] = dict(python_tools or {})
         schemas = tool_schemas or {}
         self._tools_payload = [
@@ -342,16 +375,16 @@ class PromptAgent:
         self._messages.append({"role": "system", "content": text})
 
     def request_messages(
-        self, text: str, *, directive: str | None = None
+        self, text: str, *, directive: str | None = None, passages: str = ""
     ) -> list[dict[str, Any]]:
         """The messages :meth:`stream` sends for ``text``, in order: the prompt,
-        ``system_extras()``, history, ``directive`` (if any), the user message.
+        ``system_extras()``, history, ``passages`` and ``directive`` (if any), the
+        user message.
         """
-        extra = [{"role": "system", "content": directive}] if directive else []
         return [
             *self._system_messages(),
             *self._messages,
-            *extra,
+            *_system(passages, directive),
             {"role": "user", "content": text},
         ]
 
@@ -380,12 +413,28 @@ class PromptAgent:
         only the text already yielded. Recording runs synchronously in
         ``finally``, because an ``await`` under ``GeneratorExit`` raises.
         """
-        messages = self.request_messages(text, directive=directive)
+        # With no memory the request is built before the turn counts:
+        # system_extras may raise, and may read turn_no.
+        messages = (
+            self.request_messages(text, directive=directive)
+            if self._memory is None
+            else []
+        )
         spoken: list[str] = []
         self._turn_no += 1
         self._reset_turn_state()
         finished = False
         try:
+            if self._memory is not None:
+                # In here so a barge-in during the lookup records the user message.
+                said = [*self._messages, {"role": "user", "content": text}]
+                query = build_query(
+                    (m["role"], _content_text(m.get("content"))) for m in said
+                )
+                passages = await self._look_up(query)
+                messages = self.request_messages(
+                    text, directive=directive, passages=passages
+                )
             # aclosing: closing this generator must close the inner one now, so
             # its finally (the partial reply, on_round_end) runs here and not
             # whenever the garbage collector gets to it.
@@ -402,13 +451,16 @@ class PromptAgent:
         """Generate an opening line with no caller turn.
 
         The request carries the system prompt, ``system_extras`` and the
-        system-role context already in history (caller facts), then the cue.
-        The greeting is recorded as an assistant message; the cue is not.
+        system-role context already in history (caller facts), then what the
+        memory gives for a greeting (if anything), then the cue. The greeting is
+        recorded as an assistant message; the cue is not.
         """
+        passages = await self._look_up(MemoryQuery(kind="greeting"))
         context = [m for m in self._messages if m.get("role") == "system"]
         messages = [
             *self._system_messages(),
             *context,
+            *_system(passages),
             {"role": "user", "content": self.OPENING_CUE},
         ]
         async with aclosing(self._cued_reply(messages)) as chunks:
@@ -419,12 +471,17 @@ class PromptAgent:
         """One extra reply with no caller turn, over the full history.
 
         Use after :meth:`correct_last_reply` so the model acts on the note it
-        left. Yields like :meth:`stream`; counts as a turn.
+        left. Yields like :meth:`stream`; counts as a turn. Reuses the last
+        lookup's passages, placed before the last user message: the cue's "system
+        note above" must be the host's.
         """
         self._turn_no += 1
+        last_user = max(self._last_user_index(), 0)
         messages = [
             *self._system_messages(),
-            *self._messages,
+            *self._messages[:last_user],
+            *_system(self._last_passages),
+            *self._messages[last_user:],
             {"role": "user", "content": self.RECOVERY_CUE},
         ]
         async with aclosing(self._cued_reply(messages)) as chunks:
@@ -439,10 +496,7 @@ class PromptAgent:
         (it is part of ``spoken`` when it was heard), updates the transcript's
         last assistant message, and adds ``note`` as a system message.
         """
-        last_user = max(
-            (i for i, m in enumerate(self._messages) if m.get("role") == "user"),
-            default=-1,
-        )
+        last_user = self._last_user_index()
         replies = [
             m for m in self._messages[last_user + 1 :] if m.get("role") == "assistant"
         ]
@@ -472,9 +526,27 @@ class PromptAgent:
         #: How many of this turn's rounds are in ``_turn_trace``.
         self._turn_traced_rounds = 0
 
+    def _last_user_index(self) -> int:
+        """Where the most recent user message is in history, or -1."""
+        return max(
+            (i for i, m in enumerate(self._messages) if m.get("role") == "user"),
+            default=-1,
+        )
+
     def _system_messages(self) -> list[dict[str, Any]]:
         extras = self._system_extras() if self._system_extras is not None else []
         return [{"role": "system", "content": self._prompt}, *extras]
+
+    async def _look_up(self, query: MemoryQuery) -> str:
+        """The memory's block for ``query``, or "" when there is nothing to send."""
+        if self._memory is None:
+            return ""
+        # Kept if the wait is interrupted: recover() must not use an older turn's
+        # passages, nor let the model guess at a question nobody looked up.
+        self._last_passages = passages_block(MemoryResult(complete=False))
+        result = await recall_safely(self._memory, query, self._memory_timeout)
+        self._last_passages = passages_block(result)
+        return self._last_passages
 
     async def _chunks(
         self, text: str, directive: str | None
@@ -745,12 +817,15 @@ class PromptAgent:
             # After a tool round with nothing spoken (end_call, say) the round
             # itself is the assistant's turn; an empty message adds nothing.
             self._messages.append({"role": "assistant", "content": final})
+        reply = _joined(spoken)
         self._chat_ctx.items.extend(
             [
                 ChatMessage(role="user", content=text),
-                ChatMessage(role="assistant", content=_joined(spoken)),
+                ChatMessage(role="assistant", content=reply),
             ]
         )
+        if self._memory is not None:
+            remember_safely(self._memory, text, reply)
 
     def _note_interrupted_tools(self) -> None:
         """Add a note for each tool that ran in a round history left out.
