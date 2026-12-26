@@ -19,6 +19,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -53,8 +54,15 @@ MAX_LOST = 1.0  # points
 def load(language: str) -> tuple[list[str], list[tuple[str, str]]]:
     """The passages, and each question with the number of its passage."""
     name, sha256 = TEXTS[language]
-    with urlopen(TEXTS_URL + name, timeout=60) as response:
-        raw = response.read()
+    for wait in (5, 15, 45, None):  # the server is sometimes too busy
+        try:
+            with urlopen(TEXTS_URL + name, timeout=60) as response:
+                raw = response.read()
+            break
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise SystemExit(f"{TEXTS_URL + name} is not the expected file")
     parts = [

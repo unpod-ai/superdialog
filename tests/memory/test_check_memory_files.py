@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
+import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -18,12 +22,17 @@ QUESTIONS = [(text, str(number)) for number, text in enumerate(PASSAGES)]
 
 @pytest.fixture
 def script(monkeypatch: pytest.MonkeyPatch, embedder: FakeEmbedder):
+    module = load_script()
+    monkeypatch.setattr(module, "default_embedder", lambda: embedder)
+    monkeypatch.setattr(module, "load", lambda language: (PASSAGES, QUESTIONS))
+    return module
+
+
+def load_script():
     spec = importlib.util.spec_from_file_location("check_memory_files", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "default_embedder", lambda: embedder)
-    monkeypatch.setattr(module, "load", lambda language: (PASSAGES, QUESTIONS))
     return module
 
 
@@ -53,3 +62,28 @@ def test_a_worse_memory_from_elsewhere_fails(
     assert not script.compare(here, elsewhere)
     assert "| English | 100.0% | 97.5% | **No** |" in capsys.readouterr().out
     assert script.compare(elsewhere, here), "a better one is not a problem"
+
+
+@pytest.mark.parametrize("failures", [0, 3, 4])
+def test_a_busy_server_is_asked_again(
+    failures: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    part = {"context": "The pool opens at 7.", "qas": [{"question": "When?"}]}
+    raw = json.dumps({"data": [{"paragraphs": [part]}]}).encode()
+    waits: list[int] = []
+
+    def urlopen(url: str, timeout: float) -> io.BytesIO:
+        if len(waits) < failures:
+            raise HTTPError(url, 503, "busy", None, None)  # type: ignore[arg-type]
+        return io.BytesIO(raw)
+
+    script = load_script()
+    monkeypatch.setattr(script, "urlopen", urlopen)
+    monkeypatch.setattr(script.time, "sleep", waits.append)
+    monkeypatch.setitem(script.TEXTS, "English", ("x", hashlib.sha256(raw).hexdigest()))
+    if failures == 4:
+        with pytest.raises(HTTPError):
+            script.load("English")
+    else:
+        assert script.load("English") == (["The pool opens at 7."], [("When?", "0")])
+    assert waits == [5, 15, 45][:failures]
