@@ -2291,11 +2291,11 @@
     },
     {
       "key": "CLIENT_ID",
-      "value": "gai_78304f562b04b4a796349b74d84ebc95"
+      "value": "your-client-id"
     },
     {
       "key": "CLIENT_SECRET",
-      "value": "03d07cb54683ce0591f151df8894032ff1db26c5dcfedf43"
+      "value": "your-client-secret"
     },
     {
       "key": "ACCESS_TOKEN",

@@ -449,6 +449,19 @@ def test_prompt_forbids_narrating_unverified_outcomes_and_shows_tool_results() -
     assert "hold_result: ok=False status=500" in system
 
 
+def test_prompt_shows_results_of_tools_that_store_none_in_order() -> None:
+    """It told the agent that a cancellation which had worked was not on record."""
+    sup = Supervisor(_VerdictLLM({"action": "none"}), _pb())
+    rt = _runtime()
+    for tool, store_as in (("cancel", None), ("book", "booking"), ("cancel", None)):
+        rt.log.append(
+            ToolResultEvent(tool=tool, store_as=store_as, ok=True, status=200)
+        )
+    system = sup._prompt(rt.state, rt.log, ["x"])[0]["content"]
+    lines = "- booking: ok=True status=200\n- cancel: ok=True status=200\n"
+    assert f"Tool results:\n{lines}" in system
+
+
 async def test_turn_budget_camp_forces_forward_inject_when_verdict_none() -> None:
     # A caller camping in an early step (turn_budget) must not be judged benign:
     # even when the verdict passively returns none, the supervisor floors it to a

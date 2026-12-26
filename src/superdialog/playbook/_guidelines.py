@@ -313,9 +313,10 @@ _WEEKDAY_RE = re.compile(
 # flowed straight into an availability API URL as `date=11` and 500'd.
 _DAY_OF_MONTH_RE = re.compile(r"^(?:just\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?$")
 
-# Month name + day, no year: "August 12", "12 August", "August 11th". Same
-# failure shape as bare day-of-month -- _ABS_FORMATS all require a year, so
-# without this a caller stating month+day alone fell through unresolved.
+# Month name + day: "August 12", "12 August", "August 11th". Same failure shape
+# as bare day-of-month -- _ABS_FORMATS all require a year, so without this a
+# caller stating month+day alone fell through unresolved. Nor do they know an
+# ordinal or a weekday, so "Tuesday, January 5th, 2027" is read here too.
 _MONTH_NAMES = {
     "jan": 1, "january": 1,
     "feb": 2, "february": 2,
@@ -332,8 +333,15 @@ _MONTH_NAMES = {
 }
 _MONTH_ALT = "|".join(sorted(_MONTH_NAMES, key=len, reverse=True))
 _MONTH_DAY_RE = re.compile(
-    r"^(?:(?:the\s+)?(" + _MONTH_ALT + r")\s+(\d{1,2})(?:st|nd|rd|th)?"
-    r"|(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(" + _MONTH_ALT + r"))$"
+    r"^(?:(" + "|".join(_WEEKDAYS) + r"),?\s+)?"
+    r"(?:(?:the\s+)?(" + _MONTH_ALT + r")\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?"
+    r"|(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(" + _MONTH_ALT + r"))"
+    r"(?:,?\s+(?:of\s+)?((?:19|20)\d{2}|(?:this|next)\s+year))?$"
+)
+# A year as it is spoken: "twenty twenty-seven".
+_YEAR_ONES = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_YEAR_WORDS_RE = re.compile(
+    r"\btwenty[\s-]twenty[\s-](" + "|".join(_YEAR_ONES) + r")\b"
 )
 
 # Spelled-out ordinal day words ("ninth", "twenty-first"): STT renders a
@@ -454,21 +462,45 @@ def _next_day_of_month(today: date, day: int) -> date | None:
     return None
 
 
-def _resolve_month_day(today: date, month: int, day: int) -> date | None:
-    """Nearest date on/after ``today`` for a stated month+day, no year given.
+def _resolve_month_day(
+    today: date, month: int, day: int, stated: int | None = None
+) -> date | None:
+    """The date in the ``stated`` year, else the nearest one on/after ``today``.
 
-    Tries the current year first; a date already passed this year rolls to
-    the same month+day next year. ``None`` for an impossible day (e.g. day
-    30 in February) in either candidate year.
+    Without a year it tries the current one first; a date already passed this
+    year rolls to the same month+day next year. ``None`` for an impossible day
+    (e.g. day 30 in February) in either candidate year.
     """
-    for year in (today.year, today.year + 1):
+    for year in (stated,) if stated else (today.year, today.year + 1):
         days_in_month = calendar.monthrange(year, month)[1]
         if day > days_in_month:
             continue
+        if day < 1:
+            return None
         candidate = date(year, month, day)
-        if candidate >= today:
+        if stated or candidate >= today:
             return candidate
     return None
+
+
+def names_value(line: str, value: object) -> bool:
+    """Whether ``line`` says ``value``; a date by its day and its month.
+
+    When in doubt it does not: a date in other words ("next Friday") may be
+    heard as another day.
+    """
+    line, text = _sub_ordinal_words(line.lower()), str(value).lower()
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        return bool(re.search(rf"(?<!\w){re.escape(text)}(?!\w)", line))
+    if text in line:
+        return True
+    months = "|".join(m for m, n in _MONTH_NAMES.items() if n == day.month)
+    return bool(
+        re.search(rf"\b0?{day.day}(?:st|nd|rd|th)?\b", line)
+        and re.search(rf"\b(?:{months})\b", line)
+    )
 
 
 def normalize_date(value: object, now: datetime | None):
@@ -494,6 +526,7 @@ def normalize_date(value: object, now: datetime | None):
     v = _hindi_day_to_english(v)
     # "ninth" -> "9" before every digit-based pattern below runs.
     v = _sub_ordinal_words(v)
+    v = _YEAR_WORDS_RE.sub(lambda m: str(2021 + _YEAR_ONES.index(m.group(1))), v)
     if now is not None:
         if v in _REL_DAYS:
             return (now.date() + timedelta(days=_REL_DAYS[v])).isoformat()
@@ -518,11 +551,16 @@ def normalize_date(value: object, now: datetime | None):
             return target.isoformat()
         m = _MONTH_DAY_RE.match(v)
         if m:
-            month_name, day1, day2, month_name2 = m.groups()
+            weekday, month_name, day1, day2, month_name2, year = m.groups()
             month = _MONTH_NAMES[month_name or month_name2]
             day = int(day1 or day2)
-            target = _resolve_month_day(now.date(), month, day)
-            if target is not None:
+            stated = None
+            if year:
+                spoken = now.year + year.startswith("next")
+                stated = int(year) if year.isdigit() else spoken
+            target = _resolve_month_day(now.date(), month, day, stated)
+            # "Monday, January 5th" when the 5th is a Tuesday: which one is meant?
+            if target and (not weekday or target.weekday() == _WEEKDAYS[weekday]):
                 return target.isoformat()
         m = _DAY_OF_MONTH_RE.match(v)
         if m:

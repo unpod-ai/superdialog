@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 
-from superdialog.playbook.models import GuidelineConfig
 from superdialog.playbook._guidelines import (
     compose_guidelines,
     datetime_anchor_line,
+    names_value,
     normalize_date,
 )
+from superdialog.playbook.models import GuidelineConfig
 
 
 def test_voice_default_spine_present() -> None:
@@ -136,6 +137,49 @@ def test_normalize_date_relative_and_absolute() -> None:
     assert normalize_date("1 July 2026", now) == "2026-07-01"
     assert normalize_date("sometime next quarter", now) == "sometime next quarter"
     assert normalize_date(None, now) is None
+
+
+def test_normalize_date_spoken_with_year_or_weekday() -> None:
+    """A date the caller gives in full was dropped: the call asked for it for ever."""
+    now = datetime(2026, 12, 26, 15)
+    for said in (
+        "January 5th, 2027",
+        "january 5th 2027",
+        "5th of January, 2027",
+        "the fifth of January 2027",
+        "January fifth, twenty twenty-seven",
+        "on Tuesday, January 5th",
+        "Tuesday the 5th of January",
+        "tuesday 5 january 2027.",
+        "The fifth of January, next year",
+        "january 5 of next year",
+    ):
+        assert normalize_date(said, now) == "2027-01-05", said
+    assert normalize_date("June 3rd, 1990", now) == "1990-06-03"
+    assert normalize_date("June 3rd this year", now) == "2026-06-03"
+    for unclear in (
+        "Monday, January 5th",  # it is a Tuesday
+        "February 30th, 2027",
+        "January 0",
+        "January 5th or 6th",
+    ):
+        assert normalize_date(unclear, now) == unclear
+
+
+def test_names_value_needs_the_day_and_the_month() -> None:
+    for line in (
+        "So that's the fifth of January, right?",
+        "Tuesday, 5 January 2027",
+        "January 5th, twenty twenty-seven",
+        "2027-01-05?",
+    ):
+        assert names_value(line, "2027-01-05"), line
+    for line in ("next Tuesday", "the fifth", "5 people in January 15", "", "January"):
+        named = line == "5 people in January 15"  # good enough: both are there
+        assert names_value(line, "2027-01-05") is named, line
+    assert names_value("Thanks, Asha.", "Asha")
+    assert not names_value("Thanks, Natasha.", "Asha")
+    assert not names_value("The 15th of January", "2027-01-05")
 
 
 def test_normalize_date_weekday_names() -> None:

@@ -65,6 +65,7 @@ REWIND_YAML = textwrap.dedent("""
         url: "https://api.test/sms"
         store_response_as: sms_result
         tier: irreversible
+        requires: [city]
       - id: hold_pay
         method: POST
         url: "https://api.test/pay/hold"

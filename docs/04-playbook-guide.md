@@ -210,8 +210,10 @@ Per step:
   routed with `then:` can be pushed to its *list neighbour*, which is not
   where its happy path goes; and only the journey's last step is exempt,
   having no successor (reached by a `resume: true` interrupt, it returns to
-  the interrupted step instead, with rule `resume`). Graduate to the full format and declare
-  `on_failure` when the list neighbour is the wrong place to land.
+  the interrupted step instead, with rule `resume`). A step whose
+  `irreversible` tool has not gone through ends the call instead. Graduate to
+  the full format and declare `on_failure` when the list neighbour is the
+  wrong place to land.
 - `kb` (optional) - whether this step's Talker prompt carries the (large)
   `facts.knowledge_base`. Unset = legacy heuristic (the step's `say`
   mentions `knowledge_base`). Set `kb: false` on steps that merely
@@ -695,7 +697,8 @@ Each rule is `{when, judge, to, requires?, set?}` (an `AdvanceRule`):
   synchronously with no LLM round-trip, by the safe evaluator in
   `superdialog.playbook.expr`. Namespaces: `slots.*`, `results.*` (each
   result is `{ok, status, data, error}`), `env.*`, and - on a checkpoint
-  that owns a pipeline - `pipeline.ok` / `pipeline.failed`. Helpers:
+  that owns a pipeline - `pipeline.ok` / `pipeline.failed` (this visit's run
+  only; read an earlier step's outcome through `results.*`). Helpers:
   `len, first, last, pluck, unique, min, max, any, all`. Missing data
   evaluates to `None` (falsy), never an error.
 
@@ -717,10 +720,20 @@ Each rule is `{when, judge, to, requires?, set?}` (an `AdvanceRule`):
   ```
 
 Evaluation order on every user utterance: expr rules first, in author order
-(first hit wins); only if none fires does the LLM verdict run. After any
-event the runtime also *quiesces* - it keeps hopping through pipelines, expr
-rules, and `auto` advances until nothing moves (bounded at 8 hops), so a
-single utterance can extract → advance → run a pipeline → advance again.
+(first hit wins); only if none fires does the LLM verdict run. When it runs, an
+interrupt wins over everything. Next comes an expr rule that the caller's answer
+just made true (its `requires` met, no guarded tool still to run), then the
+LLM's own advance. A rule that only checks that a slot is filled
+(`slots.phone is not None`) does not say which way the caller answered, so it
+never overrules the LLM's advance; test the value (`slots.answer == 'accepts'`)
+to decide. Route a refusal or an opt-out through an interrupt if it must beat
+the expr rules. On a `resume: true` detour the verdict runs even when an expr
+rule already holds: that rule applies only if nothing the caller said routed
+(any `llm` rule of the detour step counts, one that ends the call too), and not
+while they keep asking about the same topic. After any event the runtime also
+*quiesces* - it keeps hopping through pipelines, expr rules, and `auto` advances
+until nothing moves (bounded at 8 hops), so a single utterance can extract →
+advance → run a pipeline → advance again.
 
 **`requires` and gate semantics.** Every slot value carries a status,
 `provisional` or `confirmed`. The gate decides which counts:
@@ -854,8 +867,9 @@ call can never livelock on a gate the Director cannot satisfy; the price
 is that the forced target is list order, not the step's own `then:`
 routing. Only the journey's last checkpoint is exempt, having no
 successor; if a `resume: true` interrupt led there, the call returns to the
-interrupted step instead, with rule `resume`. Declare `on_failure` wherever the successor is the wrong place
-to land.
+interrupted step instead, with rule `resume`. A step whose `irreversible` tool
+was not sent, or failed, ends the call instead; one whose `irreversible` tool
+went through never takes `on_failure` for a spent budget. Declare `on_failure` wherever the successor is the wrong place to land.
 
 ### Reversibility: tool tiers, rewind, compensation
 
@@ -871,8 +885,8 @@ Some tool calls change the world. `ToolSpec.tier` classifies how badly:
 `ToolSpec.effective_tier` guesses conservatively at rewind time (safe HTTP
 methods → reversible, everything else → compensable-without-`compensate`,
 so a rewind refuses) and never activates the interception guard. Load-time
-validation: `compensate` requires `tier: compensable`, may not name the
-tool itself, and must reference a declared tool.
+validation: `compensate` requires a risky tier, may not name the tool
+itself, and must reference a declared tool.
 
 ```yaml
 tools:
@@ -901,9 +915,38 @@ check at all for `reversible` or untiered ones. Neither tier may fire while
 a repair is in flight. Beyond that, a `compensable` tool needs the
 checkpoint's required slots to meet the same per-slot gate the Director
 uses to advance; an `irreversible` one needs every required slot
-*confirmed*, plus - when the host passes
-`PlaybookAgent(intercept_llm=...)` - a single fast classifier call that
-fails **closed**.
+*confirmed* and the caller's go-ahead for it.
+
+**The go-ahead.** A caller who agrees to a date has not asked to book. Right
+before an `irreversible` tool is sent, a model judges whether the caller's last
+turn answers a request for permission to do this, whether they agree, whether
+they change anything or ask to wait, and whether they decline. Anything but a
+clear go-ahead sends nothing, and so does an error. It is the Director's model
+unless the host passes a faster one as `PlaybookAgent(intercept_llm=...)`; expect
+one more model call on the turn that books.
+
+- The Talker is told to read the details back and end with a question such as
+  "Shall I book it?". A "yes" to anything else neither books nor confirms: "that
+  is the 5th, correct?" settles the date, and the agent then asks whether to book.
+- One go-ahead covers one attempt with exactly those details, and ends when the
+  caller speaks again. A changed detail, or a retry after a refusal by the API,
+  needs a new one. Retries inside one pipeline run do not.
+- After two refusals the step takes `on_failure`; on a `resume: true` detour the
+  call goes back to the step it left instead. Questions, corrections and
+  "hold on" do not count; give the step a `turn_budget` to limit those.
+- "Yes, book it, bye!" books first. A plain goodbye ends the call as usual, and
+  "book it, but never call me again" takes the opt-out interrupt.
+- If a step runs several `irreversible` tools, one go-ahead covers them all, and
+  the Talker is told to name each. A tool its `when` skips is left out.
+- A webhook, a silence or a supervisor cannot ask: they need a go-ahead given
+  earlier in the call. "Stop" holds it back, also when said while an earlier
+  tool of the webhook's pipeline runs.
+- Loading fails if an `irreversible` tool has no `requires`, or a step that runs
+  one has no `on_failure`, is `strict` (it could not ask), or lists the tool in
+  both `on_enter` and its pipeline. The `on_failure` step also has to cover
+  "nothing was booked": `slots.error_context` contains `result unknown` only when
+  a pipeline's request may have gone through (see
+  `examples/playbooks/booking.yaml`).
 
 **List what a risky tool needs in `requires`.** The checkpoint's required
 slots are those of the step *running* the tool, and a booking step usually
@@ -935,10 +978,17 @@ tool, so it holds wherever the tool runs:
   `say_verbatim` and `expr` rules wait, and the Talker asks. The caller can
   give or correct the detail right there. Unless the slot says `gate: soft`,
   it is read back, and only a plain "yes" ("correct", "haan ji", "जी हाँ")
-  confirms it, to a line they heard up to its question. All they said since
-  that line counts, so "no" and then "okay" is not a yes. The engine does not
-  check that the line named the value. Then the tools run. A terminal step
-  ends only after that.
+  confirms it, to a line they heard up to its question. For an `irreversible`
+  tool the "yes" may go on ("yes, that's right, the 5th"), but not with a "but",
+  a "no" or a question: the go-ahead check still judges the whole answer. A detail
+  that a `compensable` tool goes by too still takes a plain "yes". It also
+  counts when the agent read the detail back before it was told to, if that line
+  named the value (a date by its day and month); otherwise the engine does not
+  check that. All they said since that line counts, so "no" and then "okay" is
+  not a yes. Then the tools run. A terminal step ends only after that.
+- The running step's own required slots count too, also when `requires` does not
+  list them: they are read back with the rest before an `irreversible` tool, and
+  before a `compensable` one if their gate is `hard`.
 - The caller can still decline, say goodbye or ask something else: `llm`
   rules and interrupts work on a held step. Leaving it logs what was not sent
   as a `DegradedEvent` and tells the Talker not to claim it. A terminal step
@@ -965,7 +1015,7 @@ tool, so it holds wherever the tool runs:
 - A goodbye or silence step cannot ask: what was said before it does not count
   there, but anything but a "yes" said while it runs leaves its tool unsent, even
   a "thanks". A webhook goes by the details, after waiting up to 3 seconds for
-  the verdict on what the caller just said: "stop" alone does not hold it back.
+  the verdict on what the caller just said, and by the go-ahead (see above).
   If a detail is not settled, the event is refused, logged and not tried again.
   When no step sends any of the webhook's requests, it first waits as long for a
   "yes" that is being judged; otherwise the step sends them after that "yes". So
@@ -987,24 +1037,75 @@ tool, so it holds wherever the tool runs:
   call comes back to it. A webhook's run of that pipeline, or of another one
   with the same charge and booking, is refused. A write or python tool counts
   as having an effect unless it says `tier: reversible`.
-- An `on_enter` tool that was sent and failed does not hold the script back (a
-  failed pipeline does), so
-  route on its result and keep it off terminal steps.
+- A step whose `irreversible` tool failed, may have failed or was turned away by
+  `run_once` does not speak its `say_verbatim`, set its `outcome` or, with `auto`,
+  move on. A failed pipeline goes to `on_failure`, and so does a terminal or
+  `auto` step whose tool failed or could not be sent (once per caller turn).
+  Elsewhere, route on the `on_enter` tool's result. `failed: continue` in a
+  pipeline says the failure is fine: the step then counts as done.
 - Give the step a `turn_budget` and `on_failure` so an unanswered question
-  cannot hold the call open. Give the collecting step before it an `on_failure`
-  too: its turn budget otherwise moves the call into the booking step, which
-  sends the tool if its details are settled.
+  cannot hold the call open. Give the collecting step before it an `on_failure` too: its turn budget otherwise moves the call into the
+  booking step, which sends the tool if its details are settled.
 - If the caller cannot supply the key (only a tool or rule sets it, or it is
   picked from a look-up that another step runs), nobody is asked: the tool
   stays unsent and the step's `expr` rules run, so give it a failure route
   such as `not results.hold.ok`.
 - A webhook handler's pipeline is refused and logged as a `DegradedEvent`;
-  the event is not replayed. It checks the details only, so a caller who says
-  "stop" without changing one does not stop it, and it runs after the call has
-  ended too. If a risky tool in it is already being sent by the step, that tool
+  the event is not replayed. For a `compensable` tool it checks the details
+  only, so a caller who says "stop" without changing one does not stop it. It
+  runs after the call has ended too. If a risky tool in it is already being sent by the step, that tool
   and the ones after it are left out and logged.
+- An `irreversible` tool goes out **once per set of these details**, whatever
+  runs it again: a side question, a second webhook, a retry. The step gets the
+  earlier result. New details are a new request, except with `run_once`, where
+  the step then fails. If the playbook can cancel it, name the cancelling tool
+  in `compensate`, or the same details cannot be booked again in that call.
+  A cancellation frees the booking that matched the details when it was sent,
+  else the latest one, and a step asks again before it makes the same booking.
+  The new booking gets a new `Idempotency-Key`, so that the server does not
+  answer it with the cancelled one; a retry keeps its key.
+  If no clear answer came to the cancellation, the booking counts as unknown.
+  That holds for an `irreversible` booking only. A `compensable` one is sent again
+  with its old key, also when another booking was in doubt at the cancellation, so
+  the server may answer with the cancelled booking: make it `irreversible` if that
+  matters.
+  The two wait for each other: a cancellation goes out once a pipeline that
+  books has finished, its slow last tool included. When the caller leaves a step
+  that cancels in `on_enter` during its slow look-up and books again, the new
+  booking waits for that cancellation, which is about the older booking. The
+  tool may not change a detail it `requires` through its `slot_updates`. No other
+  tool of the step should either: the booking may go out again when the call comes
+  back to the step, or its script may be left out. Store the value in another slot.
+- A slot that the request sends but `requires` does not list, such as an optional
+  number of guests, does not make it a new request. When only that changes,
+  nothing is sent and the earlier result counts as a success. List it (the step
+  then asks for it), or change the booking with another tool.
+- A step does not ask again about a booking already made with these details,
+  unless it would also repeat something without `requires`, such as a charge, or
+  cancels that booking first. A step that moves a booking (cancels the old one,
+  then books) can do both once more when the call comes back to it, so leave it
+  on `pipeline.ok`. Put both tools in a pipeline, not in `on_enter`: only there
+  does one "yes" cover cancelling and booking the same details again.
+- Cancel the old booking first. Before the step, look up its id and whether the new
+  day is free, each time: an id kept from an earlier move may be out of date. A
+  cancellation counts for the booking with the current details, so one that comes
+  last is taken for the new booking's. A caller who then moves back to the earlier
+  day ends up with no booking, and with unchanged details the only booking is
+  cancelled. If there may be no old booking, give the cancelling tool a `when` on
+  its id (`when: "slots.old_id"`) and its pipeline step `on: {http_404: continue}`:
+  the id stays in the slot when the new day is refused. Leave `run_once` off the
+  cancelling tool, or a second move does not cancel.
+- A timeout, a 5xx, a lost connection, a run the host cancelled or a detail the
+  caller changed meanwhile means it **may have gone through**, or not as the
+  caller now wants it. It is not sent again: the call goes to `on_failure`, not
+  to the retry or its `on_exhaust`, and the Talker says it could not be
+  confirmed. Write that step's script to match. A 4xx is a plain failure and may
+  be retried. An `irreversible` tool without `requires` is not retried after a
+  timeout or 5xx either. If it is optional, run it in a pipeline with
+  `on: {failed: continue}`: the steps after it then still run.
 - A booking that is on its way cannot be stopped. If the caller says "stop" and
-  then asks for it again, the step sends it again: use `run_once: true`.
+  then asks for it again, an `irreversible` one is not sent again; a
+  `compensable` one is, unless it has `run_once: true`.
 - A pipeline is checked as a whole before its first step, ignoring each
   tool's `when`, so put only always-needed keys on a conditional tool.
 - A step whose `say_verbatim` does not contain the detail cannot read it back
@@ -1019,7 +1120,8 @@ tool, so it holds wherever the tool runs:
 
 Loading fails on an unknown key, on a key only the same pipeline sets, or on
 `requires` without a risky tier. It warns about a risky tool that would run
-with nothing to check. Not checked: a tool run as `middleware.refresh_with`
+with nothing to check, one that sends a slot it does not list, and a later tool
+that changes a detail of an earlier one. Not checked: a tool run as `middleware.refresh_with`
 or as another tool's `compensate`.
 
 ### Loop 2 — the Supervisor (opt-in)

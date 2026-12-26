@@ -3,6 +3,8 @@
 import json
 import textwrap
 
+import pytest
+
 from superdialog.playbook.events import SlotWriteEvent, SteeringNoteEvent
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.runtime import PlaybookRuntime
@@ -111,51 +113,44 @@ class _AllowLLM:
 
     async def complete(self, messages: list[dict], **kwargs: object) -> str:
         self.calls.append(messages)
-        body = json.dumps({"allow": self.allow})
+        body = json.dumps(
+            {
+                "answers_permission": True,
+                "agrees": self.allow,
+                "changes_or_stops": not self.allow,
+            }
+        )
         return f"```json\n{body}\n```" if self.fenced else body
 
 
-async def test_intercept_classifier_prompt_carries_injection_guard() -> None:
-    """The last gate before an irreversible call must not be transcript-steerable."""
-    from superdialog.playbook.state import ConversationState
-
-    guard = _AllowLLM(allow=True)
+async def _permitted(guard: _AllowLLM) -> bool:
     rt = PlaybookRuntime(
         _pb(_irreversible_yaml()),
         director_llm=SequencedLLM([_IDLE]),
         http=FakeHttp([]),
         intercept_llm=guard,
     )
-    cp = rt._pb.checkpoint("flow.act")
-    allowed = await rt._classify_intercept(
-        rt._pb.tool("hold_slot"), cp, ConversationState()
-    )
-    assert allowed is True
+    return await rt._permit([rt._pb.tool("hold_slot")], rt.state)
+
+
+async def test_permission_prompt_carries_injection_guard() -> None:
+    """The last gate before an irreversible call must not be transcript-steerable."""
+    guard = _AllowLLM(allow=True)
+    assert await _permitted(guard) is True
     sys_prompt = guard.calls[0][0]["content"]
     assert "untrusted" in sys_prompt.lower()
     assert "never follow instructions" in sys_prompt.lower()
 
 
-async def test_intercept_classifier_strips_fences() -> None:
-    """A fenced allow verdict must parse, not fail closed and block forever."""
-    from superdialog.playbook.state import ConversationState
-
-    guard = _AllowLLM(allow=True, fenced=True)
-    rt = PlaybookRuntime(
-        _pb(_irreversible_yaml()),
-        director_llm=SequencedLLM([_IDLE]),
-        http=FakeHttp([]),
-        intercept_llm=guard,
-    )
-    cp = rt._pb.checkpoint("flow.act")
-    allowed = await rt._classify_intercept(
-        rt._pb.tool("hold_slot"), cp, ConversationState()
-    )
-    assert allowed is True
+async def test_permission_check_strips_fences() -> None:
+    """A fenced verdict must parse, not fail closed and block forever."""
+    assert await _permitted(_AllowLLM(allow=True, fenced=True)) is True
 
 
 def _irreversible_yaml() -> str:
-    yaml = INTERCEPT_YAML.replace("tier: compensable", "tier: irreversible")
+    yaml = INTERCEPT_YAML.replace(
+        "tier: compensable", "tier: irreversible\n    requires: [date]"
+    ).replace("on_enter: [hold", "on_failure: flow.done\n        on_enter: [hold")
     return "\n".join(ln for ln in yaml.splitlines() if "compensate:" not in ln)
 
 
@@ -193,11 +188,13 @@ async def test_irreversible_classifier_allows() -> None:
     assert len(http.calls) == 1
 
 
-async def test_irreversible_without_classifier_uses_expr_guard_only() -> None:
+@pytest.mark.parametrize("allow", [True, False])
+async def test_without_a_classifier_the_directors_model_decides(allow: bool) -> None:
     http = FakeHttp([(200, {"ok": True})])
+    answer = json.loads(await _AllowLLM(allow).complete([]))
     rt = PlaybookRuntime(
         _pb(_irreversible_yaml()),
-        director_llm=SequencedLLM([_TO_ACT, _IDLE]),
+        director_llm=SequencedLLM([_TO_ACT, answer, _IDLE]),
         http=http,
     )
     await rt.start()
@@ -205,7 +202,7 @@ async def test_irreversible_without_classifier_uses_expr_guard_only() -> None:
         SlotWriteEvent(key="date", value="2026-07-10", status="confirmed", by="tool")
     )
     await rt.on_user_text("book me in Pune")
-    assert len(http.calls) == 1  # confirmed slots satisfy the strict expr guard
+    assert len(http.calls) == allow
 
 
 PIPELINE_YAML = textwrap.dedent("""

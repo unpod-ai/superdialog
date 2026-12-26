@@ -7,13 +7,18 @@ import json
 import logging
 import re
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, Field
 
 from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._canon import canonical_json
-from ._guidelines import DATE_DISCIPLINE, datetime_anchor_line, normalize_date
+from ._guidelines import (
+    DATE_DISCIPLINE,
+    datetime_anchor_line,
+    names_value,
+    normalize_date,
+)
 from .events import (
     AdvanceEvent,
     AgreementEvent,
@@ -24,15 +29,19 @@ from .events import (
 )
 from .expr import ExprError, evaluate
 from .holds import (
+    CORRECTING,
+    DENY_PREFIX,
     Hold,
     agrees,
     caller_left,
     find_hold,
     needs_text,
+    opens_with_yes,
+    tool_waits,
     unsent_tools,
     with_tool_slots,
 )
-from .models import Checkpoint, Playbook, SlotSpec
+from .models import AdvanceRule, Checkpoint, Playbook, SlotSpec
 from .state import ConversationState, SlotValue, _ekey
 
 if TYPE_CHECKING:
@@ -69,6 +78,10 @@ class DirectorDecision(BaseModel):
     # detour we are already inside): the runtime must hold the detour open
     # this turn instead of forcing the resume return.
     detour_continues: bool = False
+    # An expr rule of this detour step held before the caller spoke. The verdict
+    # ran so that they are heard; if nothing routed, the runtime leaves through
+    # that rule: no forced return to the step it left.
+    exit_open: bool = False
     #: Known details the caller (or just the model) gave again: no event.
     repeated: list[str] = Field(default_factory=list)
 
@@ -276,6 +289,22 @@ def _confirmed_goodbye(text: str) -> bool:
     return bool(_clear_goodbye(t) or _EXPLICIT_CLOSE_RE.search(t))
 
 
+#: The caller wants no further contact. One more question is wrong then, even
+#: when a goodbye interrupt is what closes the call. A false match only skips
+#: that question.
+_OPT_OUT_RE = re.compile(
+    # "don't ever call", "no more calls", "not at all interested"
+    r"\b(?:no|not|never|dont|\w+n['’]t)[\s-]+(?:\w+\s+){0,4}?"
+    r"(?:call(?:s|ing)?|ring(?:ing)?|phon(?:e|ing)|contact(?:ing)?|interested)\b"
+    r"|\b(?:stop|quit)\s+(?:call|ring|phon|contact)ing\b"
+    r"|\b(?:remove|delete)\s+(?:me|my)\b|\btake\s+(?:me|my\s+\w+)\s+off\b"
+    r"|\bunsubscribe\b"
+    r"|\b(?:call|phone)\s+(?:mat|na)\b|\binterest(?:ed)?\s+nahin?\b"
+    r"|(?:कॉल|फोन|फ़ोन)\s*(?:मत|नहीं|न\s)|(?:इंटरेस्ट|रुचि)\s*नहीं",
+    re.IGNORECASE,
+)
+
+
 #: G37 anchor modes: shadow audits mismatches, enforce rejects them, off skips.
 AnchorMode = Literal["off", "shadow", "enforce"]
 
@@ -291,19 +320,39 @@ def _norm(text: Any) -> str:
 
 
 def _with_slot_writes(
-    state: ConversationState, writes: list[Event]
+    pb: Playbook, state: ConversationState, writes: list[Event]
 ) -> ConversationState:
-    """A copy of ``state`` with ``writes`` applied (fold semantics for slots)."""
+    """A copy of ``state`` with ``writes`` applied (fold semantics; no moves): a
+    provisional write never downgrades a confirmed slot, and a new value drops
+    what it ``invalidates``."""
     out = state.model_copy(deep=True)
     for e in writes:
-        if isinstance(e, SlotWriteEvent):
-            out.slots[_ekey(e.entity, e.key)] = SlotValue(
-                value=e.value,
-                status=e.status,
-                by=e.by,
-                version=out.version,
-                entity=e.entity,
-            )
+        if isinstance(e, AgreementEvent):
+            out.agree(e)
+        if not isinstance(e, SlotWriteEvent):
+            continue
+        skey = _ekey(e.entity, e.key)
+        existing = out.slots.get(skey)
+        if (
+            existing
+            and existing.status == "confirmed"
+            and e.status == "provisional"
+            and not e.correction
+        ):
+            continue
+        out.slots[skey] = SlotValue(
+            value=e.value,
+            status=e.status,
+            by=e.by,
+            version=out.version,
+            entity=e.entity,
+        )
+        spec = pb.slot_spec(e.key)
+        if spec and not (existing and existing.value == e.value):
+            for dep in spec.invalidates:
+                if dep != e.key:
+                    out.slots.pop(_ekey(e.entity, dep), None)
+                    out.tool_results.pop(dep, None)
     return out
 
 
@@ -595,15 +644,6 @@ def _verdict_prompt(
         if resolve_lines
         else ""
     )
-    # Compact outcome summary only (ok/status), never the data payload:
-    # result-dependent rules must be judged on what the tools actually did.
-    tool_lines = (
-        "\n".join(
-            f"- {key}: ok={r.ok} status={r.status}"
-            for key, r in state.tool_results.items()
-        )
-        or "(none)"
-    )
     # Lazy like the other render import in this module: keeps the module
     # graph flat (render imports models, as does this file).
     from .render import visible_transcript
@@ -661,7 +701,7 @@ def _verdict_prompt(
         # Canonical bytes: same known-slots ⇒ same prompt bytes, so provider
         # prompt caching survives dict-iteration-order accidents.
         + f"Already known: {canonical_json(known)}\n"
-        f"Tool results:\n{tool_lines}"
+        f"Tool results:\n{state.outcome_lines()}"
     )
     return [
         {
@@ -743,11 +783,17 @@ def _ending_classifier_prompt(
 class _PipelineNs:
     """expr namespace: pipeline.ok / pipeline.failed over the 'pipeline' result key.
 
+    Only a result of this visit to the step counts: the key is shared, so an
+    earlier step's success would otherwise pass for one that never ran. A step
+    without a pipeline (``own`` False) has none to run and reads the last result.
+
     Holds only two booleans — no state reference — as sandbox defense in depth.
     """
 
-    def __init__(self, state: ConversationState) -> None:
+    def __init__(self, state: ConversationState, own: bool) -> None:
         result = state.tool_results.get("pipeline")
+        if own and result and result.version <= state.checkpoint_entered_version:
+            result = None
         self.ok = bool(result and result.ok)
         self.failed = bool(result and not result.ok)
 
@@ -913,8 +959,12 @@ class Director:
 
     def _goodbye_interrupt(self):
         """The interrupt that ends the call on a caller goodbye, if the playbook
-        declares one (a bye-ish trigger routing to a terminal checkpoint)."""
-        for i in self._pb.interrupts:
+        declares one (a bye-ish trigger routing to a terminal checkpoint).
+
+        One that says so in its id comes first: an opt-out's ``when`` may mention
+        goodbyes only to exclude them.
+        """
+        for i in sorted(self._pb.interrupts, key=lambda i: "bye" not in i.id.lower()):
             if not i.is_goodbye:
                 continue
             try:
@@ -991,20 +1041,30 @@ class Director:
                 return False
         return True
 
+    @staticmethod
+    def _holds(rule: AdvanceRule, cp: Checkpoint, state: ConversationState) -> bool:
+        """Whether an expr rule's ``when`` is true on ``state``."""
+        pipeline = _PipelineNs(state, own=bool(cp.pipeline))
+        try:
+            return bool(evaluate(rule.when, state, extra={"pipeline": pipeline}))
+        except ExprError:
+            return False
+
     def _expr_advance(
-        self, cp: Checkpoint, state: ConversationState, cp_ref: str
+        self,
+        cp: Checkpoint,
+        state: ConversationState,
+        cp_ref: str,
+        unless: Sequence[ConversationState] = (),
     ) -> list[Event]:
-        """Evaluate expr rules; first matching rule in author order wins."""
+        """Evaluate expr rules; first matching rule in author order wins. Rules
+        that also hold on one of the ``unless`` states are passed over."""
         for rule in cp.advance_when:
-            if rule.judge != "expr":
+            if rule.judge != "expr" or any(self._holds(rule, cp, s) for s in unless):
                 continue
-            try:
-                fired = bool(
-                    evaluate(rule.when, state, extra={"pipeline": _PipelineNs(state)})
-                )
-            except ExprError:
-                fired = False
-            if fired and self._requires_met(rule.requires, cp, state):
+            if self._holds(rule, cp, state) and self._requires_met(
+                rule.requires, cp, state
+            ):
                 events: list[Event] = [
                     SlotWriteEvent(
                         key=k,
@@ -1026,6 +1086,33 @@ class Director:
                 )
                 return events
         return []
+
+    def _answer_advance(
+        self,
+        cp: Checkpoint,
+        state: ConversationState,
+        cp_ref: str,
+        said: list[Event],
+        after: ConversationState,
+    ) -> list[Event]:
+        """The expr rule that the caller's own answer made true, if any.
+
+        ``said`` are the slot writes of this turn that came from their words,
+        ``state`` is without them and ``after`` with them. Passed over are rules
+        that held before, and rules that any other value would satisfy too
+        ("phone is not None"): neither says which way the caller answered.
+        """
+        if tool_waits(self._pb, after):
+            return []
+        other = [
+            e.model_copy(
+                update={"value": not e.value if isinstance(e.value, bool) else "?"}
+            )
+            for e in said
+            if isinstance(e, SlotWriteEvent)
+        ]
+        any_answer = _with_slot_writes(self._pb, state, other)
+        return self._expr_advance(cp, after, cp_ref, unless=(state, any_answer))
 
     def _bare_affirmation_advance(
         self, cp: Checkpoint, state: ConversationState, cp_ref: str
@@ -1153,9 +1240,25 @@ class Director:
         else:
             promoted = self._readback_promotions(cp, state)
         if not promoted:
-            return await self._evaluate(cp, cp_ref, state, expr_only, held)
+            # On a detour the rule may have held before the caller got a word in:
+            # hear them before the runtime leaves through it.
+            exit_open = (
+                not (expr_only or held)
+                and state.entered_via_resume
+                and bool(state.resume_stack)
+                and bool(self._expr_advance(cp, state, cp_ref))
+                and not unsent_tools(self._pb, state)  # else the rules wait
+            )
+            decision = await self._evaluate(
+                cp, cp_ref, state, expr_only, held or exit_open
+            )
+            return decision.model_copy(update={"exit_open": exit_open})
         decision = await self._evaluate(
-            cp, cp_ref, _with_slot_writes(state, promoted), expr_only, held
+            cp,
+            cp_ref,
+            _with_slot_writes(self._pb, state, promoted),
+            expr_only,
+            held,
         )
         if decision.degraded:
             return decision
@@ -1177,18 +1280,21 @@ class Director:
         reads back only what was taken back.
         """
         asked = unsent_tools(self._pb, state)
-        details = {k for t in asked for k in t.requires}
+        details = {k for t in asked for k in t.requires} | set(hold.unconfirmed)
         seen = max(
             state.checkpoint_entered_version,
             *(state.slots[k].version for k in details if k in state.slots),
             state.steering_version if state.steering_kind == "repair" else 0,
-            state.taken_back,
+            state.disagreed_at,
         )
         if (
             (cp.strict and not hold.taken_back)
             or hold.missing
+            or self._owes_own_detail(state)
             or state.spoke_from_version < seen
-            or not agrees(_whole_answer(state))
+            or not self._said_yes(
+                state, details, {t.tier for t in asked} == {"irreversible"}
+            )
         ):
             return []
         confirmed: list[Event] = [
@@ -1209,9 +1315,64 @@ class Director:
         yes = AgreementEvent(given=True, tools=[t.id for t in asked] if other else [])
         return [*confirmed, yes]
 
-    def _line_can_ask(
-        self, key: str, cp: Checkpoint, state: ConversationState
-    ) -> bool:
+    def _owes_own_detail(self, state: ConversationState) -> bool:
+        """The caller has yet to give a required detail of the current step, so
+        a "yes" may be to that question. Not one that a tool of the step writes."""
+        if state.checkpoint_id is None:
+            return False
+        cp = self._pb.checkpoint(state.checkpoint_id)
+        looked_up = {k for t in self._pb.step_tools(cp) for k in t.slot_updates}
+        return any(
+            s.required
+            and not s.authoritative
+            and _ekey(cp.entity, k) not in looked_up
+            and not state.filled([k], entity=cp.entity)
+            for k, s in cp.slots.items()
+        )
+
+    def _said_yes(self, state: ConversationState, keys: set[str], judged: bool) -> bool:
+        """The caller's answer is a yes. It may say more when the tools that wait
+        for it are ``judged`` by the permission check as well, unless a compensable
+        one, which is not, goes by one of these details (storage ``keys``) too."""
+        shared = any(
+            t.tier == "compensable" and (not t.requires or keys & set(t.requires))
+            for t in self._pb.tools
+        )
+        yes = opens_with_yes if judged and not shared else agrees
+        return yes(_whole_answer(state))
+
+    def _agreed_unasked(
+        self, rule: AdvanceRule, cp: Checkpoint, state: ConversationState
+    ) -> list[Event]:
+        """The "yes" to a read-back the Talker gave before it was told to.
+
+        The Director took it for ``rule``. Only for details of an irreversible
+        tool that the Talker's last line named: the permission check still judges
+        the go-ahead for exactly these before anything is sent.
+        """
+        slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in rule.requires}
+        heard = max(state.checkpoint_entered_version, state.disagreed_at)
+        lines = [m.text for m in state.transcript if m.role == "assistant"]
+        return [
+            SlotWriteEvent(
+                key=key,
+                value=slot.value,
+                status="confirmed",
+                by="director",
+                entity=cp.entity,
+            )
+            for key, slot in slots.items()
+            if slot is not None
+            and slot.value is not None
+            and slot.status == "provisional"
+            and self._pb.read_back(key, cp)
+            and names_value(lines[-1] if lines else "", slot.value)
+            and state.spoke_from_version >= max(heard, slot.version)
+            and self._said_yes(state, {_ekey(cp.entity, key)}, judged=True)
+            and self._line_can_ask(key, cp, state)
+        ]
+
+    def _line_can_ask(self, key: str, cp: Checkpoint, state: ConversationState) -> bool:
         """Whether the step's line can have read ``key`` back: the Talker's own
         words, or a script that comes out different without the value."""
         if not cp.say_verbatim:
@@ -1254,7 +1415,7 @@ class Director:
             return []
         said = _last_user_text(state)
         bare = _BARE_AFFIRMATION_RE.fullmatch(said.strip()) is not None
-        agreed = agrees(_whole_answer(state)) and "still need: " not in note
+        nothing_missing = "still need: " not in note
         events: list[Event] = []
         read_back: set[str] = set()
         guarded = {k for t in self._pb.tools for k in t.requires}
@@ -1265,8 +1426,10 @@ class Director:
             existing = state.slots.get(_ekey(cp.entity, key))
             if existing is None or existing.status != "provisional":
                 continue
+            stored, judged = _ekey(cp.entity, key), self._pb.read_back(key, cp)
             asked = (
-                agreed
+                nothing_missing
+                and self._said_yes(state, {stored}, judged)
                 and state.spoke_from_version
                 >= max(state.steering_version, existing.version)
                 and self._line_can_ask(key, cp, state)
@@ -1284,7 +1447,7 @@ class Director:
             )
             read_back.add(_ekey(cp.entity, key))
         if (
-            0 < state.taken_back <= state.spoke_from_version
+            0 < state.disagreed_at <= state.spoke_from_version
             and (given := guarded & state.slots.keys())
             and given <= read_back
         ):
@@ -1299,15 +1462,15 @@ class Director:
         expr_only: bool,
         held: bool = False,
     ) -> DirectorDecision:
+        """One evaluation; ``held``: the caller is heard before the step is left,
+        so the LLM-free shortcuts do not apply."""
         # Refused, but tried again: results on record are of an earlier visit.
         refused = (
             find_hold(self._pb, state) is None
             and unsent_tools(self._pb, state)
             and not caller_left(self._pb, state)
         )
-        expr_events = (
-            [] if held or refused else self._expr_advance(cp, state, cp_ref)
-        )
+        expr_events = [] if held or refused else self._expr_advance(cp, state, cp_ref)
         if expr_events:
             return DirectorDecision(events=expr_events)
         if expr_only:
@@ -1378,6 +1541,24 @@ class Director:
                 continue
             coerced = _coerce_slot(value, slot_spec, state.now)
             if coerced is _INVALID:
+                was = state.slots.get(_ekey(cp.entity, key))
+                if (
+                    was is not None
+                    and self._pb.read_back(key, cp)
+                    and not agrees(_whole_answer(state))  # else the model repeats it
+                ):
+                    # "Yes, Monday the 5th" when it is a Tuesday: no yes to the old
+                    # value, which is read back again.
+                    events.append(
+                        SlotWriteEvent(
+                            key=key,
+                            value=was.value,
+                            status="provisional",
+                            by="director",
+                            entity=cp.entity,
+                            correction=True,
+                        )
+                    )
                 continue  # bad cast / enum miss: treat as not extracted
             if slot_spec.resolve_from is not None and str(
                 coerced
@@ -1456,6 +1637,7 @@ class Director:
                     correction=correction,
                 )
             )
+        said = list(events)  # what follows is not the caller's answer
         # F2: behavior-derived language slots. The SLOT RULE forbids inferring
         # 'Hindi' from the caller merely speaking Hindi, so language slots
         # structurally miss unless the caller names one (six eval cases lost
@@ -1488,27 +1670,8 @@ class Director:
                         entity=cp.entity,
                     )
                 )
-        # apply slot writes to a copy so requires sees them (fold semantics:
-        # a provisional write never downgrades an existing confirmed slot)
-        peek = state.model_copy(deep=True)
-        for e in events:
-            if isinstance(e, SlotWriteEvent):
-                skey = _ekey(e.entity, e.key)
-                existing = peek.slots.get(skey)
-                if (
-                    existing
-                    and existing.status == "confirmed"
-                    and e.status == "provisional"
-                    and not e.correction
-                ):
-                    continue
-                peek.slots[skey] = SlotValue(
-                    value=e.value,
-                    status=e.status,
-                    by="director",
-                    version=peek.version,
-                    entity=e.entity,
-                )
+        # apply slot writes to a copy so requires and expr rules see them
+        peek = _with_slot_writes(self._pb, state, events)
 
         interrupt_id = verdict.get("interrupt")
         gb = self._goodbye_interrupt()
@@ -1572,9 +1735,11 @@ class Director:
                     )
                 )
             waiting = self._pb.checkpoint(cp_ref).terminal  # or it would have ended
-            if spec is not None and (
-                spec.to == cp_ref or spec.to in state.resume_stack
-            ) and not (waiting and gb is not None and spec.id == gb.id):
+            if (
+                spec is not None
+                and (spec.to == cp_ref or spec.to in state.resume_stack)
+                and not (waiting and gb is not None and spec.id == gb.id)
+            ):
                 # Already at (or inside the detour of) this interrupt's target.
                 # Re-firing would push the current step onto its own resume
                 # stack and later "resume" back to itself, stranding the real
@@ -1603,6 +1768,9 @@ class Director:
                 # QA calls and in the disconnect eval suite), and a wrap
                 # aimed at slots this step can't ask for finishes nothing.
                 # The one-shot marker lets the next goodbye through.
+                # Only a plain goodbye waits: an opt-out or any other interrupt
+                # is honored at once, whatever its `when` text mentions. Nor
+                # does one wait on a step that a rule is about to leave.
                 missing = [
                     k
                     for k, s in cp.slots.items()
@@ -1611,6 +1779,10 @@ class Director:
                 wrap_pending = (state.steering_note or "").startswith(_WRAP_MARKER)
                 if (
                     missing
+                    and gb is not None
+                    and spec.id == gb.id
+                    and not _OPT_OUT_RE.search(_last_user_text(state))
+                    and not self._expr_advance(cp, peek, cp_ref)
                     and not held  # already asked for; the caller still leaves
                     and not wrap_pending
                     and self._pb.checkpoint(spec.to).terminal
@@ -1680,6 +1852,13 @@ class Director:
             )
             if rule is None and same_target:
                 rule = same_target[0]
+                changed = {e.key for e in said if isinstance(e, SlotWriteEvent)}
+                agreed = self._agreed_unasked(rule, cp, state)
+                if not (held or changed & set(rule.requires)):
+                    settled = _with_slot_writes(self._pb, peek, agreed)
+                    if self._requires_met(rule.requires, cp, settled):
+                        events += agreed
+                        peek = settled
             if rule is not None:
                 if self._requires_met(rule.requires, cp, peek):
                     # End-on-frustration guard: if the engine just flagged a
@@ -1690,11 +1869,30 @@ class Director:
                         self._pb.checkpoint(rule.to).terminal
                         and state.steering_kind == "repair"
                         and state.steering_note
+                        # Once: the next time they mean it. A note about a tool
+                        # is not about the caller, unless it hides one that is.
+                        and state.steering_note != _RECOVER_NOTE
+                        and (
+                            CORRECTING in state.steering_note
+                            or not state.steering_note.startswith(DENY_PREFIX)
+                        )
                     ):
                         events.append(
                             SteeringNoteEvent(text=_RECOVER_NOTE, kind="repair")
                         )
                         return DirectorDecision(events=events, repeated=repeated)
+                    # What the caller just said made an authored rule true: it is
+                    # the deterministic reading of their answer, the target only
+                    # a guess.
+                    unspoken = _with_slot_writes(self._pb, state, events[len(said) :])
+                    answer = self._answer_advance(cp, unspoken, cp_ref, said, peek)
+                    if any(
+                        isinstance(e, AdvanceEvent) and e.to_checkpoint != rule.to
+                        for e in answer
+                    ):
+                        return DirectorDecision(
+                            events=[*events, *answer], repeated=repeated
+                        )
                     # Computed before rule.set writes — a rule's own set:
                     # stamp must not vouch for its advance; clause (c)
                     # evidence is caller-derived verdict extraction only.
@@ -1739,7 +1937,10 @@ class Director:
                 else:
                     events.append(
                         SteeringNoteEvent(
-                            text=self._steer_text(rule.requires, cp, peek), kind="steer"
+                            text=self._steer_text(
+                                rule.requires, cp, peek, verdict.get("slots") or {}
+                            ),
+                            kind="steer",
                         )
                     )
             else:
@@ -1797,12 +1998,17 @@ class Director:
         return DirectorDecision(events=events, repeated=repeated)
 
     def _steer_text(
-        self, requires: list[str], cp: Checkpoint, state: ConversationState
+        self,
+        requires: list[str],
+        cp: Checkpoint,
+        state: ConversationState,
+        heard: dict[str, Any],
     ) -> str:
         """Name the unmet requires keys, using the same per-slot gate basis as
         ``_requires_met``. A hard slot is unmet when absent OR not confirmed; a
         soft slot only when absent. A read-back also takes in the other details
-        the caller will have to agree to, so they are asked once.
+        the caller will have to agree to, so they are asked once. The Talker saw
+        what the caller said, so say so when ``heard`` holds no usable value.
         """
         slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in requires}
         missing = [k for k, slot in slots.items() if slot is None]
@@ -1818,7 +2024,13 @@ class Director:
             )
         ]
         needs = needs_text(missing, unconfirmed)
-        return f"{_STEER_PREFIX} — {needs}. Ask for these naturally."
+        how = "Ask for these naturally."
+        if not missing:
+            how = "Read them back in one line and ask whether that is right."
+        elif unclear := [k for k in missing if heard.get(k) and not _is_junk(heard[k])]:
+            how += f" What they said for {', '.join(unclear)} was not clear enough"
+            how += " to use: do not repeat it as settled, ask for it again."
+        return f"{_STEER_PREFIX} — {needs}. {how}"
 
 
 def _same_decision(llm: dict[str, Any], routed: dict[str, Any] | None) -> bool:

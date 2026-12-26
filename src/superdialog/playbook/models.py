@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import warnings
+from itertools import combinations
 from typing import Any, Literal, Union
 
 import yaml
@@ -314,7 +315,10 @@ class ToolSpec(BaseModel):
     # and — deliberately — never activates the interception guard, so
     # unannotated playbooks behave exactly as before.
     tier: Literal["reversible", "compensable", "irreversible"] | None = None
-    compensate: str | None = None  # tool id that undoes an ok result on rewind
+    # Tool id that undoes an ok result: on rewind for a compensable tool. An
+    # irreversible one is never undone by the engine, but once the playbook ran
+    # this tool the same details may be sent again (cancel, then book again).
+    compensate: str | None = None
     # Slots this tool must not run without, checked wherever it runs (on_enter,
     # pipeline, webhook handler): the step that runs a tool is rarely the step
     # that collected its details. Keys are storage keys, exactly what the tool's
@@ -693,9 +697,10 @@ class Playbook(BaseModel):
                     f"tool {t.id!r}: store_response_as 'pipeline' is reserved"
                 )
             if t.compensate:
-                if t.tier != "compensable":
+                if t.tier not in ("compensable", "irreversible"):
                     raise ValueError(
-                        f"tool {t.id!r}: compensate requires tier 'compensable'"
+                        f"tool {t.id!r}: compensate requires tier 'compensable' "
+                        "or 'irreversible'"
                     )
                 if t.compensate == t.id:
                     raise ValueError(f"tool {t.id!r}: compensate cannot be itself")
@@ -746,6 +751,11 @@ class Playbook(BaseModel):
                 raise ValueError(
                     f"tool {t.id!r}: requires is only checked for tier "
                     "'compensable' or 'irreversible'"
+                )
+            if t.tier == "irreversible" and (own := t.slot_updates.keys() & t.requires):
+                raise ValueError(
+                    f"tool {t.id!r}: slot_updates changes {sorted(own)}, which it "
+                    "requires, so it would be sent again; store it in another slot"
                 )
             for req in t.requires:
                 if req not in settable and req not in writers:
@@ -825,10 +835,41 @@ class Playbook(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _check_webhook_details(self) -> "Playbook":
-        """A webhook cannot ask the caller, so its tool needs the details agreed
-        to earlier. If no step runs that tool, the author has to say how."""
+    def _check_irreversible_tools(self) -> "Playbook":
+        """What an irreversible tool needs to be asked about and to fail well.
+
+        A webhook cannot ask the caller, so its tool needs the details agreed to
+        earlier. If no step runs that tool, the author has to say how."""
         in_steps = self.tools_in_steps()
+        for t in self.tools:
+            if t.tier == "irreversible" and not t.requires:
+                raise ValueError(
+                    f"tool {t.id!r} is irreversible: list the details the caller "
+                    "has to agree to in `requires`"
+                )
+        for jid, j in self.journeys.items():
+            for cp in j.checkpoints:
+                steps = self.pipeline(cp.pipeline).steps if cp.pipeline else []
+                for t in self.step_tools(cp):
+                    if t.tier != "irreversible":
+                        continue
+                    if t.id in cp.on_enter and t.id in {s.tool for s in steps}:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r} twice: "
+                            "keep it in `on_enter` or in the pipeline"
+                        )
+                    if cp.strict:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r} but is "
+                            "`strict`: it only speaks its own line, so it cannot "
+                            "ask the caller whether to go ahead"
+                        )
+                    if not cp.on_failure:
+                        raise ValueError(
+                            f"{jid}.{cp.id} runs irreversible tool {t.id!r}: set "
+                            "`on_failure` to the step that says it was not done, or "
+                            "could not be confirmed"
+                        )
         for h in self.handlers:
             for tool in (self.tool(s.tool) for s in self.pipeline(h.pipeline).steps):
                 if tool.tier != "irreversible":
@@ -876,7 +917,39 @@ class Playbook(BaseModel):
                     t.id,
                     t.tier,
                 )
+        self._warn_details()
         return self
+
+    def _warn_details(self) -> None:
+        """What an irreversible tool sends once is told apart by ``requires``."""
+        tools = {t.id: t for t in self.tools if t.tier == "irreversible" and t.requires}
+        for t in tools.values():
+            used = set(re.findall(r"(?<![\w./-])slots\.(\w+)", str([t.url, t.body])))
+            if unlisted := sorted(used - set(t.requires)):
+                _log.warning(
+                    "[playbook] tool %r sends %s, not listed in its `requires`: when "
+                    "only that changes, it is not sent again",
+                    t.id,
+                    unlisted,
+                )
+        runs = {p.id: [s.tool for s in p.steps] for p in self.pipelines}
+        steps = [
+            [*cp.on_enter, *runs.get(cp.pipeline or "", ())]
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+        ]
+        later = {p for run in [*runs.values(), *steps] for p in combinations(run, 2)}
+        for first, then in sorted(later):
+            if first in tools and (
+                own := self.tool(then).slot_updates.keys() & tools[first].requires
+            ):
+                _log.warning(
+                    "[playbook] tool %r changes %s, which %r before it requires: it "
+                    "would be sent again; store it in another slot",
+                    then,
+                    sorted(own),
+                    first,
+                )
 
     # -- io -------------------------------------------------------------------
     @classmethod

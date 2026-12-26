@@ -2456,8 +2456,8 @@ middleware:
   refresh_with: action-auth-refresh
 env:
   API_BASE_URL: https://api.teetime.golfai.in/v1
-  CLIENT_ID: gai_78304f562b04b4a796349b74d84ebc95
-  CLIENT_SECRET: 03d07cb54683ce0591f151df8894032ff1db26c5dcfedf43
+  CLIENT_ID: your-client-id
+  CLIENT_SECRET: your-client-secret
   ACCESS_TOKEN: ''
   REFRESH_TOKEN: ''
   radius_km: '20'

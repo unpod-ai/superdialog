@@ -10,6 +10,9 @@ pipeline RetrySpec (<=11 rounds) x middleware replay (<=3 executions/step) x
 transport retries (<=3 attempts) = up to ~99 HTTP attempts. Acceptable without
 an extra cap because transport retries fire only on connection-level exceptions
 (a dead host fails fast) and timeouts are never retried.
+
+An irreversible tool is sent once per set of its ``requires`` values. A request
+that may have gone through is never repeated, by any of the three.
 """
 
 from __future__ import annotations
@@ -20,7 +23,9 @@ import logging
 import random
 import re
 from collections import defaultdict
-from typing import Any, Awaitable, Callable, Protocol
+from collections.abc import Collection, Mapping
+from contextlib import contextmanager
+from typing import Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import anyio
@@ -32,13 +37,14 @@ from ._ssrf import validate_url
 from .events import (
     EnvWriteEvent,
     Event,
+    Request,
     SlotWriteEvent,
     ToolCallEvent,
     ToolResultEvent,
 )
 from .expr import ExprError, evaluate
 from .models import SAFE_HTTP_METHODS, SlotSpec, ToolSpec
-from .state import ConversationState
+from .state import ConversationState, matching, sent_key
 
 HttpFn = Callable[..., Awaitable[tuple[int, Any]]]
 
@@ -79,6 +85,49 @@ def _is_timeout(exc: BaseException) -> bool:
     HTTP callable is injected, so the concrete exception type is host-defined.
     """
     return isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__
+
+
+#: Exceptions raised before a request goes out, by name: see ``_is_timeout``.
+_NOT_SENT = {
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ConnectionRefusedError",
+    "ClientConnectorError",
+    "gaierror",
+    "InvalidURL",
+    "UnsupportedProtocol",
+    "LocalProtocolError",
+    "UnicodeEncodeError",
+}
+#: Connections lost under way, in httpx, aiohttp, requests and urllib3.
+_LOST = {
+    "TransportError",
+    "ClientConnectionError",
+    "ClientPayloadError",
+    "ConnectionError",
+    "ChunkedEncodingError",
+    "ProtocolError",
+}
+
+
+def _names(exc: BaseException) -> set[str]:
+    return {c.__name__ for c in type(exc).__mro__}
+
+
+def _status(exc: BaseException) -> int:
+    """The HTTP status an httpx, requests or aiohttp exception carries, or 0."""
+    for source in (getattr(exc, "response", None), exc):
+        for name in ("status_code", "status"):
+            status = getattr(source, name, None)
+            if isinstance(status, int):
+                return status
+    return 0
+
+
+def _may_have_sent(exc: BaseException) -> bool:
+    """False only when the request certainly never left."""
+    return _NOT_SENT.isdisjoint(_names(exc))
 
 
 _CASTS: dict[str, Callable[[Any], Any]] = {
@@ -239,7 +288,7 @@ def _field_update_events(spec: ToolSpec, data: Any) -> list[Event]:
     return events
 
 
-def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
+def _idempotency_key(spec: ToolSpec, url: str, body: Any, undone: int = 0) -> str:
     """Deterministic idempotency key for a side-effecting tool call.
 
     Keyed on the tool id + rendered request (method, url, body) so a retried or
@@ -249,14 +298,30 @@ def _idempotency_key(spec: ToolSpec, url: str, body: Any) -> str:
     refresh → replay) keeps the same key. canonical_json emits byte-identical
     output to the json.dumps call it replaced, so keys are stable across
     deploys.
+
+    ``undone`` is how often this request was done and then undone. To book the
+    same again after a cancellation is a new operation: with the old key the
+    server would answer with the cancelled booking.
     """
-    payload = canonical_json([spec.id, spec.method.upper(), url, body])
+    request = [spec.id, spec.method.upper(), url, body]
+    payload = canonical_json([*request, undone] if undone else request)
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def details_of(spec: ToolSpec, state: ConversationState) -> dict[str, Any] | None:
+    """What an irreversible ``spec`` would be sent with now; None for others."""
+    if spec.tier != "irreversible" or not spec.requires:
+        return None
+    return {k: s.value if (s := state.slots.get(k)) else None for k in spec.requires}
 
 
 def skips(spec: ToolSpec, state: ConversationState) -> bool:
     """True when run_once/when policies mean ``spec`` would not run now."""
-    if spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+    if (
+        spec.run_once
+        and state.tool_call_counts.get(spec.id, 0) > 0
+        and details_of(spec, state) is None  # else see ``ToolExecutor._earlier``
+    ):
         return True
     if not spec.when:
         return False
@@ -275,22 +340,124 @@ class ToolExecutor:
         python_tools: dict[str, PythonToolFn] | None = None,
         *,
         allow_private_hosts: bool = False,
+        cancel_tools: Collection[str] = (),
+        tied: Mapping[str, list[str]] | None = None,
+        cancelled_by: Mapping[str, str] | None = None,
     ) -> None:
         self._http = http
+        self._cancel_tools = cancel_tools  # they cancel an irreversible request
+        self._tied = tied or {}  # tools that cancel or can be cancelled -> details
+        self._cancelled_by = cancelled_by or {}  # tool -> the one that cancels it
         self._python_tools = python_tools or {}
         # Strict by default: block private/loopback/metadata targets in rendered
         # tool URLs. Local-dev hosts hitting localhost mocks opt out.
         self._allow_private_hosts = allow_private_hosts
+        self._sending: set[str] = set()  # irreversible requests under way
+        # Those cut off by a cancelled run, for the caller to log.
+        self.cut_off: list[Event] = []
+
+    @contextmanager
+    def _send(self, spec: ToolSpec, key: str, events: list[Event]) -> Iterator[None]:
+        """Mark an irreversible request, whose call is in ``events``, as under
+        way. Cut off, it (or the cancellation of one) may have gone through."""
+        if not key and spec.id not in self._cancel_tools:
+            yield
+            return
+        self._sending.add(key)
+        try:
+            yield
+        except Exception:
+            raise  # the caller sees to it
+        except BaseException:
+            unknown = ToolResultEvent(
+                tool=spec.id,
+                store_as=spec.store_response_as,
+                ok=False,
+                error="cut off while being sent",
+                unknown=True,
+            )
+            self.cut_off += [*events, unknown]
+            raise
+        finally:
+            self._sending.discard(key)
+
+    def _request(
+        self, spec: ToolSpec, url: str, body: Any, state: ConversationState, run: str
+    ) -> Request | None:
+        """What tells ``state.requests`` which booking this is, or cancels."""
+        if spec.id not in self._tied:
+            return None
+        slots = state.slots
+        about = {d: slots[d].value if d in slots else None for d in self._tied[spec.id]}
+        key = _idempotency_key(spec, url, body)
+        was = state.requests.get(key)
+        n = was.n if was else 0
+        if was and was.stands and not spec.compensate:
+            # The same cancellation, by a name or number, but for another booking:
+            # these details, booked since (not by a pipeline that does both, run
+            # once more), or, if it was surely done, others than it was about.
+            now, done = sent_key("", about), list(state.requests.values())
+            n += any(
+                r.stands
+                and self._cancelled_by.get(r.tool) == spec.id
+                and sent_key("", {d: about.get(d) for d in r.about})
+                == sent_key("", r.about)
+                and not (run and run == r.run == was.run)
+                for r in done[done.index(was) + 1 :]
+            ) or (was.sure and sent_key("", was.about) != now)
+        return Request(key=key, about=about, run=run, n=n)
+
+    def _earlier(self, spec: ToolSpec, state: ConversationState) -> list[Event]:
+        """The outcome of an irreversible ``spec`` that must not be sent now:
+        these details already were, or it may only be sent ``run_once``."""
+        details = details_of(spec, state)
+        if details is None:
+            return []
+        key = sent_key(spec.id, details)
+        ok, unknown, status, data, error = False, False, None, None, None
+        if (was := state.sent.get(key)) is not None:
+            ok, unknown, status = was.ok, was.unknown, was.status
+            data, error = was.data, was.error
+        elif key in self._sending:
+            unknown, error = True, "already being sent"
+        elif spec.run_once and state.tool_call_counts.get(spec.id, 0) > 0:
+            status = state.failed_tools.get(spec.id)
+            error = "run_once: already sent"
+        else:
+            return []
+        result = ToolResultEvent(
+            tool=spec.id,
+            store_as=spec.store_response_as,
+            ok=ok,
+            status=status,
+            data=data,
+            error=error,
+            unknown=unknown,
+            reused=True,
+        )
+        return [result, *(_field_update_events(spec, data) if ok else [])]
 
     async def execute(
         self,
         spec: ToolSpec,
         state: ConversationState,
         args: dict[str, Any] | None = None,
+        run: str = "",
     ) -> list[Event]:
-        """Execute ``spec``; returns [] when run_once/when policies skip it."""
+        """Execute ``spec``; returns [] when run_once/when policies skip it.
+
+        An irreversible tool that already went out with the same ``requires``
+        values is not sent again: its earlier result is returned.
+        """
         if skips(spec, state):
             return []
+        if earlier := self._earlier(spec, state):
+            return earlier
+        details = details_of(spec, state)
+        key = sent_key(spec.id, details) if details is not None else ""
+        linked = spec.compensate or spec.id in self._cancel_tools
+        tracked = details is not None or linked
+        matches = matching(state.sent, state.slots, spec) if tracked else None
         if args and spec.args:
             try:
                 args = coerce_args(args, spec.args)
@@ -349,9 +516,18 @@ class ToolExecutor:
                         error=f"python tool not registered: {spec.id}",
                     ),
                 ]
-            events.append(ToolCallEvent(tool=spec.id, args=args or {}))
+            events.append(
+                ToolCallEvent(
+                    tool=spec.id,
+                    args=args or {},
+                    details=details,
+                    matches=matches,
+                    request=self._request(spec, "", args, state, run),
+                )
+            )
             try:
-                data = await fn(args or {}, state)
+                with self._send(spec, key, events):
+                    data = await fn(args or {}, state)
                 events.append(
                     ToolResultEvent(
                         tool=spec.id,
@@ -368,6 +544,14 @@ class ToolExecutor:
                         store_as=spec.store_response_as,
                         ok=False,
                         error=f"{type(exc).__name__}: {exc}",
+                        # Any other exception is the tool saying it failed.
+                        unknown=spec.tier == "irreversible"
+                        and (
+                            _is_timeout(exc)
+                            or not _LOST.isdisjoint(_names(exc))
+                            or _status(exc) >= 500
+                        )
+                        and _may_have_sent(exc),
                     )
                 )
             return events
@@ -432,10 +616,14 @@ class ToolExecutor:
         # concern.
         redacted_url = _redact_url(url)
         redacted_body = _redact(body or {})
+        request = self._request(spec, url, body, state, run)
         events.append(
             ToolCallEvent(
+                request=request,
                 tool=spec.id,
                 args={"url": redacted_url, "body": redacted_body},
+                details=details,
+                matches=matches,
             )
         )
         # Idempotency: a retried or middleware-replayed side-effecting call is
@@ -444,7 +632,8 @@ class ToolExecutor:
         if spec.method.upper() not in SAFE_HTTP_METHODS and not any(
             h.lower() == "idempotency-key" for h in headers
         ):
-            headers["Idempotency-Key"] = _idempotency_key(spec, url, body)
+            undone = request.n if request else 0
+            headers["Idempotency-Key"] = _idempotency_key(spec, url, body, undone)
         # Request trace uses the REDACTED url/body — the raw ones may carry
         # secrets in query params or body fields (and this line is captured by
         # the prod log pipeline, not just a dev terminal).
@@ -462,32 +651,43 @@ class ToolExecutor:
         # single-shot — the author owns it via pipeline `on:` branches. headers
         # (incl. the Idempotency-Key) were computed once above, so every retry
         # sends the byte-identical request and reuses the same key.
+        # An irreversible tool is retried only if the request never left.
+        irreversible = spec.tier == "irreversible"
         status, data = 0, None
         last_exc: Exception | None = None
-        for attempt in range(_TRANSPORT_RETRIES + 1):
-            try:
-                status, data = await self._http(
-                    method=spec.method,
-                    url=url,
-                    headers=headers,
-                    body=body,
-                    timeout=timeout,
-                )
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                terminal = _is_timeout(exc) or isinstance(exc, ValueError)
-                if terminal or attempt == _TRANSPORT_RETRIES:
+        left = False  # it may have reached the server
+        with self._send(spec, key, events):
+            for attempt in range(_TRANSPORT_RETRIES + 1):
+                try:
+                    status, data = await self._http(
+                        method=spec.method,
+                        url=url,
+                        headers=headers,
+                        body=body,
+                        timeout=timeout,
+                    )
+                    last_exc = None
                     break
-                _log.warning(
-                    "[tool] retry %s attempt %d: %s",
-                    spec.id,
-                    attempt + 1,
-                    type(exc).__name__,
-                )
-                await anyio.sleep(_backoff(attempt))
+                except Exception as exc:
+                    last_exc = exc
+                    left = left or _may_have_sent(exc)
+                    terminal = (
+                        _is_timeout(exc)
+                        or isinstance(exc, ValueError)
+                        or (irreversible and _may_have_sent(exc))
+                    )
+                    if terminal or attempt == _TRANSPORT_RETRIES:
+                        break
+                    _log.warning(
+                        "[tool] retry %s attempt %d: %s",
+                        spec.id,
+                        attempt + 1,
+                        type(exc).__name__,
+                    )
+                    await anyio.sleep(_backoff(attempt))
         if last_exc is not None:
+            if not left:  # nothing to undo
+                events[-1] = events[-1].model_copy(update={"request": None})
             # Exception text can embed the full request URL incl. query secrets;
             # log only the type at WARNING, full detail at DEBUG.
             _log.warning("[tool] ✗ %s %s", spec.id, type(last_exc).__name__)
@@ -498,6 +698,7 @@ class ToolExecutor:
                     store_as=spec.store_response_as,
                     ok=False,
                     error=f"{type(last_exc).__name__}: {last_exc}",
+                    unknown=irreversible and _may_have_sent(last_exc),
                 )
             )
             return events
@@ -519,6 +720,7 @@ class ToolExecutor:
             status=status,
             data=data,
             error=None if ok else str(data),
+            unknown=irreversible and (status >= 500 or status < 100),
         )
         events.append(result)
         if ok:

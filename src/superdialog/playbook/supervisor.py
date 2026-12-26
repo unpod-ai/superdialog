@@ -448,16 +448,8 @@ class Supervisor:
         }
         steers = [e for e in log.events if isinstance(e, SteeringNoteEvent)][-5:]
         steer_block = "\n".join(f"v{e.version} [{e.kind}] {e.text}" for e in steers)
-        # Compact outcome summary only (ok/status), mirroring the Director's
-        # own tool_lines: the ONLY ground truth for whether an action (hold,
-        # booking, payment, cancellation) actually fired this session.
-        tool_lines = (
-            "\n".join(
-                f"- {key}: ok={r.ok} status={r.status}"
-                for key, r in state.tool_results.items()
-            )
-            or "(none)"
-        )
+        # Tool results: the ONLY ground truth for whether an action (hold, booking,
+        # payment, cancellation) actually fired this session.
         volatile = (
             f"Triggers: {', '.join(triggers)}\n"
             f"Current step: {state.checkpoint_id} "
@@ -465,7 +457,7 @@ class Supervisor:
             f"{state.user_turns_in_checkpoint} user turns)\n"
             f"Trajectory:\n{trajectory}\n"
             f"Slots: {canonical_json(slots)}\n"
-            f"Tool results:\n{tool_lines}\n"
+            f"Tool results:\n{state.outcome_lines()}\n"
             f"Recent steering:\n{steer_block or '(none)'}"
         )
         transcript = "\n".join(

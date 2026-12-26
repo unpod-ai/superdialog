@@ -37,7 +37,7 @@ class CannedLLM:
     async def complete(self, messages, **kwargs) -> str:
         self.calls.append(messages)
         if any("strict binary classifier" in m.get("content", "") for m in messages):
-            return json.dumps({"goodbye": True})
+            return json.dumps({"goodbye": True, "match": True})
         return json.dumps(self.payload)
 
 
