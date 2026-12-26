@@ -56,7 +56,7 @@ _OPENS_YES_RE = re.compile(
 _BUT_RE = re.compile(
     r"\?|n['’]t\b|\b(?:no|not|nope|never|but|wait|hold|stop|actually|instead|rather|"
     r"change|later|first|before|after|until|if|unless|except|maybe|perhaps|cancel|"
-    r"leave it|what|when|which|who|how|why|where|can you|could you|"
+    r"leave it|what|when(?:ever)?|which|who|how|why|where|can you|could you|"
     r"nahi+n?|mat|lekin|magar|par|ruk\w*|pehle|baad|agar|kya|kab|kaun|kitn\w*)\b|"
     r"नहीं|मत|लेकिन|मगर|पर |रुक|पहले|बाद|अगर|क्या|कब|कौन|कितन",
     re.IGNORECASE,

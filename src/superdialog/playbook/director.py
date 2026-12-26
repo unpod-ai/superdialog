@@ -1921,7 +1921,10 @@ class Director:
                 else:
                     events.append(
                         SteeringNoteEvent(
-                            text=self._steer_text(rule.requires, cp, peek), kind="steer"
+                            text=self._steer_text(
+                                rule.requires, cp, peek, verdict.get("slots") or {}
+                            ),
+                            kind="steer",
                         )
                     )
             else:
@@ -1979,12 +1982,17 @@ class Director:
         return DirectorDecision(events=events, repeated=repeated)
 
     def _steer_text(
-        self, requires: list[str], cp: Checkpoint, state: ConversationState
+        self,
+        requires: list[str],
+        cp: Checkpoint,
+        state: ConversationState,
+        heard: dict[str, Any],
     ) -> str:
         """Name the unmet requires keys, using the same per-slot gate basis as
         ``_requires_met``. A hard slot is unmet when absent OR not confirmed; a
         soft slot only when absent. A read-back also takes in the other details
-        the caller will have to agree to, so they are asked once.
+        the caller will have to agree to, so they are asked once. The Talker saw
+        what the caller said, so say so when ``heard`` holds no usable value.
         """
         slots = {k: state.slots.get(_ekey(cp.entity, k)) for k in requires}
         missing = [k for k, slot in slots.items() if slot is None]
@@ -2003,6 +2011,9 @@ class Director:
         how = "Ask for these naturally."
         if not missing:
             how = "Read them back in one line and ask whether that is right."
+        elif unclear := [k for k in missing if heard.get(k) and not _is_junk(heard[k])]:
+            how += f" What they said for {', '.join(unclear)} was not clear enough"
+            how += " to use: do not repeat it as settled, ask for it again."
         return f"{_STEER_PREFIX} — {needs}. {how}"
 
 

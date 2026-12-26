@@ -150,9 +150,12 @@ def test_normalize_date_spoken_with_year_or_weekday() -> None:
         "on Tuesday, January 5th",
         "Tuesday the 5th of January",
         "tuesday 5 january 2027.",
+        "The fifth of January, next year",
+        "january 5 of next year",
     ):
         assert normalize_date(said, now) == "2027-01-05", said
     assert normalize_date("June 3rd, 1990", now) == "1990-06-03"
+    assert normalize_date("June 3rd this year", now) == "2026-06-03"
     for unclear in (
         "Monday, January 5th",  # it is a Tuesday
         "February 30th, 2027",

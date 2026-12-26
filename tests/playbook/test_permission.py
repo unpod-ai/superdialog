@@ -401,6 +401,16 @@ async def test_yes_to_a_read_back_the_agent_gave_unprompted(
     assert rt.state.checkpoint_id == f"b.{step}"
 
 
+async def test_the_agent_is_told_when_a_date_could_not_be_read() -> None:
+    """It saw the caller say it, and took it for settled."""
+    rt, _ = _rt(YAML, [_said("b.confirm", name="Asha", date="some time soon")])
+    await rt.start()
+    await rt.on_user_text("Asha, some time soon")
+    note = rt.state.steering_note or ""
+    assert rt.state.checkpoint_id == "b.collect"
+    assert "said for date was not clear" in note and "name" not in note
+
+
 async def test_a_yes_that_asks_for_something_else_still_moves_the_call() -> None:
     rt, http, _ = await _asked(
         ASIDE, yaml=DECLINE_YAML, verdicts=[_DECLINE], date="confirmed"

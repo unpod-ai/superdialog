@@ -336,7 +336,7 @@ _MONTH_DAY_RE = re.compile(
     r"^(?:(" + "|".join(_WEEKDAYS) + r"),?\s+)?"
     r"(?:(?:the\s+)?(" + _MONTH_ALT + r")\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?"
     r"|(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(" + _MONTH_ALT + r"))"
-    r"(?:,?\s+((?:19|20)\d{2}))?$"
+    r"(?:,?\s+(?:of\s+)?((?:19|20)\d{2}|(?:this|next)\s+year))?$"
 )
 # A year as it is spoken: "twenty twenty-seven".
 _YEAR_ONES = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
@@ -534,7 +534,10 @@ def normalize_date(value: object, now: datetime | None):
             weekday, month_name, day1, day2, month_name2, year = m.groups()
             month = _MONTH_NAMES[month_name or month_name2]
             day = int(day1 or day2)
-            stated = int(year) if year else None
+            stated = None
+            if year:
+                spoken = now.year + year.startswith("next")
+                stated = int(year) if year.isdigit() else spoken
             target = _resolve_month_day(now.date(), month, day, stated)
             # "Monday, January 5th" when the 5th is a Tuesday: which one is meant?
             if target and (not weekday or target.weekday() == _WEEKDAYS[weekday]):
