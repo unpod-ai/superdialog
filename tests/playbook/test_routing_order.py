@@ -311,6 +311,28 @@ async def test_detour_goes_on_as_before_when_the_verdict_fails() -> None:
     assert rt.state.checkpoint_id == "m.visit"
 
 
+async def test_detour_whose_tool_still_waits_returns_as_before() -> None:
+    """Its rule waits for the tool, so it is no way out."""
+    detour = 'goal: "Answer the price question"\n'
+    asks = (
+        "        pipeline: post\n"
+        "        slots: {address: {type: str, required: true}}\n"
+    )
+    tools = (
+        "tools:\n  - {id: post, method: POST, url: 'https://api.test/post', "
+        "tier: compensable, requires: [phone]}\n"
+        "pipelines:\n  - {id: post, steps: [{tool: post}]}\n"
+    )
+    yaml = _swap(ROUTES, detour, detour + asks) + tools
+    ask = {**_IDLE, "interrupt": "price"}
+    rt, _ = await _turn(ask, "post me the prices", yaml, phone="home")
+    assert rt.state.checkpoint_id == "m.price"
+    _write(rt, "answer", "accepts")
+    rt._director._llm = CannedLLM(_IDLE)
+    await rt.on_user_text("never mind, let's go on")
+    assert "m.price" in rt.state.completed
+
+
 async def test_follow_up_question_keeps_the_detour_open_for_that_turn() -> None:
     rt, _ = await _at_detour({**_IDLE, "interrupt": "price"}, "and for two?")
     assert rt.state.checkpoint_id == "m.price"
