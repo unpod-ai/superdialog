@@ -12,8 +12,8 @@ import re
 from dataclasses import dataclass
 
 from .models import Checkpoint, Playbook, SlotSpec, ToolSpec
-from .state import ConversationState, _ekey, sent_key
-from .toolexec import already_sent, details_of, skips
+from .state import ConversationState, _ekey, cancels, sent_key
+from .toolexec import details_of, skips
 
 #: Prefix of every note that holds a tool back.
 DENY_PREFIX = "Do not perform or promise"
@@ -35,7 +35,7 @@ _YES = (
 )
 #: No yes on its own. Must not overlap _YES (backtracking), nor end on "and".
 _FILLER = (
-    r"it is(?! (?:right|correct))|and(?=[\s,]+\w)|"
+    r"it is(?! (?:right|correct))|and(?=[\s,]+(?!u+m|u+h)\w)|"
     r"u+m+|u+h+|acc?ha|अच्छा|thanks|thank you|sir|ma['’]?am|madam|"
     r"for me|then"
 )
@@ -54,6 +54,7 @@ class Hold:
     missing: list[str]  # storage keys without a value
     unconfirmed: list[str]  # storage keys the caller has not agreed to
     askable: bool  # the caller can settle all of it on this step
+    taken_back: bool = False  # they had agreed: ask again, even if strict
     permission: bool = False  # only the caller's go-ahead is missing
     also: tuple[ToolSpec, ...] = ()  # the go-ahead is for these too
 
@@ -61,7 +62,8 @@ class Hold:
     def needs(self) -> str:
         if self.permission:
             return NOT_AGREED
-        return needs_text(self.missing, self.unconfirmed)
+        needs = needs_text(self.missing, self.unconfirmed)
+        return needs or "still need the caller's yes"
 
     @property
     def note(self) -> str:
@@ -113,8 +115,36 @@ def needs_text(missing: list[str], unconfirmed: list[str]) -> str:
     return "; ".join(parts)
 
 
+def awaits_yes(pb: Playbook, tool: ToolSpec, state: ConversationState) -> bool:
+    """The caller took their agreement back, or cancelled what they agreed to: no
+    step runs a tool with ``requires`` before the next yes. A goodbye step cannot
+    ask, so what was said before it does not count there."""
+    since = state.checkpoint_entered_version if caller_left(pb, state) else 0
+    if state.freed_tools.get(tool.id, 0) > since:
+        return True
+    return state.taken_back > since and tool.id not in state.agreed_tools
+
+
+def was_sent(tool: ToolSpec, state: ConversationState) -> bool:
+    """An irreversible tool that already went out with these details: to run it
+    again only returns that result."""
+    details = details_of(tool, state)
+    return details is not None and sent_key(tool.id, details) in state.sent
+
+
+def unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    """``tool.requires`` keys that keep a step from running it."""
+    return [] if was_sent(tool, state) else _unsettled(pb, tool, state)
+
+
+def _unsettled(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
+    if awaits_yes(pb, tool, state):
+        return list(tool.requires)
+    return unmet_requires(pb, tool, state)
+
+
 def unmet_requires(pb: Playbook, tool: ToolSpec, state: ConversationState) -> list[str]:
-    """``tool.requires`` keys not settled enough for it to run."""
+    """``tool.requires`` keys whose value is missing or not confirmed."""
     unmet = []
     for key in tool.requires:
         slot = state.slots.get(key)
@@ -148,6 +178,12 @@ def unsent_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     return [t for t in _to_run(pb, state) if t.requires]
 
 
+def repeats_effect(tools: list[ToolSpec]) -> bool:
+    """To run ``tools`` again does something again that nothing keeps from being
+    repeated, such as a charge."""
+    return any(t.effective_tier != "reversible" and not t.requires for t in tools)
+
+
 def _pipeline_failed(state: ConversationState) -> bool:
     result = state.tool_results.get("pipeline")
     return (
@@ -158,10 +194,10 @@ def _pipeline_failed(state: ConversationState) -> bool:
 
 
 def _went_through(tool: ToolSpec, state: ConversationState) -> bool:
-    """``tool`` was done with the current details, perhaps on another visit."""
+    """``tool`` was done with the current details, perhaps by another run."""
     details = details_of(tool, state)
     sent = state.sent.get(sent_key(tool.id, details)) if details is not None else None
-    return sent is not None and not sent.unknown
+    return sent is not None and sent.ok
 
 
 def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
@@ -179,25 +215,50 @@ def failed_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
             if t.id in cp.on_enter
             else _pipeline_failed(state)
             and (t.id not in state.tools_called or t.id in state.failed_tools)
-            and not _went_through(t, state)
         )
+        and not _went_through(t, state)
     ]
 
 
 def undone_tools(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
     """Irreversible tools the current step cannot say it has done, so the step
     after it does not hold."""
-    unsent = [t for t in unsent_tools(pb, state) if t.tier == "irreversible"]
+    unsent = [
+        t
+        for t in unsent_tools(pb, state)
+        if t.tier == "irreversible" and not _went_through(t, state)
+    ]
     return unsent + failed_tools(pb, state)
 
 
 def script_untrue(pb: Playbook, state: ConversationState) -> bool:
-    """The step's script announces something that has not happened."""
+    """The step's scripted line announces something that has not happened."""
+    if state.checkpoint_id is None:
+        return False
+    tools = pb.step_tools(pb.checkpoint(state.checkpoint_id))
     if unsent_tools(pb, state) or failed_tools(pb, state):
         return True
-    if state.checkpoint_id is None or not _pipeline_failed(state):
-        return False
-    return any(t.requires for t in pb.step_tools(pb.checkpoint(state.checkpoint_id)))
+    if _pipeline_failed(state) and any(t.requires for t in tools):
+        return True
+    cancelling = set(cancels(pb).values())
+    anew = {t.compensate for t in tools if t.id in state.visit}
+    for tool in tools:  # done on this visit, but cancelled, changed or in doubt since
+        done = state.visit.get(tool.id)
+        if done is None:
+            continue
+        now = state.sent.get(sent_key(tool.id, details_of(tool, state) or {}))
+        if now is not None and now.ok:
+            continue  # what they want now is booked, whichever run did it
+        booked = state.sent.get(done.key)
+        if booked is None and not done.moved and tool.id not in anew:
+            return True  # (a cancellation is forgotten once it is booked anew)
+        if booked is not None and not booked.ok:
+            return True
+        if tool.id in cancelling:
+            continue  # it stands, whatever they ask for next
+        if sent_key(tool.id, done.details) != done.key:
+            return True
+    return False
 
 
 def _stays_skipped(
@@ -218,14 +279,15 @@ def permission_due(
 ) -> list[ToolSpec]:
     """Those of ``tools``, run in this order, that would send an irreversible
     request for settled details."""
-    ids = {t.id for t in tools}
+    fresh = _fresh(tools, state)
     return [
         t
         for i, t in enumerate(tools)
         if t.tier == "irreversible"
+        and t in fresh
+        and not (t.run_once and state.tool_call_counts.get(t.id, 0) > 0)
         and not unmet_requires(pb, t, state)
         and not _stays_skipped(t, tools[:i], state)
-        and (not already_sent(t, state) or t.compensate in ids)  # cancel, rebook
     ]
 
 
@@ -251,15 +313,18 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
     if state.checkpoint_id is None:
         return None
     cp = pb.checkpoint(state.checkpoint_id)
+    due = to_do(pb, state)
+    guarded = [t for t in due if t.requires]
+    taken_back = any(awaits_yes(pb, t, state) for t in guarded)
     needs: dict[str, ToolSpec] = {}
     coming: set[str] = set()  # set by an on_enter tool that runs earlier
-    for tool in _to_run(pb, state):
-        for key in unmet_requires(pb, tool, state):
+    for tool in due:
+        for key in _unsettled(pb, tool, state):
             if key not in coming:
                 needs.setdefault(key, tool)
         if tool.id in cp.on_enter:
             coming |= tool.slot_updates.keys()
-    if not needs:
+    if not needs and not taken_back:
         # Asked for once the check has said no, not before it ran.
         refused = unpermitted(pb, state) if state.permission_refused else []
         if not refused:
@@ -269,11 +334,16 @@ def find_hold(pb: Playbook, state: ConversationState) -> Hold | None:
         return Hold(first, [], [], askable, permission=True, also=tuple(also))
     filled = [k for k in needs if (s := state.slots.get(k)) and s.value is not None]
     return Hold(
-        tool=next(iter(needs.values())),
+        tool=next(iter(needs.values()), None) or guarded[0],
         missing=[k for k in needs if k not in filled],
         unconfirmed=filled,
         askable=not caller_left(pb, state)
-        and all(_askable(pb, cp, k, k in filled) for k in needs),
+        and all(
+            # "Shall I still?" can be asked about a looked-up id too.
+            taken_back and k in filled or _askable(pb, cp, k, k in filled)
+            for k in needs
+        ),
+        taken_back=taken_back,
     )
 
 
@@ -296,6 +366,23 @@ def with_tool_slots(pb: Playbook, cp: Checkpoint) -> Checkpoint:
     if not extra:
         return cp
     return cp.model_copy(update={"slots": {**cp.slots, **extra}})
+
+
+def to_do(pb: Playbook, state: ConversationState) -> list[ToolSpec]:
+    """Without the requests already sent. They still make the step ask when it
+    would repeat something else, or cancels them first and so sends them again."""
+    return _fresh(_to_run(pb, state), state)
+
+
+def _fresh(tools: list[ToolSpec], state: ConversationState) -> list[ToolSpec]:
+    if repeats_effect(tools):
+        return tools
+    ids = [t.id for t in tools]
+    return [
+        t
+        for i, t in enumerate(tools)
+        if not was_sent(t, state) or t.compensate in ids[:i]
+    ]
 
 
 def _to_run(pb: Playbook, state: ConversationState) -> list[ToolSpec]:

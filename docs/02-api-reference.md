@@ -705,7 +705,9 @@ too) and raises `ValueError` - surfaced as `pydantic.ValidationError`, a
   and not written by that rule's own `set` (a typo'd key at a hard gate
   would deadlock the checkpoint)
 - a tool's `requires` without a `compensable`/`irreversible` tier, naming a
-  key nothing can set, or one only its own pipeline sets
+  key that is no slot and that no rule or tool sets, or one only its own
+  pipeline sets
+- an `irreversible` tool's `slot_updates` writing a key it `requires`
 
 ### `PlaybookAgent`
 
@@ -759,15 +761,16 @@ defaults.
 - **`stream_turn(text, language=None)`** - returns the async iterator
   directly, no `await` needed: `async for chunk in agent.stream_turn(t)`.
 - **`mark_interrupted(heard_text=None)`** - host barge-in repair: truncates
-  the last logged assistant utterance to what the caller actually heard and
-  tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
+  the last logged assistant utterance to what the caller actually heard of the
+  turn and tags it `[interrupted by caller]`; `None` keeps the text, just tags it.
 - **`apply_memory(summary)`** - seed prior-call context for a returning
   caller (rendered under "Earlier in this conversation" when
   `guidelines.memory_enabled` is set); takes effect next turn.
 - **Barge-in safety** - aborting the stream (host `aclose()` or
   cancellation) interrupts *speech*, not the state machine: the Director
   runs to completion in a shielded scope, partial Talker speech is logged
-  exactly once, and `check_repairs` still runs.
+  exactly once, and `check_repairs` still runs. In a playbook with a tool that
+  `requires` details, `aclose()` returns without waiting for the Director.
 - **Hard-gate barrier** - at a `gate: hard` checkpoint the Talker waits up
   to `barrier_timeout` for the quiescent state; on timeout it speaks a
   filler line, waits up to `hold_timeout`, then degrades to a hold line
@@ -807,7 +810,7 @@ PlaybookRuntime(
 | `log` | The `EventLog`; `rt.log.append(...)` is a supported public pattern |
 | `state` | Cached `ConversationState` fold, refreshed when the log grows; treat as read-only |
 | `async start() -> list[str]` | Seed the date anchor + `env`, enter the initial checkpoint, quiesce; returns pass-through speech |
-| `async on_user_text(text, *, record=True, language=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance |
+| `async on_user_text(text, *, record=True, language=None, line=None) -> list[str]` | Append the utterance, one Director verdict, policies, quiesce. `record=False` when the caller already appended (the streaming agent does); `language` stamps the utterance; `line` is what `hear()` returned, with `record=False` |
 | `async on_external(event) -> ExternalResult` | Record an `ExternalEvent`; silence policy or webhook/timer handler |
 | `async check_repairs()` | Emit a repair steering note when the Talker re-asked an answered slot |
 | `async rewind(to_version, reason, *, by="runtime", confirmed=False, repair_note=None) -> RewindOutcome` | Rewind conversation *state* to `to_version` (below) |
@@ -843,7 +846,9 @@ playbooks never activate the guard.
 **Quiescence guarantee:** when `start()` or `on_user_text()` returns, the
 runtime is quiescent - every pipeline, expr rule, auto-advance, and policy
 hop has resolved (bounded by `max_hops`; exhaustion is recorded as a
-`DegradedEvent`, never an exception). `PlaybookAgent`'s hard-gate barrier
+`DegradedEvent`, never an exception). In a playbook with `requires`, a call
+whose line was followed by a newer one returns early; the newer call resolves
+the hops. `PlaybookAgent`'s hard-gate barrier
 relies on this as API. The returned `list[str]` is pass-through speech
 (`say_verbatim` lines traversed during quiescence) - already logged as
 assistant utterances; the host must play them. A Director LLM failure
@@ -888,7 +893,7 @@ silent (no pass-through speech is fabricated for an absent listener).
 | `handover` | `bool = False` | Inject the handover-summary instruction at this step |
 | `pipeline` | `str \| None` | Pipeline run once per entry; routes on `pipeline.ok` / `pipeline.failed` |
 | `on_enter` | `list[str] = []` | Tool ids executed on entry; failures are data, not exceptions |
-| `on_failure` | `str \| None` | Route on pipeline failure or turn-budget exhaustion |
+| `on_failure` | `str \| None` | Route on pipeline failure, turn-budget exhaustion, or an `irreversible` `on_enter` tool whose result is unknown |
 | `terminal` | `bool = False` | Entering ends the session (`SessionEndEvent`) |
 | `outcome` | `str \| None` | Outcome label recorded when the terminal checkpoint ends the session |
 | `turn_budget` | `int \| None` | User turns before a wrap-up steering note; 2 grace turns later, route to `on_failure` |
@@ -995,7 +1000,8 @@ pipelines:
   `error_context`, and lets the checkpoint's `on_failure` route.
 - An `irreversible` tool whose result is unknown stops the pipeline without a
   retry. The checkpoint's `on_failure` routes, whatever `on` says; without one,
-  the `failed` branch (or its `on_exhaust`) does.
+  the `failed` branch (or its `on_exhaust`) does. A branch that says `continue`
+  is followed only for a tool without `requires`; with `requires` the run stops.
 
 #### `MiddlewareSpec`
 
@@ -1166,11 +1172,13 @@ state = ConversationState.fold(agent.event_log, playbook)
   stamped copy (appending an already-stamped event raises `ValueError`);
   `version` property; `replay()` iterates; `to_jsonl()` / `from_jsonl()`.
   Events are frozen pydantic models discriminated on `type`:
-  `utterance`, `slot_write`, `advance`, `steering_note`, `tool_call`,
+  `utterance`, `slot_write`, `agreement`, `permission`,
+  `advance`, `steering_note`, `tool_call`,
   `tool_result`, `env_write`, `session_start` (the per-call date/time
   anchor), `scratchpad`, `summary`, `external`, `degraded`, `session_end`,
   `revert` (rewind: supersede a version range of earlier state effects -
-  see [PlaybookRuntime](#playbookruntime)). Import from
+  see [PlaybookRuntime](#playbookruntime)), `speech_correction` (what was
+  heard of a cut-off line). Import from
   `superdialog.playbook.events`.
 - `ConversationState.fold(log, playbook=None)` - derived snapshot:
   `checkpoint_id`, `slots` (value + provisional/confirmed status +

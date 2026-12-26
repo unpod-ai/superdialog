@@ -649,7 +649,10 @@ class Talker:
             and cp.say_verbatim is not None
             and not script_untrue(self._pb, state)
         )
-        if cp is not None and (scripted or cp.strict):
+        # Agreed to before, then taken back: only this step can ask again.
+        hold = find_hold(self._pb, state)
+        asks_again = hold is not None and hold.askable and hold.taken_back
+        if cp is not None and (scripted or (cp.strict and not asks_again)):
             if scripted and cp.say_verbatim is not None:
                 text = render_template(cp.say_verbatim, self._pb, state)
                 yield SpeechChunk(

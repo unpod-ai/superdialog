@@ -625,7 +625,12 @@ async def _playbook_chat_loop(playbook_path: str, model: str) -> None:
         print()
         if said.strip():  # "yes" only confirms a read-back that is in the log
             runtime.log.append(
-                UtteranceEvent(role="assistant", text=said, spoke_from_version=version)
+                UtteranceEvent(
+                    role="assistant",
+                    text=said,
+                    spoke_from_version=version,
+                    complete=not chunk.canned,
+                )
             )
 
     print(f"Playbook demo on {model} — type 'quit' to exit.\n")

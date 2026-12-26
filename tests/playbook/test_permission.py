@@ -16,7 +16,14 @@ from superdialog.playbook.events import (
 from superdialog.playbook.models import Playbook
 from superdialog.playbook.render import render_template, render_view
 from superdialog.playbook.state import ConversationState
-from tests.playbook.test_send_once import PAID, RETRY_YAML, Http, _no_backoff
+from tests.playbook.test_send_once import (
+    OFF,
+    PAID,
+    RETRY_YAML,
+    Http,
+    _cancellable,
+    _no_backoff,
+)
 from tests.playbook.test_tool_requires import (
     _DECLINE,
     DECLINE_YAML,
@@ -99,7 +106,7 @@ async def test_the_agent_is_told_to_ask_for_permission() -> None:
     rt, _, _ = await _asked(NO)
     prompt = render_view(rt._pb, rt.state).messages[0]["content"]
     assert "Shall I book it?" in prompt and "confirmation of: date" in prompt
-    _write(rt, "date", "2027-01-05")  # settled some other way
+    rt, _, _ = await _asked(NO, date="confirmed")
     await rt.on_user_text("hmm, hold on")
     assert not rt.state.called_at
     prompt = render_view(rt._pb, rt.state).messages[0]["content"]
@@ -155,6 +162,19 @@ async def test_a_no_before_the_question_was_asked_does_not_count() -> None:
     assert rt.state.checkpoint_id == "b.confirm" and rt.state.refusals == 1
     await rt.on_user_text("no")
     assert rt.state.checkpoint_id == "b.unbooked" and http.sent == []
+
+
+@pytest.mark.parametrize("first", ["no", "no, wait"])
+async def test_no_then_okay_is_no_go_ahead(first: str) -> None:
+    """One answer in two lines: the agent has not asked again in between."""
+    rt, http, _ = await _asked(NO, YES, date="confirmed")
+    rt._intercept_llm = Judge(WAIT, YES)
+    await rt.on_user_text(first)
+    await rt.on_user_text("okay")
+    assert http.sent == []
+    _speak(rt, ASK)
+    await rt.on_user_text("okay")
+    assert http.sent == ["book"]
 
 
 async def test_caller_can_leave_after_a_refusal() -> None:
@@ -292,8 +312,8 @@ async def test_the_caller_hears_the_question_when_entry_is_refused() -> None:
     _speak(rt, "Asha, Tuesday, right?")
     heard = "".join([c.text async for c in agent._stream_turn("Yes") if c.text])
     assert heard.strip().endswith(ASK)
-    line = next(m for m in reversed(rt.state.transcript) if m.role == "assistant")
-    assert line.text == heard.strip()  # logged as it was heard
+    turn = [m.text for m in rt.state.transcript if m.role == "assistant"][1:]
+    assert " ".join(turn) == heard.strip()  # logged as it was heard
 
 
 async def test_the_booked_line_is_spoken_on_a_later_visit() -> None:
@@ -463,6 +483,25 @@ async def test_details_changed_while_the_model_judges_are_not_agreed_to() -> Non
 
 
 # -- a webhook cannot ask ----------------------------------------------------
+
+
+async def test_a_go_ahead_to_book_does_not_cover_booking_it_again() -> None:
+    yaml = _swap(
+        _cancellable(),
+        "undo, steps: [{tool: cancel}]",
+        "undo, steps: [{tool: cancel}, {tool: create_booking}]",
+    )
+    rt, http = _rt(yaml, http=Http(), intercept_llm=Judge(YES))
+    await rt.start()
+    _write(rt, "name", "Asha")
+    _write(rt, "date", "2027-01-05")
+    _hear(rt, "yes, book it")
+    await rt.on_external(PAID)
+    await rt.on_external(OFF)
+    assert http.sent == ["book"]
+    _hear(rt, "yes, cancel it and book it afresh")
+    await rt.on_external(OFF.model_copy())
+    assert http.sent == ["book", "cancel", "book"]
 
 
 _NEVER_ASKED = {**YES, "answers_permission": False}

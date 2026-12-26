@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import warnings
+from itertools import combinations
 from typing import Any, Literal, Union
 
 import yaml
@@ -534,6 +535,11 @@ class Playbook(BaseModel):
             ids += [s.tool for s in self.pipeline(cp.pipeline).steps]
         return [self.tool(tool_id) for tool_id in ids]
 
+    def tools_in_steps(self) -> set[str]:
+        """Ids of the tools that any step runs."""
+        steps = [cp for j in self.journeys.values() for cp in j.checkpoints]
+        return {t.id for cp in steps for t in self.step_tools(cp)}
+
     def slot_gate(self, key: str, cp: Checkpoint) -> str:
         """Effective gate for ``key``: the slot's own ``gate`` if set, else the
         checkpoint's gate when the author SET one, else soft.
@@ -746,6 +752,11 @@ class Playbook(BaseModel):
                     f"tool {t.id!r}: requires is only checked for tier "
                     "'compensable' or 'irreversible'"
                 )
+            if t.tier == "irreversible" and (own := t.slot_updates.keys() & t.requires):
+                raise ValueError(
+                    f"tool {t.id!r}: slot_updates changes {sorted(own)}, which it "
+                    "requires, so it would be sent again; store it in another slot"
+                )
             for req in t.requires:
                 if req not in settable and req not in writers:
                     raise ValueError(
@@ -829,12 +840,7 @@ class Playbook(BaseModel):
 
         A webhook cannot ask the caller, so its tool needs the details agreed to
         earlier. If no step runs that tool, the author has to say how."""
-        in_steps = {
-            t.id
-            for j in self.journeys.values()
-            for cp in j.checkpoints
-            for t in self.step_tools(cp)
-        }
+        in_steps = self.tools_in_steps()
         for t in self.tools:
             if t.tier == "irreversible" and not t.requires:
                 raise ValueError(
@@ -911,7 +917,39 @@ class Playbook(BaseModel):
                     t.id,
                     t.tier,
                 )
+        self._warn_details()
         return self
+
+    def _warn_details(self) -> None:
+        """What an irreversible tool sends once is told apart by ``requires``."""
+        tools = {t.id: t for t in self.tools if t.tier == "irreversible" and t.requires}
+        for t in tools.values():
+            used = set(re.findall(r"(?<![\w./-])slots\.(\w+)", str([t.url, t.body])))
+            if unlisted := sorted(used - set(t.requires)):
+                _log.warning(
+                    "[playbook] tool %r sends %s, not listed in its `requires`: when "
+                    "only that changes, it is not sent again",
+                    t.id,
+                    unlisted,
+                )
+        runs = {p.id: [s.tool for s in p.steps] for p in self.pipelines}
+        steps = [
+            [*cp.on_enter, *runs.get(cp.pipeline or "", ())]
+            for j in self.journeys.values()
+            for cp in j.checkpoints
+        ]
+        later = {p for run in [*runs.values(), *steps] for p in combinations(run, 2)}
+        for first, then in sorted(later):
+            if first in tools and (
+                own := self.tool(then).slot_updates.keys() & tools[first].requires
+            ):
+                _log.warning(
+                    "[playbook] tool %r changes %s, which %r before it requires: it "
+                    "would be sent again; store it in another slot",
+                    then,
+                    sorted(own),
+                    first,
+                )
 
     # -- io -------------------------------------------------------------------
     @classmethod
