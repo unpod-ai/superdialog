@@ -65,9 +65,10 @@ from .holds import (
     unsent_tools,
     unsettled,
     was_sent,
+    went_through,
 )
 from .models import Checkpoint, Playbook, RetrySpec, ToolSpec
-from .pipeline import PipelineRunner
+from .pipeline import PipelineResult, PipelineRunner
 from .render import render_template
 from .state import ConversationState, _ekey, _superseded_versions, cancels, sent_key
 from .toolexec import HttpFn, PythonToolFn, ToolExecutor, details_of, skips
@@ -1046,11 +1047,18 @@ class PlaybookRuntime:
                 self._apply(events)
             raise
 
-    def _changed_meanwhile(self, events: list[Event]) -> bool:
+    def _mark_changed(self, pipeline_id: str, result: PipelineResult) -> None:
+        """Nobody can say that ``result`` is what the caller now wants."""
+        if tool := self._changed_meanwhile(result.events):
+            result.ok, result.unknown, result.advance_to = False, True, None
+            why = f"{pipeline_id}:{tool}: result unknown"
+            result.error_slot = {"error_context": why}
+
+    def _changed_meanwhile(self, events: list[Event]) -> str | None:
         """The caller changed a detail while it was being sent: the request went
-        out with the old one, so its success is not theirs to hear."""
+        out with the old one, so its success is not theirs to hear. The tool."""
         sent: dict[str, dict[str, Any]] = {}
-        changed = False
+        changed: str | None = None
         for i, e in enumerate(events):
             if isinstance(e, ToolCallEvent) and e.details is not None:
                 sent[e.tool] = e.details
@@ -1061,7 +1069,7 @@ class PlaybookRuntime:
                 error = "sent before the caller changed a detail"
                 update = {"ok": False, "unknown": True, "error": error}
                 events[i] = e.model_copy(update=update)
-                changed = True
+                changed = e.tool
         return changed
 
     async def _answer_to_ask(self, events: list[Event]) -> bool | None:
@@ -1131,6 +1139,13 @@ class PlaybookRuntime:
             and said["answers_permission"] is True
             # "no" and then "okay", before the agent spoke again, is not a yes
             and not (turn is not None and self._changed_mind(turn))
+            # nor is a "yes" to a question cut off before they heard any of it
+            and not (
+                turn is not None
+                and state.permission_refused
+                and not state.spoke_from_version
+                and agrees(_whole_answer(state))
+            )
         )
         if granted or step:
             # A correction or "hold on" is no refusal. A "yes" that could not be
@@ -1298,10 +1313,24 @@ class PlaybookRuntime:
         guarded = self._guarded(cp)
         hold = find_hold(self._pb, state)
         if hold is not None:
-            self._log_hold(hold)
-            if state.refusals >= _MAX_REFUSALS and cp.on_failure:
-                await self._advance(cp.on_failure, "on_failure", pass_through)
+            asked = (hold.tool, *hold.also)
+            repeat = hold.permission and all(went_through(t, state) for t in asked)
+            if repeat and state.refusals and cp.pipeline:
+                # They declined to have it done again: what was done stands.
+                self._log_note("")
+                self.log.append(
+                    ToolResultEvent(tool=cp.pipeline, store_as="pipeline", ok=True)
+                )
                 return True
+            self._log_hold(hold)
+            if state.refusals >= _MAX_REFUSALS and not repeat:
+                if state.entered_via_resume and state.resume_stack:
+                    # Only a side question: go on where they were.
+                    await self._advance(state.resume_stack[-1], "resume", pass_through)
+                    return True
+                if cp.on_failure:
+                    await self._advance(cp.on_failure, "on_failure", pass_through)
+                    return True
             if hold.askable:
                 return False  # stay and ask; the next turn retries
         if await self._retry_denied_on_enter(cp):
@@ -1501,8 +1530,7 @@ class PlaybookRuntime:
                 result = await self._pipelines.run(
                     pipeline_id, before, stop_before, done
                 )
-            if self._changed_meanwhile(result.events):
-                result.ok, result.unknown, result.advance_to = False, True, None
+            self._mark_changed(pipeline_id, result)
             self._apply(result.events)
             left = self._left(entered)
             asked_aside = (
@@ -1521,7 +1549,8 @@ class PlaybookRuntime:
                     ToolResultEvent(tool=pipeline_id, store_as="pipeline", ok=result.ok)
                 )
         if half_done:
-            return await self._abandon(cp, pipeline_id, pass_through)
+            why = result.error_slot.get("error_context") if result.unknown else None
+            return await self._abandon(cp, pipeline_id, pass_through, why)
         for key, value in result.error_slot.items():
             self.log.append(
                 SlotWriteEvent(key=key, value=value, status="confirmed", by="director")
@@ -1585,11 +1614,15 @@ class PlaybookRuntime:
         return False
 
     async def _abandon(
-        self, cp: Checkpoint, pipeline_id: str, pass_through: list[str]
+        self,
+        cp: Checkpoint,
+        pipeline_id: str,
+        pass_through: list[str],
+        why: str | None = None,
     ) -> bool:
         """The pipeline was stopped after it did something, such as a charge:
         starting over would do it twice, so this is a failure."""
-        why = f"{pipeline_id}: stopped midway"
+        why = why or f"{pipeline_id}: stopped midway"
         self.log.append(
             SlotWriteEvent(
                 key="error_context", value=why, status="confirmed", by="director"
@@ -1634,10 +1667,13 @@ class PlaybookRuntime:
         tools = [self._pb.tool(step.tool) for step in steps]
         await self._details_agreed(tools)
         await self._run_once_landed(*tools)
-        while True:  # judged again if something was sent meanwhile
+        while True:  # judged again if something was sent or settled meanwhile
             due = permission_due(self._pb, tools, self.state)
             allowed = not due or await self._permit(due, self.state, step=False)
-            if not due or not await self._run_once_landed(*tools):
+            heard = _last_user_version(self.state)
+            waited = bool(due) and await self._run_once_landed(*tools)
+            ready = permission_due(self._pb, tools, self.state)
+            if not waited and (not allowed or all(t in due for t in ready)):
                 break
         if self._must_not_rerun(handler.pipeline):
             for tool in tools:
@@ -1665,16 +1701,23 @@ class PlaybookRuntime:
         ]
 
         async def stop_before(tool: ToolSpec, now: ConversationState) -> bool:
-            nonlocal stopped
+            nonlocal stopped, heard
             if tool.tier in _RISKY and tool.id in by_step:
                 # The rest may depend on its result; what came before it stands.
                 for late in tools[tools.index(tool) :]:
                     self._log_unsent(f"handler {handler.id}: {late.id}", _BEING_SENT)
                 return True
             await self._caller_heard(tool)
+            why = "a detail changed"
             if not tool.requires or not self._outdated(tool, now):
-                return False
-            self._log_unsent(f"handler {handler.id}: {tool.id}", "a detail changed")
+                if tool not in due or _last_user_version(self.state) == heard:
+                    return False
+                # They spoke since the go-ahead was judged.
+                if await self._permit([tool], self.state, step=False):
+                    heard = _last_user_version(self.state)
+                    return False
+                why = NOT_AGREED
+            self._log_unsent(f"handler {handler.id}: {tool.id}", why)
             stopped = True
             return True
 
@@ -1684,8 +1727,7 @@ class PlaybookRuntime:
                 result = await self._pipelines.run(
                     handler.pipeline, before, stop_before, done
                 )
-            if self._changed_meanwhile(result.events):
-                result.ok, result.unknown, result.advance_to = False, True, None
+            self._mark_changed(handler.pipeline, result)
             self._apply(result.events)
             if stopped:
                 self._cut_short(handler.pipeline, result.events)
@@ -1957,7 +1999,8 @@ class PlaybookRuntime:
         for e in events:  # events arrive unstamped from director/pipeline
             self.log.append(e)
             note = self.state.steering_note or ""
-            if isinstance(e, ToolResultEvent) and e.ok and NOT_DONE in note:
+            undone = NOT_DONE in note or note.startswith(DENY_PREFIX)
+            if isinstance(e, ToolResultEvent) and e.ok and undone:
                 if f"'{e.tool}'" in note:
                     self._log_note("")  # it is now
 

@@ -918,14 +918,15 @@ one more model call on the turn that books.
 - One go-ahead covers one attempt with exactly those details, and ends when the
   caller speaks again. A changed detail, or a retry after a refusal by the API,
   needs a new one. Retries inside one pipeline run do not.
-- After two refusals the step takes `on_failure`. Questions, corrections and
+- After two refusals the step takes `on_failure`; on a `resume: true` detour the
+  call goes back to the step it left instead. Questions, corrections and
   "hold on" do not count; give the step a `turn_budget` to limit those.
 - "Yes, book it, bye!" books first. A plain goodbye ends the call as usual.
 - If a step runs several `irreversible` tools, one go-ahead covers them all, and
   the Talker is told to name each. A tool its `when` skips is left out.
 - A webhook, a silence or a supervisor cannot ask: they need a go-ahead given
-  earlier in the call. "Stop" said before the event holds it back; said while the
-  webhook's pipeline runs, it is too late unless it changes a detail.
+  earlier in the call. "Stop" holds it back, also when said while an earlier
+  tool of the webhook's pipeline runs.
 - Loading fails if an `irreversible` tool has no `requires`, or a step that runs
   one has no `on_failure`, is `strict` (it could not ask), or lists the tool in
   both `on_enter` and its pipeline. The `on_failure` step also has to cover
