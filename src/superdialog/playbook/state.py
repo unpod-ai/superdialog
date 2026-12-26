@@ -297,6 +297,8 @@ class ConversationState(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     tool_results: dict[str, ToolResult] = Field(default_factory=dict)
     # tools whose last request failed -> its HTTP status, if any
+    # By tool id: the last result of each tool that stores none.
+    unstored_results: dict[str, ToolResult] = Field(default_factory=dict)
     failed_tools: dict[str, int | None] = Field(default_factory=dict)
     unsure_tools: set[str] = Field(default_factory=set)  # last result is unknown
     # Irreversible requests that were, or may have been, carried out, by
@@ -559,6 +561,8 @@ class ConversationState(BaseModel):
                 (s.unsure_tools.add if e.unknown else s.unsure_tools.discard)(e.tool)
                 if e.store_as:
                     s.tool_results[e.store_as] = _tool_result(e)
+                else:
+                    s.unstored_results[e.tool] = _tool_result(e)
             elif isinstance(e, PermissionEvent):
                 s.permission = e if e.granted else None
                 s.permission_refused = not e.granted
@@ -583,6 +587,18 @@ class ConversationState(BaseModel):
             c.tool for c in calls if c.version > s.checkpoint_entered_version
         }
         return s
+
+    def outcome_lines(self) -> str:
+        """What the tools did, oldest first, for a model that has to go by it.
+        No data: only whether each worked."""
+        results = [*self.tool_results.items(), *self.unstored_results.items()]
+        return (
+            "\n".join(
+                f"- {key}: ok={r.ok} status={r.status}"
+                for key, r in sorted(results, key=lambda kr: kr[1].version)
+            )
+            or "(none)"
+        )
 
     # convenience used by expr judge and renderer
     def agree(self, e: AgreementEvent) -> None:

@@ -639,15 +639,6 @@ def _verdict_prompt(
         if resolve_lines
         else ""
     )
-    # Compact outcome summary only (ok/status), never the data payload:
-    # result-dependent rules must be judged on what the tools actually did.
-    tool_lines = (
-        "\n".join(
-            f"- {key}: ok={r.ok} status={r.status}"
-            for key, r in state.tool_results.items()
-        )
-        or "(none)"
-    )
     # Lazy like the other render import in this module: keeps the module
     # graph flat (render imports models, as does this file).
     from .render import visible_transcript
@@ -705,7 +696,7 @@ def _verdict_prompt(
         # Canonical bytes: same known-slots ⇒ same prompt bytes, so provider
         # prompt caching survives dict-iteration-order accidents.
         + f"Already known: {canonical_json(known)}\n"
-        f"Tool results:\n{tool_lines}"
+        f"Tool results:\n{state.outcome_lines()}"
     )
     return [
         {
