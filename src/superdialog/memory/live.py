@@ -10,17 +10,17 @@ import asyncio
 import atexit
 import logging
 import os
-import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from functools import partial
-from itertools import islice, pairwise
+from itertools import count, islice, pairwise
 from pathlib import Path
-from queue import SimpleQueue
+from queue import PriorityQueue
 from typing import Any, Literal
 from weakref import WeakValueDictionary, finalize
 
@@ -290,12 +290,12 @@ def _start_thread(target: Callable[..., None], *args: Any) -> threading.Thread:
     return thread
 
 
-def _read_through(index: Path, tables: Path) -> None:
-    """Read the files of a memory once, so that lookups do not wait for the disk."""
+def _read_through(path: Path) -> None:
+    """Read a file, or all in a folder, so that lookups do not wait for the disk."""
     buffer = bytearray(1 << 20)
     with suppress(OSError):  # a lookup that needs the file will say so
-        for path in (index, *tables.iterdir()):
-            with path.open("rb", buffering=0) as file:
+        for file_path in path.iterdir() if path.is_dir() else [path]:
+            with file_path.open("rb", buffering=0) as file:
                 while file.readinto(buffer):
                     pass
 
@@ -310,10 +310,13 @@ class _Process:
         self._opening: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._loading = threading.Lock()
         self._preparing = threading.Lock()  # for one passage of a call at a time
-        self._lookups: SimpleQueue[tuple[Future[Any], _Work]] = SimpleQueue()
-        self._not_indexed: SimpleQueue[_Documents | None] = SimpleQueue()
-        targets = [self._look_up] * settings.current.threads + [self._index]
-        self._threads = [_start_thread(target) for target in targets]
+        # The number is never the same twice, so what comes after it is not compared.
+        self._work: PriorityQueue[tuple[bool, int, Future[Any], _Work]]
+        self._work, self._numbers = PriorityQueue(), count()
+        self._not_indexed: deque[_Documents] = deque()  # the first one is worked on
+        self._threads = [
+            _start_thread(self._do_work) for _ in range(settings.current.threads)
+        ]
         atexit.register(self.stop)
 
     def stop(self) -> None:
@@ -325,32 +328,44 @@ class _Process:
         self.stopped = True
         for _ in self._threads:
             self.submit(lambda: None)
-        self._not_indexed.put(None)
         deadline = time.monotonic() + 1
         for thread in self._threads:
             thread.join(max(0, deadline - time.monotonic()))
 
-    def submit(self, work: _Work) -> Future[Any]:
-        """Do ``work`` on a lookup thread, after the work that already waits."""
+    def submit(self, work: _Work, when_idle: bool = False) -> Future[Any]:
+        """Do ``work`` on a thread, after the work that already waits.
+
+        With ``when_idle``, all other work goes first, also what is submitted later.
+        """
         future: Future[Any] = Future()
-        self._lookups.put((future, work))
+        self._work.put((when_idle, next(self._numbers), future, work))
         return future
 
-    def _look_up(self) -> None:
+    def _do_work(self) -> None:
         faiss.omp_set_num_threads(1)  # counts for this thread only
         while not self.stopped:
-            _run(*self._lookups.get())
+            _run(*self._work.get()[2:])
 
-    def _index(self) -> None:
-        """Index the documents of all calls, one passage of each call in turn."""
-        if sys.platform == "linux":  # where a thread has a priority of its own
-            # Or this one makes audio late when lookups keep every processor busy.
-            with suppress(OSError):
-                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
-        while (documents := self._not_indexed.get()) and not self.stopped:
-            if documents.index_next():
-                self._not_indexed.put(documents)
-            del documents  # or those of a closed call stay while this waits
+    def _index(self, documents: _Documents) -> None:
+        """Index ``documents`` while no lookup waits, in turns with other calls.
+
+        A thread for this alone would make audio late: with one more busy thread than
+        there are processors, the event loop has to wait for its own.
+        """
+        with self.lock:
+            self._not_indexed.append(documents)
+            if len(self._not_indexed) == 1:
+                self.submit(self._index_next, when_idle=True)
+
+    def _index_next(self) -> None:
+        """Index a passage of the first call in line, which then goes to the end."""
+        more = self._not_indexed[0].index_next()
+        with self.lock:
+            documents = self._not_indexed.popleft()
+            if more:
+                self._not_indexed.append(documents)
+            if self._not_indexed:
+                self.submit(self._index_next, when_idle=True)
 
     def open(
         self,
@@ -376,7 +391,7 @@ class _Process:
         if path is not None:  # last, because no error may follow once it is counted
             shared = self._share(Path(path), embedder)
         if own is not None:
-            self._not_indexed.put(own)
+            self._index(own)
         return Memory(self, embedder, shared, own)
 
     def _share(self, path: Path, embedder: Embedder) -> _SharedFolder:
@@ -395,17 +410,18 @@ class _Process:
             file = (folder.path / _INDEX).stat().st_ino
             key = folder.path, folder.manifest.content_id, file
             with self.lock:
-                shared = self.folders.setdefault(
-                    key, _SharedFolder(folder, tables, key)
-                )
-                shared.users += 1
-                is_new = shared.users == 1
-        if is_new:
-            made = words._folder(folder, cache)
-            # Without it, only the first lookups are slower. An error would leave the
-            # folder open for ever.
-            with suppress(RuntimeError):  # there are too many threads
-                _start_thread(_read_through, folder.path / _INDEX, made)
+                if shared := self.folders.get(key):
+                    shared.users += 1
+                    return shared
+            # Before any lookup: Python stands still while one waits for these files.
+            _read_through(words._folder(folder, cache))
+            shared = _SharedFolder(folder, tables, key, users=1)
+            with self.lock:
+                self.folders[key] = shared
+        # Without it, only the first lookups are slower. An error would leave the
+        # folder open for ever.
+        with suppress(RuntimeError):  # there are too many threads
+            _start_thread(_read_through, folder.path / _INDEX)
         return shared
 
 
@@ -436,7 +452,8 @@ def configure(
 ) -> None:
     """Set how memory works in this process, before the first ``Memory.open``.
 
-    ``threads`` is how many lookups run at once. ``cache_dir`` holds unpacked memories
+    ``threads`` is how many lookups run at once. A call's own documents are indexed on
+    one of them while no lookup waits, about 50 ms at a time. ``cache_dir`` holds unpacked memories
     and word tables, ``~/.cache/superdialog/memory`` by default, and ``model_dir`` the
     embedding model, ``~/.cache/superdialog/models`` by default. A memory whose files
     are longer than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
