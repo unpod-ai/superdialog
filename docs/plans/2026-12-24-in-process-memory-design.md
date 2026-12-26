@@ -1137,8 +1137,9 @@ a problem with it, the fallback is our own copy with 7-bit weights.
 
 *   **Type / Scope**: Memory during a call.
 *   **Proposed Changes**:
-    *   **Shared folders:** a process-wide table keyed by the folder's real path and content
-        ID, with a count of users. Not by content ID alone: only a zip is compared with its
+    *   **Shared folders:** a process-wide table keyed by the folder's real path, content ID
+        and the inode numbers of its two data files, with a count of users. So new calls read
+        a file that was repaired at the same path. Not by content ID alone: only a zip is compared with its
         checksums, and a damaged folder that a host passes must not reach other calls. Links
         are followed once, on opening, so a link that is moved to a new version is for new
         calls only. `close()` can be called twice safely. When the last user closes, lookups
@@ -1173,9 +1174,10 @@ a problem with it, the fallback is our own copy with 7-bit weights.
         threads index the passages while no lookup waits: one passage at a time in the whole
         process, in turns between calls. A thread for that alone made audio 5 to 8 ms later
         than idle on servers with every CPU busy. With only one worker thread, a lookup may
-        have to wait for a passage, which takes about 50 ms. The
-        vectors go into a plain array, and a lookup compares all that are there. So few
-        passages need no index. Until the end, results have `complete=False`.
+        have to wait for a passage. That takes about 50 ms with the default model, and a
+        host's own embedder needs a time limit of its own. The vectors go into a plain
+        array, and a lookup compares all that are there. So few passages need no index.
+        Until the end, results have `complete=False`.
     *   `remember` does nothing in this version.
 *   **Why**: Keeps the threads and shared folders apart from the file code.
 
