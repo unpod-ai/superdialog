@@ -9,6 +9,8 @@ from typing import Literal
 import numpy as np
 import pytest
 
+from superdialog.memory import settings
+
 DIM = 384
 
 
@@ -37,6 +39,12 @@ class FakeEmbedder:
             total = np.sum([word_vector(w) for w in text.lower().split() or [""]], 0)
             row[:] = total / np.linalg.norm(total)
         return rows
+
+
+@pytest.fixture(autouse=True)
+def default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a test sets with ``configure`` ends with it."""
+    monkeypatch.setattr(settings, "current", settings.Settings())
 
 
 @pytest.fixture

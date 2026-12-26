@@ -1,4 +1,4 @@
-"""The ``superdialog memory`` commands: fetch-model, build, unpack and verify.
+"""The ``superdialog memory`` commands: fetch-model, build, unpack, verify and search.
 
 The program loads this file each time it starts, so what needs the ``memory`` extra
 is imported inside the commands.
@@ -7,6 +7,7 @@ is imported inside the commands.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -108,7 +109,7 @@ def _fetch_model(args: argparse.Namespace) -> str:
 
 
 def _build(args: argparse.Namespace) -> str:
-    from . import Document  # first: it says how to install the extra
+    from . import Document, configure  # first: it says how to install the extra
     from .folder import build_memory, read_manifest
 
     if args.threads < 1:
@@ -118,12 +119,12 @@ def _build(args: argparse.Namespace) -> str:
             f"{args.previous} has translations made by {label!r}, which this command "
             "would lose. Call superdialog.memory.build from Python with the translator"
         )
+    configure(model_dir=args.model_dir)
     report = build_memory(
         [Document(*fields) for fields in _read(Path(args.source))],
         args.out,
         previous=args.previous,
         threads=args.threads,
-        model_dir=args.model_dir,
     )
     return (
         f"Passages: {report.passages}\n"
@@ -135,8 +136,13 @@ def _build(args: argparse.Namespace) -> str:
 
 def _unpack(args: argparse.Namespace) -> str:
     from . import unpack
+    from .folder import cache_folder, open_folder
+    from .words import open_tables
 
-    return str(unpack(args.zip, args.cache_dir))
+    path, cache = Path(args.path), cache_folder(args.cache_dir)
+    folder = path if path.is_dir() else unpack(path, cache)
+    open_tables(open_folder(folder), cache)  # makes them if they are not there
+    return str(folder)
 
 
 def _verify(args: argparse.Namespace) -> str:
@@ -144,6 +150,22 @@ def _verify(args: argparse.Namespace) -> str:
 
     verify(args.path)
     return "OK"
+
+
+def _search(args: argparse.Namespace) -> str:
+    from . import Memory, Passage, configure
+
+    async def find() -> list[Passage]:
+        memory = await Memory.open(args.path)  # closed by the end of the program
+        return await memory.search(args.question)
+
+    configure(cache_dir=args.cache_dir, model_dir=args.model_dir)
+    found = []
+    for passage in asyncio.run(find()):
+        source = passage.source and f"({passage.source})"
+        heading = filter(None, [f"{passage.score:.3f}", passage.title, source])
+        found.append(f"{' '.join(heading)}\n{passage.text}")
+    return "\n\n".join(found)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -165,11 +187,16 @@ def _run(args: argparse.Namespace) -> int:
 def register(subparsers: Any) -> None:
     """Add ``memory`` and its commands to the parser of the program."""
     memory = subparsers.add_parser(
-        "memory", help="Build and check a memory that agents look things up in"
+        "memory", help="Build, check and search a memory for agents"
     )
     memory.set_defaults(fn=_run)
     commands = memory.add_subparsers(dest="memory_cmd", required=True)
     model_dir_help = "Folder for models (default: ~/.cache/superdialog/models)"
+    cache_dir_help = (
+        "Folder for unpacked memories and word tables "
+        "(default: ~/.cache/superdialog/memory)"
+    )
+    path_help = "A memory zip or an unpacked folder"
 
     fetch = commands.add_parser(
         "fetch-model", help="Download the embedding model (about 135 MB)"
@@ -197,21 +224,30 @@ def register(subparsers: Any) -> None:
     build.set_defaults(command=_build)
 
     unpack = commands.add_parser(
-        "unpack", help="Unpack a memory zip before calls need it, and print the folder"
+        "unpack",
+        help="Unpack a memory and make its word tables before calls need them, and "
+        "print the folder",
     )
-    unpack.add_argument("zip")
     unpack.add_argument(
-        "--cache-dir",
-        default=None,
-        help="Folder for unpacked memories (default: ~/.cache/superdialog/memory)",
+        "path", help=f"{path_help}. Only word tables are made for a folder"
     )
+    unpack.add_argument("--cache-dir", default=None, help=cache_dir_help)
     unpack.set_defaults(command=_unpack)
 
     verify = commands.add_parser(
         "verify", help="Compare every byte of a memory with its checksums"
     )
-    verify.add_argument("path", help="A memory zip or an unpacked folder")
+    verify.add_argument("path", help=path_help)
     verify.set_defaults(command=_verify)
+
+    search = commands.add_parser(
+        "search", help="Print the passages that an agent would get for a question"
+    )
+    search.add_argument("path", help=path_help)
+    search.add_argument("question", help="What a caller says, in quotation marks")
+    search.add_argument("--model-dir", default=None, help=model_dir_help)
+    search.add_argument("--cache-dir", default=None, help=cache_dir_help)
+    search.set_defaults(command=_search)
 
 
 __all__ = ["register"]

@@ -21,20 +21,25 @@ if TYPE_CHECKING:
         TooManyDocuments,
     )
     from .folder import Document, Translator, build, unpack, verify
+    from .live import LookupReport, Memory, Passage, configure
 
 #: The module that holds each name loaded on first use.
 _MODULES = {
     "Document": "folder",
     "Embedder": "embed",
+    "LookupReport": "live",
+    "Memory": "live",
     "MemoryFileDamaged": "errors",
     "MemoryFileMissing": "errors",
     "MemoryFormatUnsupported": "errors",
     "MemoryModelMismatch": "errors",
     "MemoryModelMissing": "errors",
+    "Passage": "live",
     "SearchMemoryError": "errors",
     "TooManyDocuments": "errors",
     "Translator": "folder",
     "build": "folder",
+    "configure": "live",
     "fetch_model": "embed",
     "unpack": "folder",
     "verify": "folder",
@@ -57,6 +62,8 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "Document",
     "Embedder",
+    "LookupReport",
+    "Memory",
     "MemoryFileDamaged",
     "MemoryFileMissing",
     "MemoryFormatUnsupported",
@@ -64,11 +71,13 @@ __all__ = [
     "MemoryModelMissing",
     "MemoryQuery",
     "MemoryResult",
+    "Passage",
     "SearchMemoryError",
     "TooManyDocuments",
     "Translator",
     "TurnMemory",
     "build",
+    "configure",
     "fetch_model",
     "unpack",
     "verify",

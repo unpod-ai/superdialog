@@ -85,11 +85,22 @@ class SlowMemory(FakeMemory):
 # ---- importing ---------------------------------------------------------------
 
 
-def test_importing_superdialog_does_not_load_the_playbook_engine() -> None:
+@pytest.mark.parametrize("installed", [True, False])
+def test_importing_superdialog_loads_neither_the_extra_nor_the_playbook_engine(
+    installed: bool,
+) -> None:
     code = (
-        "import sys, superdialog\n"
-        "assert superdialog.TurnMemory\n"
-        "assert 'superdialog.playbook' not in sys.modules\n"
+        "import sys\n"
+        "extra = {'numpy', 'faiss', 'onnxruntime', 'tokenizers'}\n"
+        # None makes importing it fail, as when it is not installed.
+        f"sys.modules.update({{}} if {installed} else dict.fromkeys(extra))\n"
+        "import superdialog, superdialog.memory\n"
+        "assert superdialog.TurnMemory and 'Memory' in superdialog.memory.__all__\n"
+        "loaded = {name for name, module in sys.modules.items() if module}\n"
+        "ours = {'embed', 'folder', 'live', 'words'}\n"
+        "unwanted = {f'superdialog.memory.{name}' for name in ours}\n"
+        "unwanted |= {'superdialog.playbook'} | extra\n"
+        "assert not loaded & unwanted, loaded & unwanted\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
