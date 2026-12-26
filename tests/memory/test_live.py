@@ -17,9 +17,9 @@ import weakref
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, closing
+from functools import partial
 from itertools import product
 from pathlib import Path
-from queue import SimpleQueue
 from typing import Any, Literal
 
 import numpy as np
@@ -41,6 +41,7 @@ from superdialog.memory import (
     configure,
     unpack,
 )
+from superdialog.memory import folder as folder_module
 from superdialog.memory import live as live_module
 from superdialog.memory import settings as settings_module
 from superdialog.memory.embed import default_embedder
@@ -333,20 +334,68 @@ async def test_a_running_call_keeps_its_version_when_the_folder_is(
     assert texts(await memory.search("the pool is open"))[0] == POOL.text
 
 
-async def test_closing_the_last_call_closes_its_passages(
-    acme: Path, embedder: FakeEmbedder
+async def test_new_calls_read_passages_that_were_repaired(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path
 ) -> None:
-    first = await Memory.open(acme, embedder=embedder)
-    last = await Memory.open(acme, embedder=embedder)
-    assert first._shared is not None
-    db = first._shared.texts.db
-    first.close()
-    await until(lambda: users() == [1])
-    assert texts(await last.search("the pool is open"))[0] == POOL.text
-    last.close()
-    await until(lambda: users() == [])
-    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-        db.execute("SELECT 1")
+    folder = tmp_path / "of_the_host"
+    shutil.copytree(unpack(acme), folder)
+    passages, repaired = folder / "passages.db", tmp_path / "repaired"
+    repaired.write_bytes(passages.read_bytes())
+    passages.write_bytes(passages.read_bytes().replace(b"9 am", b"9 XX"))
+    old = await Memory.open(folder, embedder=embedder)
+    repaired.replace(passages)  # as a tool does that copies only what differs
+    new = await Memory.open(folder, embedder=embedder)
+    assert "9 XX" in texts(await old.search("the pool is open"))[0]
+    assert texts(await new.search("the pool is open"))[0] == POOL.text
+
+
+async def test_a_folder_that_is_replaced_while_it_is_opened_is_for_one_call(
+    acme: Path, embedder: FakeEmbedder, tmp_path: Path, tables: QuickTables
+) -> None:
+    folder, new_version = tmp_path / "live", tmp_path / "new_version"
+    for path in (folder, new_version):
+        shutil.copytree(unpack(acme), path)
+    passages = new_version / "passages.db"
+    passages.write_bytes(passages.read_bytes().replace(b"9 am", b"3 am"))
+    make = tables.__call__
+
+    def replace_folder(*args: Any) -> WordTables:
+        if new_version.exists():
+            shutil.rmtree(folder)
+            new_version.rename(folder)
+        return make(*args)
+
+    live_module.words.open_tables = replace_folder  # the fixture puts it back
+    first = await Memory.open(folder, embedder=embedder)
+    second = await Memory.open(folder, embedder=embedder)
+    assert "9 am" in texts(await first.search("the pool is open"))[0]
+    assert "3 am" in texts(await second.search("the pool is open"))[0]
+
+
+async def test_the_passages_are_closed_after_the_last_call(
+    acme: Path, embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Watched(sqlite3.Connection):
+        """Says when it is closed. Asking a closed one from here could crash."""
+
+        closed = False
+
+        def close(self) -> None:
+            super().close()
+            self.closed = True
+
+    connect = partial(sqlite3.connect, factory=Watched)
+    monkeypatch.setattr(folder_module.sqlite3, "connect", connect)
+    one, other = [await Memory.open(acme, embedder=embedder) for _ in range(2)]
+    assert one._shared is not None and other._shared is not None
+    db = one._shared.texts.db
+    assert isinstance(db, Watched)
+    assert other._shared.texts.db is db, "one open file for all calls"
+    one.close()
+    assert texts(await other.search("the pool is open"))[0] == POOL.text
+    assert not db.closed
+    other.close()
+    await until(lambda: db.closed)
 
 
 async def test_a_folder_that_was_changed_does_not_reach_other_calls(
@@ -499,23 +548,25 @@ async def test_an_open_that_is_cancelled_is_closed_again(
 async def test_the_files_are_read_through_when_the_first_call_opens_them(
     acme: Path, embedder: FakeEmbedder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    read: SimpleQueue[Path] = SimpleQueue()
-    read_through = live_module._read_through
+    read: list[Path] = []
+    read_through, go_on = live_module._read_through, threading.Event()
 
-    def watch(index: Path, made: Path) -> None:
-        read_through(index, made)
-        read.put(index)
-        read.put(made)
+    def watch(path: Path) -> None:
+        assert path.name != "index.faiss" or go_on.wait(10)
+        read_through(path)
+        read.append(path)
 
     monkeypatch.setattr(live_module, "_read_through", watch)
     memory = await Memory.open(acme, embedder=embedder)
-    await Memory.open(acme, embedder=embedder)
-    await asyncio.sleep(0.05)
-    assert read.qsize() == 2
     assert memory._shared is not None
     folder = memory._shared.folder.path
-    assert read.get() == folder / "index.faiss"
-    assert read.get() == folder.parent / "words-1" / folder.name
+    word_tables = folder.parent / "words-1" / folder.name
+    assert read == [word_tables], "lookups would hold up everything for these"
+    go_on.set()
+    await Memory.open(acme, embedder=embedder)
+    await until(lambda: len(read) > 1)
+    await asyncio.sleep(0.05)
+    assert read == [word_tables, folder / "index.faiss"]
 
 
 async def test_a_process_with_too_many_threads_leaves_nothing_open(
@@ -907,8 +958,11 @@ def test_a_passage_that_is_indexed_during_a_lookup_may_be_missed(
 
 
 async def test_results_are_incomplete_until_indexing_ends(
-    acme: Path, reports: list[LookupReport]
+    acme: Path, tmp_path: Path
 ) -> None:
+    reports: list[LookupReport] = []  # with a second thread, as one of them is held up
+    configure(cache_dir=tmp_path / "cache", on_lookup=reports.append)
+
     class GatedPassages(GatedEmbedder):
         def embed(self, texts: list[str], kind: Any) -> np.ndarray:
             if kind == "query":
@@ -1006,7 +1060,7 @@ async def test_a_passage_that_always_fails_does_not_hide_the_others(
 async def test_an_embedder_that_only_fails_is_not_asked_for_every_passage(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Each try could last until a time limit, and all calls share the thread.
+    # Each try could last until a time limit, and all calls share the threads.
     embedder = FlakyEmbedder("room", times=1000)
     documents = [Document(f"room {number}") for number in range(100)]
     await Memory.open(documents=documents, embedder=embedder)
@@ -1032,6 +1086,51 @@ async def test_calls_take_turns_on_one_thread_when_documents_are_indexed() -> No
     await indexed(third)
     assert embedder.started == ["a0", "b0", "c0", "a1", "c1", "a2", "c2"]
     assert len(embedder.threads) == 1
+
+
+async def test_lookups_go_before_documents(reports: list[LookupReport]) -> None:
+    embedder = GatedEmbedder()
+    documents = [Document(f"passage{number}") for number in range(3)]
+    memory = await Memory.open(documents=documents, embedder=embedder)
+    await until(lambda: embedder.started == ["passage0"])
+    questions = ["when is the pool open", "what does a room cost"]
+    lookups = [asyncio.create_task(memory.search(questions[0]))]
+    await asyncio.sleep(0.02)
+    embedder.gate.release()
+    await until(lambda: embedder.started == ["passage0", questions[0]])
+    # The next passage was already in the queue when this one comes.
+    lookups.append(asyncio.create_task(memory.search(questions[1])))
+    await asyncio.sleep(0.02)
+    embedder.gate.release(100)
+    await asyncio.gather(*lookups)
+    await indexed(memory)
+    assert embedder.started == ["passage0", *questions, "passage1", "passage2"]
+    assert len(process()._threads) == 1, "and no other thread is ever busy"
+
+
+async def test_documents_of_a_new_call_wait_for_lookups_too(
+    acme: Path, reports: list[LookupReport]
+) -> None:
+    embedder = GatedEmbedder()
+    memory = await Memory.open(acme, embedder=embedder)
+    questions = ["when is the pool open", "what does a room cost"]
+    lookups = [asyncio.create_task(memory.search(text)) for text in questions]
+    await until(lambda: embedder.started == questions[:1])
+    new = await Memory.open(documents=[Document("passage")], embedder=embedder)
+    lookups.append(asyncio.create_task(memory.search("where is the front desk")))
+    await asyncio.sleep(0.02)
+    embedder.gate.release(100)
+    await asyncio.gather(*lookups)
+    await indexed(new)
+    assert embedder.started == [*questions, "where is the front desk", "passage"]
+
+
+async def test_documents_are_indexed_after_others_are_done(
+    embedder: FakeEmbedder,
+) -> None:
+    for text in ("one", "two"):
+        await indexed(await Memory.open(documents=[Document(text)], embedder=embedder))
+        await until(lambda: not process()._not_indexed)
 
 
 # ---- cancelling, failing and reports -----------------------------------------
@@ -1228,13 +1327,16 @@ def fork_after_opening(zip_path: str, cache_dir: str) -> None:
     of_the_parent = asyncio.run(ask())
     live_module._process_lock.acquire()
     live_module.words._making.acquire()
+    process()._work.mutex.acquire()
     if child := os.fork():
+        process()._work.mutex.release()  # its own end needs it
         sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
     signal.alarm(30)  # or it would stay for ever if it hangs
     asyncio.run(ask())
     assert not live_module.words._making.locked()
     with pytest.raises(RuntimeError, match="before a fork"):
         asyncio.run(ask(of_the_parent))
+    of_the_parent.close()
     print("done")
 
 
