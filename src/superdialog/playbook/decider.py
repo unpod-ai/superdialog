@@ -12,10 +12,13 @@ One turn fans out in parallel:
 * ``choice`` over the llm interrupts plus ``none``,
 * ``choice`` over the llm advance targets plus ``stay``, extracting the
   checkpoint's slots,
-* one ``choice`` per ``resolve_from`` slot over its live candidate ids.
+* one ``choice`` per ``resolve_from`` slot over its live candidate ids,
+* if the client cannot extract, a ``noul``: did the caller give or change a detail
+  another step collects ("no, make it Thursday" at a read-back)? Then the LLM decides.
 
 Returns None (the Director then makes its normal LLM call) on any router
-error or when a decision's probability is under ``client.min_prob``.
+error, when a decision's probability is under ``client.min_prob``, or, before
+asking anything, when the step collects details and the client cannot extract.
 
 Known gaps vs the LLM verdict, by design: no ``note``, no ``confidence``
 (fast release never confirms a hard slot off the router alone -- token probability
@@ -29,9 +32,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
-from ..llm.decision import Decision, DecisionClient, DecisionError, Option, unique_id
+from ..llm.decision import (
+    NO_DETAIL_PROB,
+    Decision,
+    DecisionBackend,
+    DecisionClient,
+    DecisionError,
+    Option,
+    unique_id,
+)
 from ._canon import canonical_json
 from .director import _is_meta_instruction, _last_user_text
 from .models import Checkpoint, InterruptSpec, Playbook, SlotSpec
@@ -74,6 +86,33 @@ def _field(spec: SlotSpec, state: ConversationState) -> dict[str, str]:
     return {"type": _TYPE.get(spec.type, "string"), "description": desc}
 
 
+def other_details(pb: Playbook, cp: Checkpoint) -> list[str]:
+    """Details the caller can give that ``cp`` does not collect itself."""
+    keys = {
+        k
+        for journey in pb.journeys.values()
+        for other in journey.checkpoints
+        for k, spec in other.slots.items()
+        if not spec.authoritative and k not in cp.slots
+    }
+    return sorted(keys)
+
+
+def details_statement(keys: list[str]) -> str:
+    names = ", ".join(k.replace("_", " ") for k in keys)
+    return (
+        "In the latest turn the caller gives, changes, or accepts from the assistant a "
+        f"new value for one of these: {names}. Agreeing to values that are already known "
+        "is not a new value."
+    )
+
+
+def _split_answer(state: ConversationState) -> bool:
+    """The caller spoke more than once since the assistant did."""
+    roles = [m.role for m in state.transcript if m.role in ("user", "assistant")]
+    return roles[-2:] == ["user", "user"]
+
+
 def _candidates(spec: SlotSpec, state: ConversationState) -> list[Option]:
     rf = spec.resolve_from
     if rf is None:
@@ -92,7 +131,7 @@ def _candidates(spec: SlotSpec, state: ConversationState) -> list[Option]:
 
 
 class TypedDecider:
-    def __init__(self, client: DecisionClient) -> None:
+    def __init__(self, client: DecisionBackend) -> None:
         self._client = client
 
     @classmethod
@@ -155,6 +194,18 @@ class TypedDecider:
                 "description": f"the caller's exact words in the latest turn that gave {k}",
             }
 
+        # A client from before ``supports_extract`` existed could extract.
+        extracts = getattr(self._client, "supports_extract", True)
+        if extract and not extracts:
+            # The LLM must read this step's details anyway, and its verdict covers
+            # the whole turn: asking first would only add delay and share the call.
+            logger.info("[decision] checkpoint=%s collects details, LLM decides", cp.id)
+            return None
+        if not extracts and _split_answer(state):
+            # Every question is about the latest turn; "Thursday" may be in the one before.
+            logger.info("[decision] checkpoint=%s split answer, LLM decides", cp.id)
+            return None
+
         jobs: dict[str, Any] = {}
         if interrupts:
             jobs["interrupt"] = self._client.choice(
@@ -183,15 +234,29 @@ class TypedDecider:
             )
         if not jobs:
             return None  # nothing typed to ask -- the LLM verdict decides
+        if not extracts and (others := other_details(pb, cp)):
+            jobs["detail"] = self._client.noul(text, details_statement(others))
+        started = time.perf_counter()
         answers: dict[str, Decision] = dict(zip(jobs, await asyncio.gather(*jobs.values())))
+        ms = (time.perf_counter() - started) * 1000
         # One line per turn: what the router picked and how sure it was. Option
         # ids and probabilities only -- never caller text or extracted values.
         router_p = " ".join(f"{k}={d.branch}@{d.prob:.2f}" for k, d in answers.items())
-        logger.info("[decision] checkpoint=%s mode=%s %s", cp.id, self._client.mode, router_p)
+        logger.info(
+            "[decision] checkpoint=%s mode=%s ms=%.0f %s", cp.id, self._client.mode, ms, router_p
+        )
 
+        detail = answers.get("detail")
+        if detail is not None and (detail.branch != "false" or detail.prob < NO_DETAIL_PROB):
+            logger.info("[decision] checkpoint=%s may hold a detail, LLM decides", cp.id)
+            return None
         interrupt = answers.get("interrupt")
         advance = answers.get("advance")
-        for name, d in (("interrupt", interrupt), ("advance", advance)):
+        must_be_sure = [("interrupt", interrupt), ("advance", advance)]
+        if not extracts:
+            # Dropping an unsure pick would move on with the item picked before.
+            must_be_sure += [(k, answers[f"resolve:{k}"]) for k in resolvable]
+        for name, d in must_be_sure:
             if d is not None and d.prob < self._client.min_prob:
                 logger.info("[decision] %s low confidence p=%.2f, LLM decides", name, d.prob)
                 return None

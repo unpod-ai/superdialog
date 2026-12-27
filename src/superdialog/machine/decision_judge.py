@@ -26,7 +26,7 @@ from typing import Any
 from superdialog.flow.models import Edge, FlowNode
 from superdialog.llm.decision import (
     Decision,
-    DecisionClient,
+    DecisionBackend,
     DecisionError,
     Option,
     unique_id,
@@ -81,7 +81,7 @@ def _render_state(history: list[dict[str, Any]], userdata: dict[str, Any]) -> st
 
 
 class DecisionCriteriaJudge:
-    def __init__(self, client: DecisionClient, fallback: CriteriaJudge) -> None:
+    def __init__(self, client: DecisionBackend, fallback: CriteriaJudge) -> None:
         self._client = client
         self._fallback = fallback
 
@@ -139,6 +139,10 @@ class DecisionCriteriaJudge:
     ) -> CriteriaResult | None:
         if not node.edges or classify_node_type(node) == "final":
             return None
+        extract = _extract_spec(node)
+        if extract and not getattr(self._client, "supports_extract", True):
+            logger.info("[decision] node=%s collects details, LLM decides", node.id)
+            return None
         state = _render_state(history, userdata)
         stay = unique_id("stay", {e.id for e in node.edges})
         goal = (node.instruction or node.static_text or node.name)[:400]
@@ -147,7 +151,7 @@ class DecisionCriteriaJudge:
         question = f"The assistant is at step '{node.name}'. Which option fits the latest user turn?"
 
         criteria = node.completion_criteria or []
-        calls = [self._client.choice(state, question, options, _extract_spec(node) or None)]
+        calls = [self._client.choice(state, question, options, extract or None)]
         calls += [self._client.noul(state, c.description) for c in criteria]
         if node.allow_skip and criteria:
             calls.append(

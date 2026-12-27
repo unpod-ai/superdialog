@@ -36,6 +36,11 @@ examples/datasets/kairali_dataset.jsonl
 benchmark_kairali.md
 benchmark_kairali_results.md
 *.jsonl
+# Invented turns with fake answers, named one by one: this repo is public, so
+# labelled caller turns and live recordings must stay ignored.
+!tests/fixtures/decision_replay/sample.jsonl
+!tests/fixtures/decision_replay/jev.recordings.jsonl
+!tests/fixtures/decision_replay/gemini.recordings.jsonl
 
 eval-out
 examples/datasets
