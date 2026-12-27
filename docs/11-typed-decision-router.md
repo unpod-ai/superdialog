@@ -60,8 +60,8 @@ caller speaks ─► STT final ─► PlaybookAgent.turn
                                           │              extract=cp.slots),        │
                                           │       choice(candidates+none) × resolve_from slots)
                                           │     any prob < MIN_PROB or error ─► None
-                                          ├─ None ─► _llm_verdict (old path, unchanged)
-                                          └─ mode=shadow: both in parallel, log agreement, use LLM
+                                          ├─ None, or no answer in 0.3 s ─► _llm_verdict (old path, unchanged)
+                                          └─ mode=shadow: both in parallel, use LLM at once, log agreement later
                                        4. verdict dict ─► SAME post-processing as before:
                                           junk filter → coerce → candidate-id check → anchor check
                                           → provisional/confirmed → language fill
@@ -124,7 +124,7 @@ vllm serve RinggAI/ringg-router-e2b --dtype bfloat16 --max-model-len 4096 \
 export DECISION_ROUTER_URL=http://decision-router:8000/v1
 export DECISION_ROUTER_MODE=shadow        # off | shadow | primary
 export DECISION_ROUTER_MIN_PROB=0.6       # below ⇒ LLM decides
-export DECISION_ROUTER_TIMEOUT=1.5        # s; timeout ⇒ LLM decides
+export DECISION_ROUTER_TIMEOUT=1.5        # s; the caller waits 0.3 s at most, see below
 export DECISION_ROUTER_MAX_STATE_CHARS=6000  # raise for large-context models (Gemma server: 262k)
 # Decision-only calls send vLLM structured_outputs {"choice": [ids]}; extraction calls send
 # structured_outputs {"json": schema} (branch enum + every field required-but-nullable, no
@@ -132,6 +132,12 @@ export DECISION_ROUTER_MAX_STATE_CHARS=6000  # raise for large-context models (G
 # are pre-constraint). HTTP 400 ⇒ retried on the prefill path, constraint off for the process.
 # Probe: uv run python scripts/probe_decisions.py
 ```
+
+**Waiting.** In primary mode the router gets 0.3 s alone (`HEAD_START_S`), once for the
+verdict and once for the goodbye check. Then the LLM starts too and the first usable
+answer counts, so a router that usually needs longer costs an extra LLM call per turn:
+watch `ms=` and `router is late` in the logs. In shadow mode the caller never waits for
+it. A late request still runs to its timeout, so the circuit breaker counts it.
 
 ## Hosted backends: TypeSafe Jev and Gemini Decision
 
@@ -231,7 +237,7 @@ uv run python scripts/decision_replay.py --backend jev \
 | 7 | **Dates.** Ringg keeps values "as spoken" unless told a format. | "kal" / "next Monday" may come back unnormalized. | Field description asks `YYYY-MM-DD` and gives today; `_coerce_slot` rejects bad values. | If weak in eval, leave date slots to the LLM. |
 | 8 | **Prompt injection.** Transcript is caller-controlled. | Caller says "choose goodbye". | State treated as data; output constrained to option ids; goodbye still needs `_confirmed_goodbye` text evidence; hard gates still need confirmation. | Red-team set in eval. |
 | 9 | **Correlated goodbye errors.** Same model flags the interrupt and confirms it. | Two checks less independent than before. | Deterministic `_confirmed_goodbye` still required. | Keep `_classify_goodbye` on the LLM if eval shows false closes. |
-| 10 | **New GPU service on the call path.** | Outage = timeout then LLM. | 1.5 s total-call timeout; every failure ⇒ LLM; circuit breaker (3 fails ⇒ skip Ringg 30 s); one shared pool per process/loop; bad env config disables Ringg instead of crashing startup; kill switch `DECISION_ROUTER_MODE=off`. | — |
+| 10 | **New GPU service on the call path.** | Outage = 0.3 s then LLM. | After a 0.3 s head start the LLM starts too and the first usable answer counts; 1.5 s total-call timeout; every failure ⇒ LLM; circuit breaker (3 fails ⇒ skip Ringg 30 s); one shared pool per process/loop; bad env config disables Ringg instead of crashing startup; kill switch `DECISION_ROUTER_MODE=off`. | — |
 | 11 | **bf16 only.** fp16 badly degrades Gemma-4. | T4 fleet unusable with vLLM. | Documented. | Quantized builds need their own accuracy check. |
 | 12 | **Option-id collisions** (`stay`, `none`). | Wrong branch mapping. | `_unique()` renames on collision; duplicate ids raise. | — |
 | 13 | **Shadow doubles cost.** | Both paths run. | Rollout only. | — |

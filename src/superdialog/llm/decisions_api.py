@@ -48,6 +48,7 @@ import httpx
 from .decision import (
     _BREAKER_COOLDOWN_S,
     _BREAKER_FAILS,
+    HTTP_LIMITS,
     _DEFAULT_MAX_STATE_CHARS,
     Decision,
     DecisionError,
@@ -254,7 +255,9 @@ class DecisionsApiClient:
             return self._fixed_http
         loop = asyncio.get_running_loop()
         if self._http is None or self._http_loop is not loop:
-            self._http = httpx.AsyncClient(timeout=self._timeout)
+            self._http = httpx.AsyncClient(
+                timeout=self._timeout, limits=HTTP_LIMITS
+            )
             self._http_loop = loop
         return self._http
 

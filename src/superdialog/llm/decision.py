@@ -32,8 +32,9 @@ import logging
 import math
 import os
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from .decisions_api import DecisionsApiClient
@@ -67,6 +68,14 @@ _DEFAULT_MAX_STATE_CHARS = 6000
 # only -- not a timeout PLUS the LLM on every turn.
 _BREAKER_FAILS = 3
 _BREAKER_COOLDOWN_S = 30.0
+# A caller speaks every few seconds. httpx drops an idle connection after 5 s, and
+# connecting again can cost more than the decision itself.
+HTTP_LIMITS = httpx.Limits(
+    max_connections=100, max_keepalive_connections=20, keepalive_expiry=120.0
+)
+# ponytail: one fixed head start. Make it a setting if the ``ms=`` log values show
+# that a good router usually needs a little longer.
+HEAD_START_S = 0.3  # how long the caller waits for the router before the LLM starts
 
 Mode = Literal["primary", "shadow", "off"]
 
@@ -91,6 +100,77 @@ class Decision:
 
 class DecisionError(RuntimeError):
     """Router call failed, is circuit-broken, or answered outside the option set."""
+
+
+T = TypeVar("T")
+_BACKGROUND: set[asyncio.Task[Any]] = set()  # the event loop itself keeps no reference
+
+
+def _finish_later(router: asyncio.Task[T], then: Callable[[T], None] | None = None) -> None:
+    """Let ``router`` run to its own timeout, so the breaker still counts a slow one."""
+
+    def done(task: asyncio.Task[T]) -> None:
+        _BACKGROUND.discard(task)
+        if task.cancelled():  # the event loop is closing
+            return
+        if (exc := task.exception()) is not None:
+            logger.warning("[decision] late answer failed", exc_info=exc)
+        elif then is not None:
+            then(task.result())
+
+    _BACKGROUND.add(router)
+    router.add_done_callback(done)
+
+
+async def router_or_llm(
+    routed: Coroutine[Any, Any, T | None],
+    ask_llm: Callable[[], Coroutine[Any, Any, T]],
+    usable: Callable[[T], bool] = lambda _: True,
+) -> T:
+    """The router's answer, or the LLM's when the router is unsure (None) or late.
+
+    The router gets ``HEAD_START_S`` alone. Then the LLM starts too and the first
+    usable answer counts, so a slow router costs the caller the head start at most.
+    If the LLM fails first, the router's answer is still waited for.
+    """
+    router = asyncio.create_task(routed)
+    llm: asyncio.Task[T] | None = None
+    try:
+        await asyncio.wait({router}, timeout=HEAD_START_S)
+        if not router.done():
+            llm = asyncio.create_task(ask_llm())
+            await asyncio.wait({router, llm}, return_when=asyncio.FIRST_COMPLETED)
+            if not router.done() and llm.exception() is None and usable(llm.result()):
+                logger.info("[decision] router is late, LLM decides")
+                _finish_later(router)
+                return llm.result()
+        answer = await router
+        if answer is not None:
+            return answer
+        return await (llm or ask_llm())
+    except BaseException:
+        router.cancel()  # e.g. the turn itself was cancelled
+        raise
+    finally:
+        if llm is not None:
+            llm.cancel()  # no effect once it is done
+
+
+async def llm_with_shadow(
+    routed: Coroutine[Any, Any, T | None],
+    ask_llm: Callable[[], Awaitable[T]],
+    compare: Callable[[T, T | None], None],
+) -> T:
+    """The LLM's answer, as soon as it is there. ``compare`` runs once the router is done."""
+    router = asyncio.create_task(routed)
+    try:
+        await asyncio.sleep(0)  # the router reads the conversation before it can change
+        answer = await ask_llm()
+    except BaseException:
+        router.cancel()
+        raise
+    _finish_later(router, lambda other: compare(answer, other))
+    return answer
 
 
 class DecisionBackend(Protocol):
@@ -389,7 +469,7 @@ class DecisionClient:
             return self._fixed_http
         loop = asyncio.get_running_loop()
         if self._http is None or self._http_loop is not loop:
-            self._http = httpx.AsyncClient(timeout=self._timeout)
+            self._http = httpx.AsyncClient(timeout=self._timeout, limits=HTTP_LIMITS)
             self._http_loop = loop
         return self._http
 

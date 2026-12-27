@@ -12,7 +12,8 @@ in parallel to:
 The router never writes speech, so ``response`` is always None; the machine's STAY
 path already falls back to ``adapter.generate_reply`` for that. Any router error
 or a branch probability under ``client.min_prob`` hands the turn to the wrapped
-LLM judge. In ``shadow`` mode the LLM decides and agreement is logged.
+LLM judge, and so does a router slower than the LLM. In ``shadow`` mode the LLM
+decides without waiting for the router, and agreement is logged.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Coroutine
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -29,6 +31,8 @@ from superdialog.llm.decision import (
     DecisionBackend,
     DecisionError,
     Option,
+    llm_with_shadow,
+    router_or_llm,
     unique_id,
 )
 from superdialog.llm.provider import LLMProvider
@@ -100,11 +104,10 @@ class DecisionCriteriaJudge:
         system_prompt: str = "",
         **kwargs: Any,
     ) -> CriteriaResult:
-        if self._client.mode == "shadow":
-            llm_result, routed = await asyncio.gather(
-                self._fallback.evaluate(node, history, userdata, system_prompt, **kwargs),
-                self._safe_route(node, history, userdata),
-            )
+        def ask_llm() -> Coroutine[Any, Any, CriteriaResult]:
+            return self._fallback.evaluate(node, history, userdata, system_prompt, **kwargs)
+
+        def compare(llm_result: CriteriaResult, routed: CriteriaResult | None) -> None:
             logger.info(
                 "[decision-shadow] node=%s agree=%s llm=%s router=%s %s",
                 node.id,
@@ -114,11 +117,11 @@ class DecisionCriteriaJudge:
                 routed.recommended_edge_id if routed else "<deferred>",
                 routed.reason if routed else "",
             )
-            return llm_result
-        result = await self._safe_route(node, history, userdata)
-        if result is not None:
-            return result
-        return await self._fallback.evaluate(node, history, userdata, system_prompt, **kwargs)
+
+        routed = self._safe_route(node, history, userdata)
+        if self._client.mode == "shadow":
+            return await llm_with_shadow(routed, ask_llm, compare)
+        return await router_or_llm(routed, ask_llm)
 
     async def _safe_route(
         self, node: FlowNode, history: list[dict[str, Any]], userdata: dict[str, Any]
