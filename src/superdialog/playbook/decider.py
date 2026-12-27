@@ -100,7 +100,17 @@ def other_details(pb: Playbook, cp: Checkpoint) -> list[str]:
 
 def details_statement(keys: list[str]) -> str:
     names = ", ".join(k.replace("_", " ") for k in keys)
-    return f"In the latest turn the caller gives or changes one of these: {names}."
+    return (
+        "In the latest turn the caller gives, changes, or accepts from the assistant a "
+        f"new value for one of these: {names}. Agreeing to values that are already known "
+        "is not a new value."
+    )
+
+
+def _split_answer(state: ConversationState) -> bool:
+    """The caller spoke more than once since the assistant did."""
+    roles = [m.role for m in state.transcript if m.role in ("user", "assistant")]
+    return roles[-2:] == ["user", "user"]
 
 
 def _candidates(spec: SlotSpec, state: ConversationState) -> list[Option]:
@@ -191,6 +201,10 @@ class TypedDecider:
             # the whole turn: asking first would only add delay and share the call.
             logger.info("[decision] checkpoint=%s collects details, LLM decides", cp.id)
             return None
+        if not extracts and _split_answer(state):
+            # Every question is about the latest turn; "Thursday" may be in the one before.
+            logger.info("[decision] checkpoint=%s split answer, LLM decides", cp.id)
+            return None
 
         jobs: dict[str, Any] = {}
         if interrupts:
@@ -238,7 +252,11 @@ class TypedDecider:
             return None
         interrupt = answers.get("interrupt")
         advance = answers.get("advance")
-        for name, d in (("interrupt", interrupt), ("advance", advance)):
+        must_be_sure = [("interrupt", interrupt), ("advance", advance)]
+        if not extracts:
+            # Dropping an unsure pick would move on with the item picked before.
+            must_be_sure += [(k, answers[f"resolve:{k}"]) for k in resolvable]
+        for name, d in must_be_sure:
             if d is not None and d.prob < self._client.min_prob:
                 logger.info("[decision] %s low confidence p=%.2f, LLM decides", name, d.prob)
                 return None

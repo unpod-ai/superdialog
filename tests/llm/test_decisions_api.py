@@ -17,13 +17,13 @@ import pytest
 from superdialog.llm import decisions_api
 from superdialog.llm.decision import Decision, DecisionClient, DecisionError, Option
 from superdialog.llm.decisions_api import DecisionsApiClient
-from superdialog.playbook.decider import TypedDecider
+from superdialog.playbook.decider import TypedDecider, details_statement
 from superdialog.playbook.director import Director
 from superdialog.machine.decision_judge import DecisionCriteriaJudge
 from superdialog.playbook.events import AdvanceEvent, SlotWriteEvent, UtteranceEvent
 from superdialog.playbook.models import Playbook, SlotSpec
 from tests.llm.test_decision import _NODE, _LLMJudge
-from tests.playbook.test_director import CannedLLM, _state
+from tests.playbook.test_director import CannedLLM, _resolve_from_state, _state
 
 Answer = Callable[[dict[str, Any]], dict[str, Any]]
 OPTS = [Option("book", "caller wants to book"), Option("stay", "anything else")]
@@ -342,7 +342,7 @@ def _pb_answer(body: dict[str, Any], detail: float = 0.05) -> dict[str, Any]:
     """Sure answers for every question: no interrupt, move on to confirm."""
     q = body["questions"]["decision"]
     if q["type"] == "noul":
-        p = detail if "gives or changes" in q["instructions"] else 0.95
+        p = detail if "gives, changes" in q["instructions"] else 0.95
         return {"decision": {"type": "noul", "noul": p}}
     pick = "none" if "goodbye" in q["criteria"] else "booking.confirm"
     return _choice(pick, 0.95)(body)
@@ -386,9 +386,44 @@ async def test_a_detail_for_another_step_goes_to_the_llm(detail: float) -> None:
     assert len(llm.calls) == 1
     assert [e.key for e in decision.events if isinstance(e, SlotWriteEvent)] == ["date"]
     asked = [json.loads(r.content)["questions"]["decision"] for r in sent]
-    assert [q["instructions"] for q in asked if q["type"] == "noul"] == [
-        "In the latest turn the caller gives or changes one of these: city, date."
-    ]
+    asked = [q["instructions"] for q in asked if q["type"] == "noul"]
+    assert asked == [details_statement(["city", "date"])]
+    # A "yes" to a value the agent proposed is a change; a "yes" to a read-back is not.
+    assert "accepts from the assistant a new value" in asked[0]
+    assert "city, date" in asked[0] and "already known is not a new value" in asked[0]
+
+
+@pytest.mark.parametrize("replied", [False, True])
+async def test_an_answer_split_in_two_goes_to_the_llm(replied: bool) -> None:
+    # "Sunday would be better" / "yes that is great": the change is not in the latest
+    # turn, which is all the questions are about.
+    pb, state = _state()
+    if replied:
+        state.transcript.append(UtteranceEvent(role="assistant", text="Sunday then?"))
+    state.transcript.append(UtteranceEvent(role="user", text="yes that is great"))
+    llm = CannedLLM({"advance": None})
+    sent: list[httpx.Request] = []
+    decider = TypedDecider(_api("jev", _pb_answer, sent, mode="primary"))
+    await Director(_details_elsewhere(pb), llm, decider=decider).evaluate(state)
+    assert (len(llm.calls), bool(sent)) == ((0, True) if replied else (1, False))
+
+
+@pytest.mark.parametrize("p,llm_calls", [(0.9, 0), (0.58, 1)])
+async def test_an_unsure_look_up_pick_goes_to_the_llm(p: float, llm_calls: int) -> None:
+    # Dropping it would move on with whatever the caller picked before.
+    pb, state = _resolve_from_state(with_candidates=True)
+    pb.checkpoint("main.collect").slots.pop("course_name")
+
+    def answer(body: dict[str, Any]) -> dict[str, Any]:
+        options = body["questions"]["decision"]["criteria"]
+        if "course_ddfd8225" in options:
+            return _choice("course_ddfd8225", p)(body)
+        return _choice("main.done", 0.95)(body)
+
+    llm = CannedLLM({"advance": None})
+    decider = TypedDecider(_api("jev", answer, mode="primary"))
+    await Director(pb, llm, decider=decider).evaluate(state)
+    assert len(llm.calls) == llm_calls
 
 
 async def test_a_client_that_can_extract_is_asked_as_before() -> None:

@@ -164,9 +164,10 @@ text. On a step with free-form slots (or a flow node whose edges have fields) no
 is sent and the LLM decides the whole turn, as it does today.
 
 **So do corrections.** On any other playbook step the model is also asked whether the
-caller just gave or changed a detail that another step collects ("no, make it
+caller just gave, changed or accepted a detail that another step collects ("no, make it
 Thursday" at a read-back). Unless the answer is a clear no (P(yes) ≤ 0.3), the LLM
-decides, because only it can take the new value.
+decides, because only it can take the new value. The LLM also decides when the caller
+spoke twice before the agent replied, and when a look-up pick is unsure.
 
 The goodbye check runs on every step in primary mode. Shadow mode never asks it, so
 test it with the replay below before switching.
@@ -184,17 +185,19 @@ been made.
 ### Offline replay test
 
 `scripts/decision_replay.py` scores a labelled JSONL set on one backend, the
-way production uses it: one unsure or failed answer sends its whole turn to the LLM
-(an unsure look-up pick is simply no pick).
+way production uses it: one unsure or failed answer sends its whole turn to the LLM.
 The item format is in `src/superdialog/llm/decision_replay.py`. The gate passes when:
 
 | Check | Default |
 |---|---|
-| accuracy of the answers used, in every group (question, language, leaving or staying) | ≥ 95 % |
+| accuracy of the answers used, in every group (question, language, kind of answer: leave, something, nothing, or true, false) | ≥ 95 % |
 | verdicts sent to the LLM, and goodbye checks sent to it | ≤ 20 % each |
 | sure answers that end the call against the label (false exits) | 0 |
 | opt-outs missed, with at least one answered | 0 |
 | answered turns that could have ended the call and should not | ≥ 300 |
+
+For playbooks the set also needs `detail` items (with real corrections) and `goodbye`
+items: the gate cannot tell that they are missing.
 
 It does not judge extracted values or latency. A `--live` run prints latency, and the
 `[decision] checkpoint=` log line carries `ms=` in shadow and primary. Steps marked as

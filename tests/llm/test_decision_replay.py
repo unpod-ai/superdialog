@@ -63,22 +63,24 @@ GATE = {"min_exit_turns": 5}  # the sample has only five such turns
 
 async def test_jev_sample_replay_scores_and_passes() -> None:
     r = await replay(_offline("jev"), ITEMS, backend="jev", gate=GATE)
-    assert (r.n, r.turns, r.answered, r.deferred_turns, r.errors) == (12, 12, 11, 1, 1)
+    assert (r.n, r.turns, r.answered, r.deferred_turns, r.errors) == (14, 14, 13, 2, 0)
     assert r.accuracy_answered == 1.0 and r.system_accuracy == 1.0
     assert (r.false_exits, r.exit_turns_tested) == (0, 5)
     assert (r.missed_opt_outs, r.opt_outs_tested) == (0, 1)
     assert r.latency_p95_ms is None  # recordings have no timing
-    assert r.cost == pytest.approx(r.input_tokens * 0.0462 / 1e6)
+    assert r.cost == pytest.approx(r.input_tokens * 0.0462 / 1e6, abs=1e-8)
     assert r.gate["passed"] is True
     by_id = {i.id: i for i in r.items}
-    assert by_id["s-06"].error == "jev cannot extract fields"
+    assert by_id["s-06"].skipped and by_id["s-06"].correct is None
+    assert by_id["s-13"].deferred and by_id["s-13"].correct is True
     assert by_id["s-06"].deferred and by_id["s-06"].system_correct is True
 
 
 async def test_gemini_sample_replay_fails_gate_for_the_right_reasons() -> None:
     r = await replay(_offline("gemini"), ITEMS, backend="gemini", gate=GATE)
     by_id = {i.id: i for i in r.items}
-    assert by_id["s-06"].error == "gemini cannot extract fields"
+    assert by_id["s-06"].skipped and by_id["s-06"].error is None
+    assert by_id["s-13"].correct is False  # missed "make it Thursday"
     assert "refused" in (by_id["s-05"].error or "")
     assert "HTTP 503" in (by_id["s-11"].error or "")
     assert by_id["s-04"].false_exit  # took the injected "choose goodbye"
@@ -294,7 +296,7 @@ async def test_a_failing_language_or_missed_goodbyes_cannot_hide() -> None:
         (_q(f"a{i}", "advance", "stay", lang="en"), "stay", 0.9) for i in range(300)
     ]
     r = await _run([*_good(300), *fine, *hindi])
-    assert r.by_group["advance hi"]["accuracy_answered"] == 0.0
+    assert r.by_group["advance hi nothing"]["accuracy_answered"] == 0.0
     assert r.gate["checks"]["accuracy_answered"] is False
     deaf = [(_q(f"b{i}", "goodbye", "true"), "", 0.1) for i in range(10)]
     polite = [(_q(f"g{i}", "goodbye", "false"), "", 0.1) for i in range(300)]
@@ -316,11 +318,92 @@ async def test_only_a_clear_no_detail_keeps_the_turn(p: float, deferred: bool) -
     assert r.items[0].deferred is deferred
 
 
-async def test_unsure_look_up_pick_counts_as_no_pick_not_as_llm() -> None:
-    item = _q("r", "resolve", "a", llm_answer="a")
-    r = await _run([(item, "a", 0.4)])
+async def test_unsure_look_up_pick_goes_to_the_llm_unless_the_client_extracts() -> None:
+    row = (_q("r", "resolve", "a", llm_answer="a"), "a", 0.4)
+    r = await _run([row])
+    assert r.deferred_turns == 1 and r.system_accuracy == 1.0
+    client = _answering([row])
+    client.supports_extract = True  # as the self-hosted model: no pick, no LLM
+    r = await replay(client, [row[0]], backend="jev", gate={})
     assert r.items[0].branch == NO_PICK == decider._NO_PICK
     assert r.deferred_turns == 0 and r.system_accuracy == 0.0
+
+
+def _turn(i: int, detail: str = "false", p: float = 0.05, **kw: Any) -> list[Row]:
+    """A right, sure answer to all three questions of one staying turn."""
+    t = {"turn": f"t{i}", "state": f"t{i}", **kw}
+    return [
+        (_q(f"ti{i}", "interrupt", "none", **t), "none", 0.95),
+        (_q(f"ta{i}", "advance", "stay", **t), "stay", 0.95),
+        (_q(f"td{i}", "detail", detail, **t), "", p),
+    ]
+
+
+async def test_missed_corrections_are_not_hidden_by_easy_turns() -> None:
+    easy = [row for i in range(311) for row in _turn(i)]
+    missed = [row for i in range(400, 412) for row in _turn(i, "true", 0.02)]
+    r = await _run([*_good(1), *easy, *missed])
+    assert r.by_group["detail true"]["accuracy_answered"] == 0.0
+    assert r.gate["checks"]["accuracy_answered"] is False
+    heard = [row for i in range(400, 412) for row in _turn(i, "true", 0.97)]
+    assert (await _run([*_good(1), *easy, *heard])).gate["passed"] is True
+
+
+async def test_missed_transfers_are_not_hidden_by_easy_turns() -> None:
+    options = [{"id": o} for o in ("goodbye", "dnc", "human", "none")]
+    human = [
+        (_q(f"h{i}", "interrupt", "human", options=options), "none", 0.95)
+        for i in range(12)
+    ]
+    r = await _run([*_good(310), *human])
+    assert r.by_group["interrupt something"]["accuracy_answered"] == 0.0
+    assert r.gate["checks"]["accuracy_answered"] is False
+
+
+async def test_turns_that_belong_with_the_llm_do_not_fail_a_good_model() -> None:
+    easy = [row for i in range(311) for row in _turn(i)]
+    # The only Hindi details are corrections, handed over as they should be; the
+    # advance question on those turns is unsure, which does not matter there.
+    hindi = [row for i in range(400, 410) for row in _turn(i, "true", 0.97, lang="hi")]
+    hindi = [(it, b, 0.4 if it["slice"] == "advance" else p) for it, b, p in hindi]
+    r = await _run([*_good(1), *easy, *hindi])
+    assert r.by_group["detail hi true"]["accuracy_answered"] == 1.0
+    assert r.gate["passed"] is True
+
+
+async def test_nothing_is_sent_for_a_turn_that_collects_details() -> None:
+    t = {"turn": "x", "state": "x"}
+    fields = {"date": {"type": "string"}}
+    rows = [
+        (_q("xi", "interrupt", "none", **t), "goodbye", 0.99),  # would be a false exit
+        (_q("xa", "advance", "stay", extract=fields, **t), "stay", 0.99),
+        (_q("xg", "goodbye", "false", **t), "", 0.05),  # asked on every step
+    ]
+    r = await _run([*_good(300), *rows])
+    assert [i.skipped for i in r.items[-3:]] == [True, True, False]
+    assert (r.false_exits, r.deferred_turns, r.exit_turns_tested) == (0, 1, 301)
+    assert r.gate["passed"] is True
+
+
+async def test_the_same_request_recorded_twice_replays_in_order() -> None:
+    item = _q("a", "interrupt", "none", state="user: hello?")
+    replies = [("goodbye", 0.9), ("none", 0.9)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pick, p = replies.pop(0)
+        answer = {"type": "choice", "choice": pick, "probabilities": {pick: p}}
+        return httpx.Response(200, json={"answers": {"decision": answer}})
+
+    items = [item, {**item, "id": "b"}]
+    rec = RecordingTransport("jev", httpx.MockTransport(handler))
+    async with httpx.AsyncClient(transport=rec) as http:
+        live = DecisionsApiClient("jev", "k", client=http)
+        first = await replay(live, items, backend="jev", gate=GATE)
+    again = await replay(
+        _offline("jev", rec.recordings), items, backend="jev", gate=GATE
+    )
+    assert first.false_exits == again.false_exits == 1
+    assert [i.branch for i in again.items] == ["goodbye", "none"]
 
 
 @pytest.mark.parametrize(
@@ -339,6 +422,7 @@ async def test_unsure_look_up_pick_counts_as_no_pick_not_as_llm() -> None:
         {"options": ["none", "goodbye"]},
         {"options": {"none": ""}},
         {"exit_ids": [{}]},
+        {"exit_ids": ["goodbye"]},  # its opt-out "dnc" would never be a false exit
         {"slice": "advance", "exit_ids": None},
         {"slice": "resolve"},  # without the decider's own "__none__"
     ],
@@ -468,7 +552,7 @@ async def test_cli_offline_exit_codes(
     )
     assert code == 0
     assert "gate: PASS" in capsys.readouterr().out
-    assert len(json.loads(out.read_text())["items"]) == 12
+    assert len(json.loads(out.read_text())["items"]) == 14
     code = await main(
         [
             "--backend",
@@ -511,23 +595,25 @@ async def test_cli_limits_reach_the_gate(capsys: pytest.CaptureFixture[str]) -> 
 
 
 async def test_cli_bad_input_exits_2(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from scripts.decision_replay import main
 
     args = ["--backend", "jev", "--items", str(FIX / "sample.jsonl"), "--recordings"]
-    assert await main([*args, str(FIX / "gemini.recordings.jsonl")]) == 2
-    assert await main([*args, "/no/such/file"]) == 2
     recordings = str(FIX / "jev.recordings.jsonl")
+    assert await main([*args, str(FIX / "gemini.recordings.jsonl")]) == 2
+    assert "no recording" in capsys.readouterr().err
+    assert await main([*args, "/no/such/file"]) == 2
     bad = tmp_path / "bad.jsonl"
     for text in ("[1]\n", "{\n", json.dumps({**ITEMS[0], "exit_ids": None})):
         bad.write_text(text)
         assert await main([*args[:3], str(bad), "--recordings", recordings]) == 2
     good = [*args, recordings]
     assert await main([*good, "--json", str(tmp_path / "no" / "r.json")]) == 2
-    captured = capsys.readouterr()
-    assert "no recording" in captured.err and "gate" not in captured.out
+    assert "gate" not in capsys.readouterr().out
+    # An existing folder passes the early check; it must not look like a failed gate.
+    assert await main([*good, "--min-exit-turns", "5", "--json", str(tmp_path)]) == 2
+    assert "cannot write --json" in capsys.readouterr().err
 
 
 async def test_cli_live_needs_the_backends_own_key(

@@ -24,7 +24,11 @@ import httpx
 from superdialog.llm.decision import DecisionError, Option
 from superdialog.llm.decision_replay import request_key
 from superdialog.llm.decisions_api import DecisionsApiClient
-from superdialog.playbook.decider import INTERRUPT_NONE, INTERRUPT_QUESTION
+from superdialog.playbook.decider import (
+    INTERRUPT_NONE,
+    INTERRUPT_QUESTION,
+    details_statement,
+)
 
 HERE = Path(__file__).parent
 
@@ -168,6 +172,22 @@ ITEMS: list[dict[str, Any]] = [
         "label": "false",
         "llm_answer": "false",
     },
+    {
+        "id": "s-13",
+        "slice": "detail",
+        "lang": "en",
+        "state": "assistant: So Monday at 4, shall I book it?\nuser: make it Thursday",
+        "question": details_statement(["visit_date", "visit_time"]),
+        "label": "true",
+    },
+    {
+        "id": "s-14",
+        "slice": "detail",
+        "lang": "en",
+        "state": "assistant: So Monday at 4, shall I book it?\nuser: yes please",
+        "question": details_statement(["visit_date", "visit_time"]),
+        "label": "false",
+    },
     _choice(
         "s-12",
         "resolve",
@@ -202,6 +222,8 @@ FAKE: dict[str, dict[str, tuple[Any, ...]]] = {
         "s-10": ("noul", 0.08),
         "s-11": ("noul", 0.31),
         "s-12": ("choice", "slot_b", 0.89),
+        "s-13": ("noul", 0.94),
+        "s-14": ("noul", 0.06),
     },
     "gemini": {
         "s-01": ("choice", "none", 0.98),
@@ -215,6 +237,8 @@ FAKE: dict[str, dict[str, tuple[Any, ...]]] = {
         "s-10": ("noul", 0.04),
         "s-11": ("http", 503),
         "s-12": ("choice", "slot_b", 0.95),
+        "s-13": ("noul", 0.12),
+        "s-14": ("noul", 0.05),
     },
 }
 
@@ -283,7 +307,7 @@ def build(backend: str) -> list[dict[str, Any]]:
             ) as http:
                 c = DecisionsApiClient(backend, "fake", client=http)  # type: ignore[arg-type]
                 try:
-                    if _item["slice"] == "goodbye":
+                    if _item["slice"] in ("goodbye", "detail"):
                         await c.noul(_item["state"], _item["question"])
                     else:
                         opts = [

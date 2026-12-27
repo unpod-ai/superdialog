@@ -21,8 +21,9 @@ Labelled set: JSONL, one question per line::
 ``options``; a ``resolve`` item offers ``__none__`` like the decider does. ``turn`` is
 optional (default: the item's own id). ``extract`` marks a step that collects
 details: production leaves that turn to the LLM on a backend that cannot extract, so
-the replay defers it without a request. Leave it out to score only the choice.
-Extracted values are not scored. A malformed item is refused, not skipped.
+the replay sends none of its questions except "goodbye". Leave it out to score only
+the choice. Production does the same when the caller spoke twice before the agent
+replied; leave such turns out of the set. Extracted values are not scored. A malformed item is refused, not skipped.
 
 Two mistakes are allowed zero times, and are counted even when another question in
 the same turn, or the decider's check for callers giving the agent orders, would
@@ -51,7 +52,13 @@ from typing import Any
 
 import httpx
 
-from .decision import NO_DETAIL_PROB, DecisionBackend, DecisionError, Option
+from .decision import (
+    NO_DETAIL_PROB,
+    Decision,
+    DecisionBackend,
+    DecisionError,
+    Option,
+)
 
 YES_NO_SLICES = {"goodbye", "criterion", "detail"}
 # All but "goodbye" are asked together and make one verdict; "goodbye" is asked
@@ -60,7 +67,7 @@ YES_NO_SLICES = {"goodbye", "criterion", "detail"}
 SLICES = {"interrupt", "advance", "resolve"} | YES_NO_SLICES
 EXIT_SLICES = {"interrupt", "advance"}  # choices that can end the call
 ONCE_PER_TURN = {"interrupt", "advance", "detail", "goodbye"}
-NO_PICK = "__none__"  # what the decider records when a look-up pick is unsure
+NO_PICK = "__none__"  # the look-up question's own "none of these"
 
 
 def request_key(backend: str, body: Mapping[str, Any]) -> str:
@@ -79,13 +86,17 @@ def recorded_transport(
     backend: str, recordings: Iterable[Mapping[str, Any]]
 ) -> httpx.MockTransport:
     """httpx transport that answers only from recordings. Never touches the network."""
-    table = {r["key"]: r for r in recordings}
+    table: dict[str, list[Mapping[str, Any]]] = {}
+    for r in recordings:
+        table.setdefault(r["key"], []).append(r)
 
     def handler(request: httpx.Request) -> httpx.Response:
         key = request_key(backend, json.loads(request.content))
-        rec = table.get(key)
-        if rec is None:
+        recs = table.get(key)
+        if not recs:
             raise MissingRecording(f"no recording for request {key[:12]}")
+        # Two turns can send the same request: answer in the recorded order.
+        rec = recs.pop(0) if len(recs) > 1 else recs[0]
         if rec.get("status") == NO_RESPONSE:
             raise httpx.ReadTimeout("recorded: no response", request=request)
         return httpx.Response(int(rec.get("status", 200)), json=rec.get("body", {}))
@@ -167,6 +178,8 @@ def _item_problem(it: Mapping[str, Any]) -> str | None:
         for key in ("exit_ids", "opt_out_ids"):
             if not isinstance(it.get(key), list) or not set(it[key]) <= allowed:
                 return f"{key} must list the option ids (empty if there are none)"
+        if not set(it["opt_out_ids"]) <= set(it["exit_ids"]):
+            return "every opt_out_ids entry ends the call, so list it in exit_ids too"
     return None
 
 
@@ -206,8 +219,9 @@ class ItemResult:
     prob: float | None
     error: str | None
     deferred: bool
-    group: str  # accuracy is judged per group: slice, language, leaving or not
+    group: str  # accuracy is judged per group: slice, language, kind of label
     llm_correct: bool | None  # None when there is no llm_answer
+    skipped: bool = False  # production sends nothing on this turn
     false_exit: bool = False
     missed_opt_out: bool = False
     # Only a sure answer tests the model; an unsure or failed one says nothing.
@@ -220,7 +234,14 @@ class ItemResult:
     @property
     def correct(self) -> bool | None:
         """The model's own answer; None when the LLM decides instead."""
+        if self.slice == "detail" and self.label == "true" and self.error is None:
+            return None if self.skipped else self.hands_over
         return None if self.deferred else self.branch == self.label
+
+    @property
+    def hands_over(self) -> bool:
+        """A "detail" answer that sends the turn to the LLM: right if there is one."""
+        return self.branch != "false" or (self.prob or 0.0) < NO_DETAIL_PROB
 
     @property
     def system_correct(self) -> bool | None:
@@ -280,9 +301,25 @@ def _usage(client: Any) -> tuple[int, float]:
     return tokens, tokens * price / 1e6
 
 
+def _group(item: Mapping[str, Any]) -> str:
+    """Rare labels get a group of their own, or the many easy turns hide them."""
+    label = item["label"]
+    if item["slice"] in YES_NO_SLICES:
+        kind = label
+    elif label in (item.get("exit_ids") or []):
+        kind = "leave"
+    else:  # the decider's own "none" / "stay", wrapped in "__" if taken
+        kind = "nothing" if label.strip("_") in ("none", "stay") else "something"
+    return " ".join(filter(None, (item["slice"], str(item.get("lang", "")), kind)))
+
+
 async def run_item(
-    client: DecisionBackend, item: Mapping[str, Any], min_prob: float
+    client: DecisionBackend,
+    item: Mapping[str, Any],
+    min_prob: float,
+    skip: bool = False,
 ) -> ItemResult:
+    """Ask one question. ``skip``: production leaves this turn to the LLM unasked."""
     label = item["label"]
     slice_ = item["slice"]
     branch: str | None = None
@@ -292,7 +329,9 @@ async def run_item(
         client.last_usage = {}  # type: ignore[attr-defined]
     t0 = time.perf_counter()
     try:
-        if slice_ in YES_NO_SLICES:
+        if skip:
+            d = Decision(branch="", prob=0.0)
+        elif slice_ in YES_NO_SLICES:
             d = await client.noul(item["state"], item["question"])
         else:
             opts = [Option(o["id"], o.get("description", "")) for o in item["options"]]
@@ -303,22 +342,14 @@ async def run_item(
     except DecisionError as exc:
         error = str(exc)
     latency = round((time.perf_counter() - t0) * 1000, 2)
-    asked = client.supports_extract or not item.get("extract")
     tokens, cost = _usage(client)
     sure = prob is not None and prob >= min_prob
-    if slice_ == "resolve" and error is None and not sure:
+    if client.supports_extract and slice_ == "resolve" and not (error or sure):
         branch, sure = NO_PICK, True  # the decider drops the pick, no LLM is asked
-    # The decider acts on a turn only after a clear "no details here".
-    deferred = not sure
-    if slice_ == "detail":
-        deferred = branch != "false" or (prob or 0.0) < NO_DETAIL_PROB
     opt_outs = item.get("opt_out_ids") or []
     llm = item.get("llm_answer")
     exits = ["true"] if slice_ == "goodbye" else item.get("exit_ids") or []
-    group = [slice_, str(item.get("lang", ""))]
-    if exits:
-        group.append("leaving" if label in exits else "staying")
-    return ItemResult(
+    result = ItemResult(
         id=item["id"],
         turn=str(item.get("turn") or item["id"]),
         slice=slice_,
@@ -327,22 +358,27 @@ async def run_item(
         branch=branch,
         prob=prob,
         error=error,
-        deferred=deferred,
-        group=" ".join(filter(None, group)),
+        deferred=not sure,
+        group=_group(item),
+        skipped=skip,
         llm_correct=None if llm is None else llm == label,
         false_exit=sure and branch in exits and branch != label,
         missed_opt_out=sure and label in opt_outs and branch != label,
         tests_exit=sure and bool(exits) and label not in exits,
         tests_opt_out=sure and label in opt_outs,
-        latency_ms=latency if asked else None,
+        latency_ms=None if skip else latency,
         input_tokens=tokens,
         cost=cost,
     )
+    if slice_ == "detail":  # the decider acts only after a clear "no detail"
+        result.deferred = result.hands_over
+    return result
 
 
 def _summary(rs: list[ItemResult]) -> dict[str, Any]:
-    answered = [r for r in rs if not r.deferred]
-    system = [r.system_correct for r in rs]
+    answered = [r for r in rs if r.correct is not None]
+    # Handing a detail over is no answer of its own; the turn's others are.
+    system = [r.system_correct for r in rs if r.slice != "detail" or not r.deferred]
     return {
         "n": len(rs),
         "answered": len(answered),
@@ -392,9 +428,14 @@ def score(
     missed = sum(r.missed_opt_out for r in results)
     # Failed calls included: a caller waits for a timeout too.
     latencies = [r.latency_ms for r in results if timed and r.latency_ms is not None]
+    # Turns that belong with the LLM prove nothing about the model either way.
+    llm_turns = {
+        r.turn for r in results if r.skipped or (r.slice, r.label) == ("detail", "true")
+    }
+    judged = [r for r in results if r.correct is not None or r.turn not in llm_turns]
     by_group = {
-        k: _summary([r for r in results if r.group == k])
-        for k in sorted({r.group for r in results})
+        k: _summary([r for r in judged if r.group == k])
+        for k in sorted({r.group for r in judged})
     }
     s = _summary(results)
     # A group with no answer of the model's own is unproven, so it scores 0.
@@ -448,6 +489,13 @@ async def replay(
     """
     check_items(items)
     mp = client.min_prob if min_prob is None else min_prob
+    # As in the decider: a step that collects details is never sent to a client that
+    # cannot extract, so none of that turn's verdict questions are.
+    unasked = {
+        it.get("turn") or it["id"]
+        for it in items
+        if it.get("extract") and not client.supports_extract
+    }
     results = []
     for it in items:
         # Each item is scored on its own: an earlier failure must not trip the
@@ -455,7 +503,8 @@ async def replay(
         if hasattr(client, "_open_until"):
             client._open_until = 0.0  # type: ignore[attr-defined]
             client._fails = 0  # type: ignore[attr-defined]
-        results.append(await run_item(client, it, mp))
+        skip = it["slice"] != "goodbye" and (it.get("turn") or it["id"]) in unasked
+        results.append(await run_item(client, it, mp, skip))
     return score(backend, client.model, mp, results, gate, timed=timed)
 
 

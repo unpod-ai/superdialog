@@ -134,9 +134,13 @@ async def main(argv: list[str] | None = None) -> int:
                     record_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
     print(format_report(report))
     if a.json:
-        a.json.write_text(
-            json.dumps(report.to_dict(with_items=True), indent=2), encoding="utf-8"
-        )
+        try:
+            a.json.write_text(
+                json.dumps(report.to_dict(with_items=True), indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            print(f"cannot write --json: {exc}", file=sys.stderr)
+            return 2
     return 0 if report.gate["passed"] else 1
 
 
