@@ -985,26 +985,30 @@ class Director:
         _confirmed_goodbye backstop in evaluate() still applies regardless.
         """
         if self._decider is not None and self._decider.mode == "primary":
-            return await router_or_llm(
+            answer = await router_or_llm(
                 self._decider.classify_goodbye(gb, state),
                 lambda: self._llm_goodbye(gb, state),
+                usable=lambda out: out is not None,
             )
-        return await self._llm_goodbye(gb, state)
+        else:
+            answer = await self._llm_goodbye(gb, state)
+        return answer is True
 
-    async def _llm_goodbye(self, gb: Any, state: ConversationState) -> bool:
+    async def _llm_goodbye(self, gb: Any, state: ConversationState) -> bool | None:
+        """The LLM's yes or no; None when the call failed or made no sense."""
         prompt = _goodbye_classifier_prompt(gb.when, state)
         try:
             raw = await self._llm.complete(
                 prompt, **({"json_mode": True} if self._structured_output else {})
             )
         except Exception:
-            return False
+            return None
         raw = getattr(raw, "text", raw)
         try:
             verdict = json.loads(_strip_fences(raw))
         except ValueError:
-            return False
-        return isinstance(verdict, dict) and verdict.get("goodbye") is True
+            return None
+        return verdict.get("goodbye") is True if isinstance(verdict, dict) else None
 
     def _ends_call(self, spec: Any) -> bool:
         """True when ``spec`` is an LLM-judged interrupt that ends the call."""

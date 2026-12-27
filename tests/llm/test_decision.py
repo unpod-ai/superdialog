@@ -494,6 +494,24 @@ async def test_goodbye_check_does_not_wait_for_a_slow_router() -> None:
     assert time.perf_counter() - began < 0.55
 
 
+@pytest.mark.parametrize("reply", [RuntimeError("429"), "not json", "[]"])
+@pytest.mark.parametrize("router,ends", [("true", True), ("false", False), ("unknown", False)])
+async def test_a_failed_goodbye_call_is_not_a_no(reply: Any, router: str, ends: bool) -> None:
+    # "I have to go now" has no deterministic backstop: the late router's yes counts.
+    class Broken:
+        async def complete(self, *args: Any, **kw: Any) -> str:
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    pb, state = _state([UtteranceEvent(role="user", text="I have to go now")])
+    decider = TypedDecider(_slow(lambda *_: (router, None, 0.97), 0.45))
+    director = Director(pb, Broken(), decider=decider)  # type: ignore[arg-type]
+    assert await director._classify_goodbye(pb.interrupts[0], state) is ends
+    alone = Director(pb, Broken())  # type: ignore[arg-type]
+    assert await alone._classify_goodbye(pb.interrupts[0], state) is False
+
+
 async def test_a_quick_router_never_starts_the_llm() -> None:
     pb, state = _state()
     llm = CannedLLM({})

@@ -137,7 +137,9 @@ export DECISION_ROUTER_MAX_STATE_CHARS=6000  # raise for large-context models (G
 verdict and once for the goodbye check. Then the LLM starts too and the first usable
 answer counts, so a router that usually needs longer costs an extra LLM call per turn:
 watch `ms=` and `router is late` in the logs. In shadow mode the caller never waits for
-it. A late request still runs to its timeout, so the circuit breaker counts it.
+it. A late request still runs to its timeout, so the circuit breaker counts it. When the
+late router wins, the LLM call is cancelled and sends no usage event, although the
+provider may charge for its input: usage reports can be too low on those turns.
 
 ## Hosted backends: TypeSafe Jev and Gemini Decision
 
