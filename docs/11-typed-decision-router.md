@@ -137,52 +137,82 @@ export DECISION_ROUTER_MAX_STATE_CHARS=6000  # raise for large-context models (G
 
 `DECISION_ROUTER_BACKEND=jev|gemini` swaps the self-hosted vLLM router for a
 hosted decisions API (`src/superdialog/llm/decisions_api.py`). Same
-`choice` / `noul` surface, so `TypedDecider` and `DecisionCriteriaJudge` are
-unchanged and every guard after the verdict still runs.
+`choice` / `noul` surface, and every guard after the verdict still runs.
 
 | | Jev (`jev`) | Gemini Decision (`gemini`) |
 |---|---|---|
-| Default endpoint | `https://openrouter.ai/api/v1/decisions` | `https://generativelanguage.googleapis.com/v1beta/decisions` |
-| Auth | `Authorization: Bearer` | `x-goog-api-key` |
-| Default model | `typesafe/jev-1.14` | `gemini-decision-2` |
+| Endpoint | `https://api.us.typesafe.ai/v1/systemone` (US processing only) | `https://generativelanguage.googleapis.com/v1beta/decisions` |
+| Model (pinned) | `jev-1.16.0` | `gemini-decision-2` |
+| Key | `TYPESAFE_API_KEY` | `GEMINI_API_KEY` |
 | Interrupt / advance / candidate pick (`choice`) | yes | yes |
 | Goodbye and criteria checks (`noul`) | yes | yes |
-| Slot extraction | yes (`extract_*`, native `span` feeds the anchor check) | **no**: a call that asks for fields raises before sending, and the LLM decides that turn |
-| Input price (published) | $0.042 / M tokens | $0.10 / M tokens |
+| Slot extraction | no | no |
+| Input price (published) | $0.0462 / M tokens from 2027 | $0.10 / M tokens |
 
 ```bash
 export DECISION_ROUTER_BACKEND=jev            # or gemini; unset/vllm = self-hosted
-export DECISION_ROUTER_API_KEY=...            # required
-export DECISION_ROUTER_URL=...                # optional: e.g. a regional endpoint
-export DECISION_ROUTER_MODEL=...              # optional: pin a model version
-export DECISION_ROUTER_TIMEOUT=1.5            # raise for hosted round trips if needed
+export TYPESAFE_API_KEY=...                   # or GEMINI_API_KEY
+export DECISION_ROUTER_MODE=shadow            # the default here; primary = in control
+export DECISION_ROUTER_TIMEOUT=1.5
 ```
+
+`DECISION_ROUTER_URL`, `_MODEL` and `_API_KEY` belong to the self-hosted router. The
+hosted backends ignore them, so leftovers never receive a hosted key or a transcript.
+
+**Steps that collect details stay with the LLM.** Neither API reads values out of
+text. On a step with free-form slots (or a flow node whose edges have fields) nothing
+is sent and the LLM decides the whole turn, as it does today.
+
+**So do corrections.** On any other playbook step the model is also asked whether the
+caller just gave or changed a detail that another step collects ("no, make it
+Thursday" at a read-back). Unless the answer is a clear no (P(yes) ≤ 0.3), the LLM
+decides, because only it can take the new value.
+
+The goodbye check runs on every step in primary mode. Shadow mode never asks it, so
+test it with the replay below before switching.
 
 `noul` answers are a probability of yes: `branch = "true"` when p >= 0.5,
 `prob = max(p, 1 - p)`, so a near-even answer falls under `MIN_PROB` and the
-LLM decides. Choice `prob` is the chosen option's probability.
+LLM decides. Choice `prob` is the chosen option's probability. An answer with no
+usable probability is an error, and the LLM decides.
 
-The wire format follows the providers' public docs as of Dec 2026; no live
-request has been made. Check it with one approved call before shadow mode.
+**Before any live call, shadow included:** both modes send the transcript to the
+provider, and nothing here masks it. The data and a budget need approval first. The
+wire format follows the providers' public docs as of Dec 2026; no live request has
+been made.
 
 ### Offline replay test
 
 `scripts/decision_replay.py` scores a labelled JSONL set on one backend, the
-way production uses it: low probability or a failed request = deferred to the
-LLM verdict. It reports accuracy on answered turns, deferral rate, accuracy
-with the LLM fallback, false goodbyes, field accuracy, p50/p95 latency, tokens
-and cost, per slice, and a PASS/FAIL gate (defaults: the exit criteria below).
+way production uses it: one unsure or failed answer sends its whole turn to the LLM
+(an unsure look-up pick is simply no pick).
+The item format is in `src/superdialog/llm/decision_replay.py`. The gate passes when:
 
-Offline runs answer only from recordings keyed by the exact request body, so
-a reworded question fails loudly instead of scoring stale answers, and nothing
-reaches the network. `--live --record-to` makes the recordings (approved budget
-and data only). The committed sample under `tests/fixtures/decision_replay/`
-is synthetic with **fake** answers; it tests the harness, not the models.
+| Check | Default |
+|---|---|
+| accuracy of the answers used, in every group (question, language, leaving or staying) | ≥ 95 % |
+| verdicts sent to the LLM, and goodbye checks sent to it | ≤ 20 % each |
+| sure answers that end the call against the label (false exits) | 0 |
+| opt-outs missed, with at least one answered | 0 |
+| answered turns that could have ended the call and should not | ≥ 300 |
+
+It does not judge extracted values or latency. A `--live` run prints latency, and the
+`[decision] checkpoint=` log line carries `ms=` in shadow and primary. Steps marked as
+collecting details count as sent to the LLM, so a set with many of them fails the 20 %
+check on a hosted backend: that is the real share, not a fault in the model.
+
+Offline runs answer only from recordings keyed by the exact request body. A request
+without a recording stops the run with exit code 2, and nothing reaches the network.
+`--live --record-to` makes the recordings (approved budget and data only). Keep
+labelled turns and live recordings outside this public repo. The committed sample under
+`tests/fixtures/decision_replay/` is synthetic with **fake** answers; it tests the
+harness, not the models.
 
 ```bash
 uv run python scripts/decision_replay.py --backend jev \
   --items tests/fixtures/decision_replay/sample.jsonl \
-  --recordings tests/fixtures/decision_replay/jev.recordings.jsonl
+  --recordings tests/fixtures/decision_replay/jev.recordings.jsonl \
+  --min-exit-turns 5
 ```
 
 ## Challenges and how each is handled
@@ -204,7 +234,7 @@ uv run python scripts/decision_replay.py --backend jev \
 | 13 | **Shadow doubles cost.** | Both paths run. | Rollout only. | — |
 | 15 | **Cross-checkpoint facts.** LLM verdict accepts a volunteered value for another checkpoint's slot (F1). | Ringg extracts only the current checkpoint's slots ⇒ caller must repeat. | — | Add playbook-wide slots to `extract` if eval shows re-asks. |
 | 16 | **Every answer confidence-gated.** | More LLM deferrals than one threshold on the edge alone. | Judge: weakest of choice + nouls gates; Director: interrupt/advance gate, shaky candidate pick = no pick. | Tune `MIN_PROB` from shadow logs. |
-| 14 | **Noul input key unverified.** Model card documents `choice` input only; `noul` is sent as `{"state", "question": <statement>}`. | Worse yes/no accuracy if trained on another key. | Covered by shadow agreement on goodbye/criteria. | Confirm with Ringg / by eval before primary. |
+| 14 | **Noul input key unverified.** Model card documents `choice` input only; `noul` is sent as `{"state", "question": <statement>}`. | Worse yes/no accuracy if trained on another key. | Criteria are covered by shadow agreement; goodbye is not asked in shadow. | Confirm with Ringg / by eval before primary. |
 
 ## Rollout
 

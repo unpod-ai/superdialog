@@ -13,11 +13,11 @@ base Gemma-4) -- it needs assistant prefill, logprobs and structured outputs::
         --limit-mm-per-prompt '{"image":0,"video":0,"audio":0}' --enable-prefix-caching
 
 Config (all env, see :meth:`DecisionClient.from_env`):
-    DECISION_ROUTER_URL       base url incl. ``/v1`` -- unset disables the router entirely
+    DECISION_ROUTER_URL       base url incl. ``/v1`` -- unset disables this client
     DECISION_ROUTER_MODEL     served model name (required)
     DECISION_ROUTER_API_KEY   optional bearer token
     DECISION_ROUTER_TIMEOUT   total seconds per call (default 1.5)
-    DECISION_ROUTER_MODE      ``primary`` (default) | ``shadow`` | ``off``
+    DECISION_ROUTER_MODE      ``primary`` (default) | ``shadow`` | ``off`` (every backend)
     DECISION_ROUTER_MIN_PROB  below this branch probability the LLM decides (default 0.6)
     DECISION_ROUTER_MAX_STATE_CHARS  state tail kept per call (default 6000)
     DECISION_ROUTER_BACKEND   ``vllm`` (default, this client) | ``jev`` | ``gemini``
@@ -102,6 +102,9 @@ class DecisionBackend(Protocol):
 
     mode: Mode
     min_prob: float
+    # False: ``choice`` cannot return field values, so callers leave any step that
+    # collects details to the LLM instead of asking.
+    supports_extract: bool
 
     @property
     def model(self) -> str: ...
@@ -117,6 +120,11 @@ class DecisionBackend(Protocol):
     ) -> Decision: ...
 
     async def noul(self, state: str, statement: str) -> Decision: ...
+
+
+# A client that cannot extract acts on a turn only when it is this sure the caller
+# gave no detail (the vendor's own 0.7 / 0.3 band for yes/no questions).
+NO_DETAIL_PROB = 0.7
 
 
 def clip_state(state: str, limit: int = _DEFAULT_MAX_STATE_CHARS) -> str:
@@ -247,6 +255,8 @@ def _parse(text: str, with_extract: bool) -> tuple[str, dict[str, Any]]:
 
 
 class DecisionClient:
+    supports_extract = True
+
     def __init__(
         self,
         base_url: str,

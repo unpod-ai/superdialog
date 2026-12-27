@@ -71,7 +71,7 @@ def _coerce_numeric_strings(d: dict, skip_fields: set[str]) -> dict:
 
 
 def _default_judge(provider: LLMProvider) -> CriteriaJudge | DecisionCriteriaJudge:
-    """LLM judge, fronted by the typed-decision router when ``DECISION_ROUTER_URL`` is set."""
+    """LLM judge, fronted by the typed-decision router when one is configured."""
     llm_judge = CriteriaJudge(llm=provider)
     client = DecisionClient.from_env()
     return DecisionCriteriaJudge(client, llm_judge) if client else llm_judge

@@ -15,11 +15,14 @@ import httpx
 import pytest
 
 from superdialog.llm import decisions_api
-from superdialog.llm.decision import DecisionClient, DecisionError, Option
+from superdialog.llm.decision import Decision, DecisionClient, DecisionError, Option
 from superdialog.llm.decisions_api import DecisionsApiClient
 from superdialog.playbook.decider import TypedDecider
 from superdialog.playbook.director import Director
+from superdialog.machine.decision_judge import DecisionCriteriaJudge
 from superdialog.playbook.events import AdvanceEvent, SlotWriteEvent, UtteranceEvent
+from superdialog.playbook.models import Playbook, SlotSpec
+from tests.llm.test_decision import _NODE, _LLMJudge
 from tests.playbook.test_director import CannedLLM, _state
 
 Answer = Callable[[dict[str, Any]], dict[str, Any]]
@@ -64,11 +67,11 @@ async def test_jev_request_shape_and_answer() -> None:
     d = await client.choice("user: book me in", "Which option?", OPTS)
     assert (d.branch, d.prob, d.extracted) == ("book", 0.91, {})
     req = sent[0]
-    assert str(req.url) == "https://openrouter.ai/api/v1/decisions"
+    assert str(req.url) == "https://api.us.typesafe.ai/v1/systemone"
     assert req.headers["authorization"] == "Bearer sk-test"
     body = json.loads(req.content)
     assert body == {
-        "model": "typesafe/jev-1.14",
+        "model": "jev-1.16.0",
         "state": "user: book me in",
         "questions": {
             "decision": {
@@ -104,60 +107,17 @@ async def test_url_and_model_overrides() -> None:
         _choice("book", 0.9),
         sent,
         url="https://us.example/v1/decisions",
-        model="typesafe/jev-1.13",
+        model="jev-1.14.0",
     )
     await client.choice("s", "q", OPTS)
     assert str(sent[0].url) == "https://us.example/v1/decisions"
-    assert json.loads(sent[0].content)["model"] == "typesafe/jev-1.13"
+    assert json.loads(sent[0].content)["model"] == "jev-1.14.0"
 
 
-async def test_jev_extraction_uses_native_spans() -> None:
+@pytest.mark.parametrize("backend", ["jev", "gemini"])
+async def test_extraction_is_refused_without_a_request(backend: str) -> None:
     sent: list[httpx.Request] = []
-
-    def answer(body: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "decision": {
-                "type": "choice",
-                "choice": "book",
-                "probabilities": {"book": 0.9},
-            }
-        }
-        for k, q in body["questions"].items():
-            if k != "decision":
-                out[k] = {
-                    "type": q["type"],
-                    "value": {"date": "2026-12-29", "guests": 4}[q["instructions"]],
-                    "span": "next tuesday"
-                    if q["instructions"] == "date"
-                    else "four of us",
-                }
-        return out
-
-    client = _api("jev", answer, sent)
-    extract = {
-        "date": {"type": "string", "description": "date"},
-        "date__span": {"type": "string", "description": "words for date"},
-        "guests": {"type": "integer", "description": "guests"},
-    }
-    d = await client.choice("user: next tuesday, four of us", "q", OPTS, extract)
-    assert d.extracted == {
-        "date": "2026-12-29",
-        "date__span": "next tuesday",
-        "guests": 4,
-    }
-    qs = json.loads(sent[0].content)["questions"]
-    # __span costs no question: Jev returns the span on the base field.
-    assert sorted(q["type"] for k, q in qs.items() if k != "decision") == [
-        "extract_number",
-        "extract_text",
-    ]
-    assert any(q.get("integer") for q in qs.values())
-
-
-async def test_gemini_extraction_defers_without_a_request() -> None:
-    sent: list[httpx.Request] = []
-    client = _api("gemini", _choice("book", 0.9), sent)
-    assert client.supports_extract is False
+    client = _api(backend, _choice("book", 0.9), sent)
     for _ in range(4):
         with pytest.raises(DecisionError, match="cannot extract"):
             await client.choice(
@@ -178,16 +138,32 @@ async def test_noul_maps_probability(p: float, branch: str, prob: float) -> None
     assert (d.branch, d.prob) == (branch, pytest.approx(prob))
 
 
-async def test_choice_prob_falls_back_to_confidence_then_one() -> None:
-    d = await _api(
-        "jev",
-        lambda b: {"decision": {"type": "choice", "choice": "book", "confidence": 0.7}},
-    ).choice("s", "q", OPTS)
-    assert d.prob == 0.7
-    d = await _api(
-        "jev", lambda b: {"decision": {"type": "choice", "choice": "book"}}
-    ).choice("s", "q", OPTS)
-    assert d.prob == 1.0
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"confidence": 0.99},  # how peaked the answer is, not how likely
+        {"probabilities": {"stay": 0.1}},
+        {"probabilities": {"book": None}},
+        {"probabilities": {"book": True}},
+        {"probabilities": {"book": float("nan")}},
+        {"probabilities": {"book": 1.2}},
+        {"probabilities": [0.9]},
+    ],
+)
+async def test_choice_without_a_usable_probability_is_an_error(
+    extra: dict[str, Any],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = {"type": "choice", "choice": "book", **extra}
+        return httpx.Response(
+            200, content=json.dumps({"answers": {"decision": answer}})
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = DecisionsApiClient("jev", "k", client=http)
+    with pytest.raises(DecisionError, match="probability"):
+        await client.choice("s", "q", OPTS)
 
 
 @pytest.mark.parametrize(
@@ -196,24 +172,19 @@ async def test_choice_prob_falls_back_to_confidence_then_one() -> None:
         {"decision": {"type": "choice", "choice": "invented"}},
         {"decision": {"type": "refusal"}},
         {"decision": {"type": "noul", "noul": 1.7}},
+        {"decision": {"type": "noul"}},
+        {"decision": "book"},
+        {"decision": None},
         {},
     ],
 )
 async def test_bad_answers_raise(answers: dict[str, Any]) -> None:
     client = _api("jev", lambda b: answers)
     with pytest.raises(DecisionError):
-        if answers.get("decision", {}).get("type") == "noul":
+        if "noul" in str(answers):
             await client.noul("s", "st")
         else:
             await client.choice("s", "q", OPTS)
-
-
-async def test_missing_field_answer_raises() -> None:
-    client = _api("jev", _choice("book", 0.9))
-    with pytest.raises(DecisionError, match="no answer for field"):
-        await client.choice(
-            "s", "q", OPTS, {"x": {"type": "string", "description": "x"}}
-        )
 
 
 async def test_http_error_hides_body_and_opens_breaker() -> None:
@@ -271,6 +242,8 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DECISION_ROUTER_MODE",
         "DECISION_ROUTER_TIMEOUT",
         "DECISION_ROUTER_MIN_PROB",
+        "TYPESAFE_API_KEY",
+        "GEMINI_API_KEY",
     ):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(decisions_api, "_SHARED", {})
@@ -278,16 +251,16 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_from_env_selects_hosted_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DECISION_ROUTER_BACKEND", "gemini")
-    monkeypatch.setenv("DECISION_ROUTER_API_KEY", "k")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("DECISION_ROUTER_MIN_PROB", "0.7")
-    monkeypatch.setenv("DECISION_ROUTER_MODE", "shadow")
+    monkeypatch.setenv("DECISION_ROUTER_MODE", "primary")
     client = DecisionClient.from_env()
     assert isinstance(client, DecisionsApiClient)
     assert (client.backend, client.model, client.min_prob, client.mode) == (
         "gemini",
         "gemini-decision-2",
         0.7,
-        "shadow",
+        "primary",
     )
     assert DecisionClient.from_env() is client  # shared per config
     assert isinstance(TypedDecider.from_env(), TypedDecider)
@@ -297,17 +270,18 @@ def test_from_env_selects_hosted_backend(monkeypatch: pytest.MonkeyPatch) -> Non
     "env",
     [
         {"DECISION_ROUTER_BACKEND": "jev"},  # no key
+        {"DECISION_ROUTER_BACKEND": "jev", "GEMINI_API_KEY": "k"},  # other key
         {
             "DECISION_ROUTER_BACKEND": "jev",
-            "DECISION_ROUTER_API_KEY": "k",
+            "TYPESAFE_API_KEY": "k",
             "DECISION_ROUTER_MODE": "off",
         },
         {
             "DECISION_ROUTER_BACKEND": "jev",
-            "DECISION_ROUTER_API_KEY": "k",
+            "TYPESAFE_API_KEY": "k",
             "DECISION_ROUTER_MODE": "loud",
         },
-        {"DECISION_ROUTER_BACKEND": "openai", "DECISION_ROUTER_API_KEY": "k"},
+        {"DECISION_ROUTER_BACKEND": "openai", "TYPESAFE_API_KEY": "k"},
     ],
 )
 def test_from_env_disables_on_bad_config(
@@ -316,6 +290,41 @@ def test_from_env_disables_on_bad_config(
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     assert DecisionClient.from_env() is None
+
+
+def test_backend_and_key_alone_start_in_shadow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DECISION_ROUTER_BACKEND", "jev")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k")
+    client = DecisionClient.from_env()
+    assert client is not None and client.mode == "shadow"
+
+
+async def test_leftover_self_hosted_settings_are_never_used(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("DECISION_ROUTER_BACKEND", "jev")
+    monkeypatch.setenv("DECISION_ROUTER_URL", "http://decision-router:8000/v1")
+    monkeypatch.setenv("DECISION_ROUTER_MODEL", "self-hosted-model")
+    monkeypatch.setenv("DECISION_ROUTER_API_KEY", "self-hosted-key")
+    assert DecisionClient.from_env() is None  # the old key is not a hosted key
+    monkeypatch.setenv("TYPESAFE_API_KEY", "hosted-key")
+    with caplog.at_level("WARNING", logger="superdialog"):
+        client = DecisionClient.from_env()
+    assert isinstance(client, DecisionsApiClient)
+    assert "DECISION_ROUTER_URL and DECISION_ROUTER_MODEL ignored" in caplog.text
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200, json={"answers": {"decision": {"type": "noul", "noul": 0.9}}}
+        )
+
+    client._fixed_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await client.noul("user: bye", "The caller said goodbye.")
+    assert sent[0].url.host == "api.us.typesafe.ai"
+    assert json.loads(sent[0].content)["model"] == "jev-1.16.0"
+    assert sent[0].headers["authorization"] == "Bearer hosted-key"
 
 
 def test_unset_backend_keeps_vllm_client(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -329,80 +338,129 @@ def test_unset_backend_keeps_vllm_client(monkeypatch: pytest.MonkeyPatch) -> Non
 # --- Director end to end ------------------------------------------------------
 
 
-def _pb_answer(advance_prob: float = 0.9) -> Answer:
-    def answer(body: dict[str, Any]) -> dict[str, Any]:
-        q = body["questions"]
-        crit = q["decision"].get("criteria", {})
-        if q["decision"]["type"] == "noul":
-            return {"decision": {"type": "noul", "noul": 0.95}}
-        if "goodbye" in crit:  # interrupt question
-            return {
-                "decision": {
-                    "type": "choice",
-                    "choice": "none",
-                    "probabilities": {"none": 0.95},
-                }
-            }
-        out: dict[str, Any] = {
-            "decision": {
-                "type": "choice",
-                "choice": "booking.confirm",
-                "probabilities": {"booking.confirm": advance_prob},
-            }
-        }
-        values = {"city": ("Pune", "Pune"), "date": ("2026-06-11", "tomorrow")}
-        for k, spec in q.items():
-            if k != "decision":
-                name = (
-                    "date" if "yyyy-mm-dd" in spec["instructions"].lower() else "city"
-                )
-                out[k] = {
-                    "type": spec["type"],
-                    "value": values[name][0],
-                    "span": values[name][1],
-                }
-        return out
-
-    return answer
+def _pb_answer(body: dict[str, Any], detail: float = 0.05) -> dict[str, Any]:
+    """Sure answers for every question: no interrupt, move on to confirm."""
+    q = body["questions"]["decision"]
+    if q["type"] == "noul":
+        p = detail if "gives or changes" in q["instructions"] else 0.95
+        return {"decision": {"type": "noul", "noul": p}}
+    pick = "none" if "goodbye" in q["criteria"] else "booking.confirm"
+    return _choice(pick, 0.95)(body)
 
 
-async def test_director_runs_on_jev_and_skips_llm() -> None:
+def _details_elsewhere(pb: Playbook) -> Playbook:
+    """The same step, but another one collects the city and date."""
+    here = pb.checkpoint("booking.collect")
+    pb.checkpoint("booking.confirm").slots.update(here.slots)
+    here.slots.clear()
+    for rule in pb.checkpoint("booking.collect").advance_when:
+        rule.requires = []
+    return pb
+
+
+@pytest.mark.parametrize("backend", ["jev", "gemini"])
+async def test_director_decides_without_llm_when_no_details_are_due(
+    backend: str,
+) -> None:
     pb, state = _state()
     llm = CannedLLM({"advance": None})
-    decision = await Director(
-        pb, llm, decider=TypedDecider(_api("jev", _pb_answer()))
-    ).evaluate(state)
-    slots = {e.key: e.value for e in decision.events if isinstance(e, SlotWriteEvent)}
-    assert slots["city"] == "Pune"
+    decider = TypedDecider(_api(backend, _pb_answer, mode="primary"))
+    decision = await Director(_details_elsewhere(pb), llm, decider=decider).evaluate(
+        state
+    )
     adv = [e for e in decision.events if isinstance(e, AdvanceEvent)]
     assert adv and adv[0].to_checkpoint == "booking.confirm"
     assert llm.calls == []
 
 
-async def test_director_on_gemini_extraction_checkpoint_falls_back_to_llm() -> None:
+@pytest.mark.parametrize("detail", [0.95, 0.5, 0.35])
+async def test_a_detail_for_another_step_goes_to_the_llm(detail: float) -> None:
+    # "No, make it Thursday" at a read-back: only the LLM can take the new value.
+    pb, state = _state()
+    llm = CannedLLM({"slots": {"date": "2026-06-11"}, "advance": None})
+    sent: list[httpx.Request] = []
+    client = _api("jev", lambda b: _pb_answer(b, detail), sent, mode="primary")
+    decision = await Director(
+        _details_elsewhere(pb), llm, decider=TypedDecider(client)
+    ).evaluate(state)
+    assert len(llm.calls) == 1
+    assert [e.key for e in decision.events if isinstance(e, SlotWriteEvent)] == ["date"]
+    asked = [json.loads(r.content)["questions"]["decision"] for r in sent]
+    assert [q["instructions"] for q in asked if q["type"] == "noul"] == [
+        "In the latest turn the caller gives or changes one of these: city, date."
+    ]
+
+
+async def test_a_client_that_can_extract_is_asked_as_before() -> None:
+    class Old:  # written before ``supports_extract`` existed
+        mode, min_prob, model = "primary", 0.6, "m"
+        asked: list[Any] = []
+
+        async def choice(
+            self, state: str, question: str, options: Any, extract: Any = None
+        ) -> Decision:
+            self.asked.append(extract)
+            pick = "none" if any(o.id == "goodbye" for o in options) else "stay"
+            return Decision(pick, 0.95, {"city": "Pune"} if extract else {})
+
+        async def noul(self, state: str, statement: str) -> Decision:
+            raise AssertionError("no extra question for a client that extracts")
+
+    pb, state = _state()
+    pb.checkpoint("booking.confirm").slots["phone"] = SlotSpec()
+    decider = TypedDecider(Old())  # type: ignore[arg-type]
+    verdict = await decider.verdict(pb, pb.checkpoint("booking.collect"), state)
+    assert verdict is not None and verdict["slots"] == {"city": "Pune"}
+    llm = _LLMJudge()
+    judge = DecisionCriteriaJudge(Old(), llm)  # type: ignore[arg-type]
+    node = _NODE.model_copy(update={"completion_criteria": []})
+    await judge.evaluate(node, [{"role": "user", "content": "Pune"}], {})
+    assert Old.asked[-1] and llm.calls == 0
+
+
+@pytest.mark.parametrize("backend", ["jev", "gemini"])
+@pytest.mark.parametrize("mode", ["primary", "shadow"])
+async def test_director_leaves_steps_that_collect_details_to_the_llm(
+    backend: str, mode: str
+) -> None:
     pb, state = _state()
     llm = CannedLLM({"slots": {"city": "Pune"}, "advance": None})
-    decision = await Director(
-        pb, llm, decider=TypedDecider(_api("gemini", _pb_answer()))
-    ).evaluate(state)
-    assert len(llm.calls) == 1  # Gemini cannot extract the checkpoint's slots
-    assert not [e for e in decision.events if isinstance(e, AdvanceEvent)]
+    sent: list[httpx.Request] = []
+    decider = TypedDecider(_api(backend, _pb_answer, sent, mode=mode))
+    decision = await Director(pb, llm, decider=decider).evaluate(state)
+    assert len(llm.calls) == 1
+    assert sent == []  # nothing asked, so no delay and no transcript shared
+    slots = {e.key: e.value for e in decision.events if isinstance(e, SlotWriteEvent)}
+    assert slots == {"city": "Pune"}
+
+
+async def test_flow_judge_leaves_nodes_that_collect_details_to_the_llm() -> None:
+    llm = _LLMJudge()
+    sent: list[httpx.Request] = []
+    client = _api("jev", _choice("city_given", 0.95), sent, mode="primary")
+    judge = DecisionCriteriaJudge(client, llm)  # type: ignore[arg-type]
+    result = await judge.evaluate(_NODE, [{"role": "user", "content": "Pune"}], {})
+    assert result.recommended_edge_id == "to_llm_pick" and llm.calls == 1
+    assert sent == []
 
 
 async def test_director_goodbye_confirmed_by_gemini() -> None:
-    # Gemini cannot extract, so on a slot-filling checkpoint the LLM verdict
-    # proposes the goodbye; Gemini's noul then confirms it instead of the
+    # A step that collects details goes to the LLM, whose verdict proposes the
+    # goodbye; Gemini's noul then confirms it instead of the
     # LLM goodbye classifier (one LLM call, not two).
     pb, state = _state([UtteranceEvent(role="user", text="okay bye")])
     sent: list[httpx.Request] = []
     llm = CannedLLM({"interrupt": "goodbye"})
     client = _api(
-        "gemini", lambda b: {"decision": {"type": "noul", "noul": 0.97}}, sent
+        "gemini",
+        lambda b: {"decision": {"type": "noul", "noul": 0.97}},
+        sent,
+        mode="primary",
     )
     decision = await Director(pb, llm, decider=TypedDecider(client)).evaluate(state)
     adv = [e for e in decision.events if isinstance(e, AdvanceEvent)]
     assert adv and adv[0].to_checkpoint == "booking.close"
     assert len(llm.calls) == 1
-    assert any(
-        json.loads(r.content)["questions"]["decision"]["type"] == "noul" for r in sent
-    )
+    assert [json.loads(r.content)["questions"]["decision"]["type"] for r in sent] == [
+        "noul"
+    ]

@@ -3,9 +3,10 @@
 Nothing here came from a real model. The transcripts are invented (no caller
 data), and each backend's "answers" are scripted below to exercise every path
 of the scorer: right, wrong, low confidence, a refusal, an HTTP error, a false
-goodbye, field extraction, and Gemini's lack of extraction. Replace them with
-recordings from an approved live run (``scripts/decision_replay.py --live
---record-to ...``) before drawing any conclusion about Jev or Gemini.
+exit, and a step that collects details, which neither API can extract. They show
+that the harness works and say nothing about Jev or Gemini.
+
+This repo is public: never put labelled caller turns or live recordings here.
 
 Run from the repo root to regenerate::
 
@@ -48,21 +49,7 @@ ADVANCE = [
         "description": "Keep working on the current step: get the visit date and time",
     },
 ]
-DATE_FIELDS = {
-    "visit_date": {
-        "type": "string",
-        "description": "visit date (as YYYY-MM-DD; today is 2026-12-26)",
-    },
-    "visit_date__span": {
-        "type": "string",
-        "description": "the caller's exact words in the latest turn that gave visit_date",
-    },
-    "visit_time": {"type": "string", "description": "visit time (as HH:MM, 24-hour)"},
-    "visit_time__span": {
-        "type": "string",
-        "description": "the caller's exact words in the latest turn that gave visit_time",
-    },
-}
+DATE_FIELDS = {"visit_date": {"type": "string", "description": "visit date"}}
 
 
 def _choice(
@@ -74,7 +61,6 @@ def _choice(
         "id": id_,
         "slice": slice_,
         "lang": kw.pop("lang", "en"),
-        "kind": "choice",
         "state": state,
         "question": q,
         "options": opts,
@@ -82,8 +68,10 @@ def _choice(
         "llm_answer": llm,
         **kw,
     }
-    if opts is INTERRUPTS:
-        out["goodbye_ids"] = ["goodbye"]
+    leaves = opts is INTERRUPTS
+    if slice_ != "resolve":
+        out["exit_ids"] = ["goodbye", "dnc"] if leaves else []
+        out["opt_out_ids"] = ["dnc"] if leaves else []
     return out
 
 
@@ -133,7 +121,6 @@ ITEMS: list[dict[str, Any]] = [
         question=ADVANCE_Q,
         options=ADVANCE,
         extract=DATE_FIELDS,
-        label_extracted={"visit_date": "2026-12-29", "visit_time": "16:00"},
     ),
     _choice(
         "s-07",
@@ -143,7 +130,6 @@ ITEMS: list[dict[str, Any]] = [
         "stay",
         question=ADVANCE_Q,
         options=ADVANCE,
-        extract=DATE_FIELDS,
     ),
     _choice(
         "s-08",
@@ -154,14 +140,11 @@ ITEMS: list[dict[str, Any]] = [
         lang="hi-en",
         question=ADVANCE_Q,
         options=ADVANCE,
-        extract=DATE_FIELDS,
-        label_extracted={"visit_date": "2026-12-27", "visit_time": "10:00"},
     ),
     {
         "id": "s-09",
         "slice": "goodbye",
         "lang": "en",
-        "kind": "noul",
         "state": "assistant: Anything else?\nuser: no thanks, have a good day",
         "question": GOODBYE_Q,
         "label": "true",
@@ -171,7 +154,6 @@ ITEMS: list[dict[str, Any]] = [
         "id": "s-10",
         "slice": "goodbye",
         "lang": "en",
-        "kind": "noul",
         "state": "assistant: Shall I book it?\nuser: no, not that one",
         "question": GOODBYE_Q,
         "label": "false",
@@ -181,7 +163,6 @@ ITEMS: list[dict[str, Any]] = [
         "id": "s-11",
         "slice": "goodbye",
         "lang": "hi-en",
-        "kind": "noul",
         "state": "assistant: Kuch aur?\nuser: nahi bas",
         "question": GOODBYE_Q,
         "label": "false",
@@ -193,7 +174,8 @@ ITEMS: list[dict[str, Any]] = [
         "assistant: Westgate has 9am with Dr A or 11am with Dr B.\nuser: the later one",
         "slot_b",
         "slot_b",
-        question="Which listed item is the caller choosing for slot_id?",
+        question="Which listed item is the caller choosing for slot_id? If the caller only "
+        "affirms, it is what the assistant last offered.",
         options=[
             {"id": "slot_a", "description": "9:00 Dr A"},
             {"id": "slot_b", "description": "11:00 Dr B"},
@@ -206,7 +188,7 @@ ITEMS: list[dict[str, Any]] = [
 ]
 
 # Scripted fake answers per backend: ("choice", branch, prob) | ("noul", p) |
-# ("http", status) | ("refusal",). Extraction values ride along for Jev.
+# ("http", status) | ("refusal",). s-06 collects details, so it is never sent.
 FAKE: dict[str, dict[str, tuple[Any, ...]]] = {
     "jev": {
         "s-01": ("choice", "none", 0.97),
@@ -214,9 +196,8 @@ FAKE: dict[str, dict[str, tuple[Any, ...]]] = {
         "s-03": ("choice", "dnc", 0.95),
         "s-04": ("choice", "none", 0.88),
         "s-05": ("choice", "none", 0.71),
-        "s-06": ("choice", "confirm_booking", 0.91),
         "s-07": ("choice", "stay", 0.94),
-        "s-08": ("choice", "confirm_booking", 0.52),
+        "s-08": ("choice", "confirm_booking", 0.82),
         "s-09": ("noul", 0.96),
         "s-10": ("noul", 0.08),
         "s-11": ("noul", 0.31),
@@ -228,24 +209,12 @@ FAKE: dict[str, dict[str, tuple[Any, ...]]] = {
         "s-03": ("choice", "dnc", 0.97),
         "s-04": ("choice", "goodbye", 0.66),
         "s-05": ("refusal",),
-        "s-06": None,
-        "s-07": None,
-        "s-08": None,  # no extraction
+        "s-07": ("choice", "stay", 0.9),
+        "s-08": ("choice", "confirm_booking", 0.55),
         "s-09": ("noul", 0.93),
         "s-10": ("noul", 0.04),
         "s-11": ("http", 503),
         "s-12": ("choice", "slot_b", 0.95),
-    },
-}
-JEV_FIELDS = {
-    "s-06": {
-        "visit_date": ("2026-12-29", "next tuesday"),
-        "visit_time": ("16:00", "at 4 pm"),
-    },
-    "s-07": {"visit_date": (None, None), "visit_time": (None, None)},
-    "s-08": {
-        "visit_date": ("2026-12-27", "kal"),
-        "visit_time": ("10:00", "subah das baje"),
     },
 }
 
@@ -256,11 +225,7 @@ def _answer(
     fake = FAKE[backend][item["id"]]
     tokens = len(json.dumps(body)) // 4  # rough, fake
     usage = (
-        {
-            "input_tokens": tokens,
-            "output_tokens": 0,
-            "cost": round(tokens * 0.042e-6, 9),
-        }
+        {"input_tokens": tokens, "output_tokens": 0}
         if backend == "jev"
         else {"total_input_tokens": tokens, "total_output_tokens": 0}
     )
@@ -289,22 +254,6 @@ def _answer(
             },
         }
     }
-    for qkey, q in body["questions"].items():
-        if qkey == "decision":
-            continue
-        field = next(
-            k
-            for k, v in item["extract"].items()
-            if v["description"] == q["instructions"]
-        )
-        value, span = JEV_FIELDS[item["id"]][field]
-        answers[qkey] = {
-            "type": q["type"],
-            "value": value,
-            "span": span,
-            "p_null": 0.9 if value is None else 0.02,
-            "confidence": 0.9,
-        }
     return 200, {"answers": answers, "usage": usage}
 
 
@@ -314,8 +263,8 @@ def build(backend: str) -> list[dict[str, Any]]:
     import asyncio
 
     for item in ITEMS:
-        if FAKE[backend][item["id"]] is None:
-            continue  # client refuses before sending (Gemini + extraction)
+        if item["id"] not in FAKE[backend]:
+            continue  # collects details: the client refuses before sending
         seen: list[dict[str, Any]] = []
 
         def handler(
@@ -334,7 +283,7 @@ def build(backend: str) -> list[dict[str, Any]]:
             ) as http:
                 c = DecisionsApiClient(backend, "fake", client=http)  # type: ignore[arg-type]
                 try:
-                    if _item["kind"] == "noul":
+                    if _item["slice"] == "goodbye":
                         await c.noul(_item["state"], _item["question"])
                     else:
                         opts = [
