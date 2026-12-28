@@ -9,6 +9,7 @@ from .dialog_machine import DialogMachine
 from .flow import Flow, FlowSet, create_dialog_flow
 from .flow_state import FlowState
 from .llm.registry import register_llm_provider
+from .memory import MemoryQuery, MemoryResult, TurnMemory
 from .session import (
     AsyncioLockBackend,
     InMemorySessionStore,
@@ -45,6 +46,8 @@ __all__ = [
     "LangfuseObserver",
     "LockBackend",
     "MCPTool",
+    "MemoryQuery",
+    "MemoryResult",
     "NullObserver",
     "NullSessionStore",
     "Observer",
@@ -63,6 +66,7 @@ __all__ = [
     "ToolResult",
     "TracingProvider",
     "Turn",
+    "TurnMemory",
     "TurnResult",
     "build_observer",
     "create_dialog_flow",

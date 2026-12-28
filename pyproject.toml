@@ -26,7 +26,24 @@ ws = ["websockets>=12"]
 mcp = ["mcp>=0.9"]
 langchain = ["langchain-core>=0.3"]
 langfuse = ["langfuse>=2.0,<3.0"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3", "anyio>=4", "ruff>=0.4", "pyrefly>=0.1"]
+# In-process memory (src/superdialog/memory/). FAISS 1.11 and 1.12 could not open an
+# index without loading it into RAM. litellm needs a tokenizers version below 1.
+memory = [
+    "numpy",
+    "faiss-cpu>=1.16.1",
+    "onnxruntime>=1.24",
+    "tokenizers>=0.22,<1",
+]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "pytest-cov",
+    "pytest-xdist>=3",
+    "anyio>=4",
+    "ruff>=0.4",
+    "pyrefly>=0.1",
+    "superdialog[memory]",
+]
 evals = ["openai>=1.0"]
 # Voice-agent playground (playground/) — drives a live unpod AgentRunner over a
 # supervoice speech backend. unpod installs from PyPI so a fresh clone is
