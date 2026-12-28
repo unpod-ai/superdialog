@@ -12,28 +12,32 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import Future
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from functools import partial
-from itertools import islice, pairwise
+from itertools import count, islice, pairwise
 from pathlib import Path
-from queue import SimpleQueue
+from queue import PriorityQueue
 from typing import Any, Literal
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import faiss
 import numpy as np
+import numpy.ma
 
 from . import settings, words
 from .embed import Embedder, default_embedder
-from .errors import TooManyDocuments
+from .errors import SearchMemoryError, TooManyDocuments
 from .folder import (
     _INDEX,
+    _PASSAGES,
     Document,
     OpenFolder,
     PassageRow,
+    _reading,
     cache_folder,
     open_folder,
     read_manifest,
@@ -52,6 +56,12 @@ _CANDIDATES = 50
 _WORD_WEIGHT = 0.125
 #: The most passages that a call can bring: about 25 seconds of work.
 _MAX_OWN_PASSAGES = 500
+#: After so many failures in a row, a call's documents are not indexed any further. Each
+#: one could last until a time limit, and keeps a thread from the lookups of all calls.
+_MAX_FAILURES = 3
+#: The most seconds that the end of the process waits for the model to be loaded. That
+#: took one second on a laptop.
+_MAX_LOADING = 10
 
 #: A text with fewer words is searched for together with the turns before it. Of those,
 #: words come from the last characters, and the vector from the last tokens.
@@ -119,11 +129,37 @@ def _joint_scores(
     return cosines + _WORD_WEIGHT * word_scores.sum(axis=0)
 
 
-#: What calls must have in common to share a folder: its path, content ID and the number
-#: of its index file. The content ID is not enough: only a zip was compared with its
-#: checksums, and a damaged folder that a host passes must not reach other calls. One that
-#: was repaired at the same path has another index file.
-_Key = tuple[Path, str, int]
+#: What calls must have in common to share a folder: its path, its content ID and the
+#: inode numbers of its files. The content ID is not enough: only a zip was compared with
+#: its checksums, and a damaged folder that a host passes must not reach other calls. A
+#: file that was repaired at the same path has another number.
+_Key = tuple[Path, str, tuple[int, ...]]
+
+
+class _Texts:
+    """The texts of an open folder.
+
+    The file stays open, because a folder that is replaced during a call has other
+    passages under the same numbers. It is closed when nothing refers to this any more.
+    All threads share it: opening it for each lookup made them wait for each other.
+    """
+
+    def __init__(self, folder: OpenFolder) -> None:
+        self.db = folder.connect(any_thread=True)
+        self._reading = threading.Lock()
+
+    def read(self, ids: list[int]) -> dict[int, tuple[str, str, str]]:
+        """The text, title and source of each passage."""
+        query = (
+            "SELECT id, text, title, source FROM passages "
+            f"WHERE id IN ({','.join('?' * len(ids))})"
+        )
+        with self._reading:  # takes less than 0.1 ms
+            return {number: row for number, *row in self.db.execute(query, ids)}
+
+    def __del__(self) -> None:
+        if hasattr(self, "db"):  # not if it could not be opened
+            self.db.close()
 
 
 @dataclass(eq=False)
@@ -135,6 +171,7 @@ class _SharedFolder:
     """
 
     folder: OpenFolder
+    texts: _Texts
     tables: words.WordTables
     key: _Key
     users: int = 0
@@ -152,20 +189,11 @@ class _SharedFolder:
         vectors = index.reconstruct_batch(ids)
         scores = _joint_scores(vectors, vector, word_scores[:, ids])
         best = np.argsort(-scores, kind="stable")[:_BEST]
-        rows = self._read(ids[best].tolist())
+        rows = self.texts.read(ids[best].tolist())
         return [
             Passage(*rows[number], score)
             for number, score in zip(ids[best].tolist(), scores[best].tolist())
         ]
-
-    def _read(self, ids: list[int]) -> dict[int, tuple[str, str, str]]:
-        """The text, title and source of each passage."""
-        query = (
-            "SELECT id, text, title, source FROM passages "
-            f"WHERE id IN ({','.join('?' * len(ids))})"
-        )
-        with closing(self.folder.connect()) as db:  # takes less than 0.1 ms
-            return {number: row for number, *row in db.execute(query, ids)}
 
 
 def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
@@ -188,7 +216,7 @@ def _in_turns[T](items: Iterable[T], turn: threading.Lock) -> Generator[T]:
 
 
 class _Documents:
-    """A call's own documents, in RAM. Only the first ``indexed`` ``rows`` are found."""
+    """A call's own documents, in RAM. Only the ``indexed`` ones among them are found."""
 
     def __init__(
         self, rows: list[PassageRow], embedder: Embedder, turn: threading.Lock
@@ -201,27 +229,43 @@ class _Documents:
             self._tables = words.tables_of(passages, turn)
         self._embedder = embedder
         self._vectors = np.empty((len(rows), embedder.dim), np.float32)
+        self._numbers: list[int] = []  # which of the rows each vector is for
+        self._left = deque(range(len(rows)))
+        self._failures = 0  # in a row
 
     def index_next(self) -> bool:
-        """Index one more passage. Returns whether there is another one to do."""
+        """Index one more passage. Returns whether there is another one to do.
+
+        One that fails is tried again after the others.
+        """
         if self.closed:
             return False
-        text = self.rows[self.indexed].embedded
+        number = self._left.popleft()
+        text = self.rows[number].embedded
         try:
             self._vectors[self.indexed] = self._embedder.embed([text], "passage")[0]
         except BaseException as exc:  # noqa: BLE001 — a Rust panic is no Exception
+            self._left.append(number)
+            self._failures += 1
+            if self._failures < _MAX_FAILURES:
+                return True
             _log.warning("[memory] indexing documents failed: %s", type(exc).__name__)
             return False
-        self.indexed += 1
-        return self.indexed < len(self.rows)
+        self._failures = 0
+        self._numbers.append(number)
+        self.indexed += 1  # last, because a lookup may run at the same time
+        return bool(self._left)
 
     def search(self, vector: np.ndarray, text: str) -> list[Passage]:
         """The best passages for ``vector`` and the words of ``text``."""
         count = self.indexed
-        word_scores = np.stack(self._tables.scores(text))[:, :count]
+        numbers = self._numbers[:count]
+        word_scores = np.stack(self._tables.scores(text))[:, numbers]
         scores = _joint_scores(self._vectors[:count], vector, word_scores)
         best = np.argsort(-scores, kind="stable")[:_BEST]
-        return [Passage(*self.rows[number], float(scores[number])) for number in best]
+        return [
+            Passage(*self.rows[numbers[place]], float(scores[place])) for place in best
+        ]
 
 
 def _find(
@@ -283,14 +327,45 @@ def _start_thread(target: Callable[..., None], *args: Any) -> threading.Thread:
     return thread
 
 
-def _read_through(index: Path, tables: Path) -> None:
-    """Read the files of a memory once, so that lookups do not wait for the disk."""
+def _read_through(path: Path) -> None:
+    """Read a file, or all in a folder, so that lookups do not wait for the disk."""
     buffer = bytearray(1 << 20)
     with suppress(OSError):  # a lookup that needs the file will say so
-        for path in (index, *tables.iterdir()):
-            with path.open("rb", buffering=0) as file:
+        for file_path in path.iterdir() if path.is_dir() else [path]:
+            with file_path.open("rb", buffering=0) as file:
                 while file.readinto(buffer):
                     pass
+
+
+def _numbers(folder: Path) -> tuple[int, ...]:
+    """The inode numbers of its files, which are others once it was replaced."""
+    with suppress(OSError):  # opening it says what is wrong
+        return tuple((folder / name).stat().st_ino for name in (_INDEX, _PASSAGES))
+    return ()
+
+
+def _open_files(path: Path, embedder: Embedder, tries_left: int = 2) -> _SharedFolder:
+    """Open the memory at ``path``, and again if it is replaced meanwhile.
+
+    Or a call could read the index of one version and the texts of another.
+    """
+    place = path if path.is_dir() else unpack(path)
+    numbers = _numbers(place)
+    try:
+        folder = open_folder(place, embedder)
+        with _reading(place / _PASSAGES):
+            texts = _Texts(folder)
+        if numbers == _numbers(place):
+            # This can take long, but the files stay the same now that they are open.
+            tables = words.open_tables(folder, cache_folder())
+            key = folder.path, folder.manifest.content_id, numbers
+            return _SharedFolder(folder, texts, tables, key)
+    except Exception:
+        if numbers == _numbers(place):
+            raise
+    if not tries_left:
+        raise SearchMemoryError(f"{place} was replaced while it was opened, 3 times")
+    return _open_files(path, embedder, tries_left - 1)
 
 
 class _Process:
@@ -303,43 +378,73 @@ class _Process:
         self._opening: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         self._loading = threading.Lock()
         self._preparing = threading.Lock()  # for one passage of a call at a time
-        self._lookups: SimpleQueue[tuple[Future[Any], _Work]] = SimpleQueue()
-        self._not_indexed: SimpleQueue[_Documents | None] = SimpleQueue()
-        targets = [self._look_up] * settings.current.threads + [self._index]
-        self._threads = [_start_thread(target) for target in targets]
+        self._openings: WeakSet[threading.Thread] = WeakSet()
+        # The number is never the same twice, so what comes after it is not compared.
+        self._work: PriorityQueue[tuple[bool, int, Future[Any], _Work]]
+        self._work, self._numbers = PriorityQueue(), count()
+        self._not_indexed: deque[_Documents] = deque()  # the first one is worked on
+        self._threads = [
+            _start_thread(self._do_work) for _ in range(settings.current.threads)
+        ]
         atexit.register(self.stop)
 
     def stop(self) -> None:
-        """Let each thread finish the text it is on, waiting a second at most.
+        """Let each thread finish the text it is on or the memory it opens.
 
-        On Linux, Python before 3.14 can crash at its end if a thread is still inside
+        This waits a second at most, and longer only for the model to be loaded. On
+        Linux, Python before 3.14 can crash at its end if a thread is still inside
         compiled code then.
         """
         self.stopped = True
         for _ in self._threads:
             self.submit(lambda: None)
-        self._not_indexed.put(None)
+        if self._loading.acquire(timeout=_MAX_LOADING):
+            self._loading.release()
         deadline = time.monotonic() + 1
-        for thread in self._threads:
+        for thread in (*self._threads, *self._openings):
             thread.join(max(0, deadline - time.monotonic()))
 
-    def submit(self, work: _Work) -> Future[Any]:
-        """Do ``work`` on a lookup thread, after the work that already waits."""
+    def submit(self, work: _Work, when_idle: bool = False) -> Future[Any]:
+        """Do ``work`` on a thread, after the work that already waits.
+
+        With ``when_idle``, all other work goes first, also what is submitted later.
+        """
         future: Future[Any] = Future()
-        self._lookups.put((future, work))
+        self._work.put((when_idle, next(self._numbers), future, work))
         return future
 
-    def _look_up(self) -> None:
+    def _do_work(self) -> None:
         faiss.omp_set_num_threads(1)  # counts for this thread only
         while not self.stopped:
-            _run(*self._lookups.get())
+            _run(*self._work.get()[2:])
 
-    def _index(self) -> None:
-        """Index the documents of all calls, one passage of each call in turn."""
-        while (documents := self._not_indexed.get()) and not self.stopped:
-            if documents.index_next():
-                self._not_indexed.put(documents)
-            del documents  # or those of a closed call stay while this waits
+    def _index(self, documents: _Documents) -> None:
+        """Index ``documents`` while no lookup waits, in turns with other calls.
+
+        A thread for this alone would make audio late: with one more busy thread than
+        there are processors, the event loop has to wait for its own.
+        """
+        with self.lock:
+            self._not_indexed.append(documents)
+            if len(self._not_indexed) == 1:
+                self.submit(self._index_next, when_idle=True)
+
+    def _index_next(self) -> None:
+        """Index a passage of the first call in line, which then goes to the end."""
+        more = self._not_indexed[0].index_next()
+        with self.lock:
+            documents = self._not_indexed.popleft()
+            if more:
+                self._not_indexed.append(documents)
+            if self._not_indexed:
+                self.submit(self._index_next, when_idle=True)
+
+    def start_opening(self, work: _Work) -> Future[Any]:
+        """Open a memory with ``work``, on a thread of its own."""
+        # Not on the threads of asyncio: a process waits for those before it ends.
+        future: Future[Any] = Future()
+        self._openings.add(_start_thread(_run, future, work))
+        return future
 
     def open(
         self,
@@ -365,7 +470,7 @@ class _Process:
         if path is not None:  # last, because no error may follow once it is counted
             shared = self._share(Path(path), embedder)
         if own is not None:
-            self._not_indexed.put(own)
+            self._index(own)
         return Memory(self, embedder, shared, own)
 
     def _share(self, path: Path, embedder: Embedder) -> _SharedFolder:
@@ -378,23 +483,19 @@ class _Process:
         # Calls that start together wait here, so that only one of them unpacks the
         # memory and makes its word tables.
         with opening:
-            folder = open_folder(path if path.is_dir() else unpack(path), embedder)
-            cache = cache_folder()
-            tables = words.open_tables(folder, cache)
-            file = (folder.path / _INDEX).stat().st_ino
-            key = folder.path, folder.manifest.content_id, file
+            opened = _open_files(path, embedder)
+            if opened.key not in self.folders:
+                # Before any lookup: Python stands still while one waits for these.
+                _read_through(words._folder(opened.folder, cache_folder()))
+            # In one step: a call that holds the lock of another version may be here too.
             with self.lock:
-                shared = self.folders.setdefault(
-                    key, _SharedFolder(folder, tables, key)
-                )
+                shared = self.folders.setdefault(opened.key, opened)
                 shared.users += 1
-                is_new = shared.users == 1
-        if is_new:
-            made = words._folder(folder, cache)
+        if shared is opened:
             # Without it, only the first lookups are slower. An error would leave the
             # folder open for ever.
             with suppress(RuntimeError):  # there are too many threads
-                _start_thread(_read_through, folder.path / _INDEX, made)
+                _start_thread(_read_through, shared.folder.path / _INDEX)
         return shared
 
 
@@ -409,6 +510,8 @@ def _start_anew() -> None:
     _process_lock, words._making = threading.Lock(), threading.Lock()
     if _process is not None:
         _process.stopped = True
+        atexit.unregister(_process.stop)  # it would wait for threads that are not here
+        _process._work = PriorityQueue()  # close() must not wait for its lock
         _process = None
 
 
@@ -425,13 +528,18 @@ def configure(
 ) -> None:
     """Set how memory works in this process, before the first ``Memory.open``.
 
-    ``threads`` is how many lookups run at once. ``cache_dir`` holds unpacked memories
-    and word tables, ``~/.cache/superdialog/memory`` by default, and ``model_dir`` the
-    embedding model, ``~/.cache/superdialog/models`` by default. A memory whose files
-    are longer than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
-    ``unpack``, ``verify`` and ``fetch_model`` use these settings too. ``on_lookup`` gets a report
-    of every lookup. It is called on the event loop, so it must be quick. Raises
-    ``RuntimeError`` after the first ``Memory.open``.
+    ``threads`` is how many lookups run at once. While no lookup waits, one of the
+    threads indexes the documents that calls bring, one passage at a time. That takes
+    the default model about 50 ms, and with one thread, lookups of all calls wait for it.
+
+    ``cache_dir`` holds unpacked memories and word tables, and is
+    ``~/.cache/superdialog/memory`` by default. ``model_dir`` holds the embedding model,
+    and is ``~/.cache/superdialog/models`` by default. A memory whose files are longer
+    than ``max_unpacked_bytes`` together is not built or unpacked. ``build``,
+    ``unpack``, ``verify`` and ``fetch_model`` use these settings too.
+
+    ``on_lookup`` gets a report of every lookup. It is called on the event loop, so it
+    must be quick. Raises ``RuntimeError`` after the first ``Memory.open``.
     """
     if threads < 1:
         raise ValueError("threads must be at least 1")
@@ -490,6 +598,8 @@ class Memory:
         ``documents`` are for this call only, 500 passages at most with any repeats, or
         ``TooManyDocuments`` is raised. They are indexed after this returns, and results
         are incomplete until then. ``embedder`` is the default model unless it is given.
+        One that you give needs a time limit of its own: while it works on a passage, it
+        keeps a thread from the lookups of all calls.
         Raises ``ValueError`` for a document without text, and without any of the two.
 
         The first call that uses the default model loads it. That can stop the whole
@@ -497,10 +607,8 @@ class Memory:
         process that is forked later has to open its own.
         """
         process = _started()
-        opened: Future[Memory] = Future()
         work = partial(process.open, path, list(documents), embedder)
-        # Not on the threads of asyncio: a process waits for those before it ends.
-        _start_thread(_run, opened, work)
+        opened: Future[Memory] = process.start_opening(work)
         try:
             return await asyncio.wrap_future(opened)
         except asyncio.CancelledError:

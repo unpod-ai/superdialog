@@ -151,11 +151,14 @@ class OpenFolder:
     manifest: Manifest
     index: faiss.IndexHNSWFlat
 
-    def connect(self) -> sqlite3.Connection:
-        """A new read-only connection to ``passages.db``, for the calling thread."""
+    def connect(self, any_thread: bool = False) -> sqlite3.Connection:
+        """A new read-only connection to ``passages.db``.
+
+        It is for the calling thread, or for ``any_thread``, one at a time.
+        """
         # The file never changes, so SQLite needs no locks and no other files.
         uri = f"{(self.path / _PASSAGES).as_uri()}?mode=ro&immutable=1"
-        db = sqlite3.connect(uri, uri=True)
+        db = sqlite3.connect(uri, uri=True, check_same_thread=not any_thread)
         # SQLite's own error for a damaged text quotes all of it, and may be logged.
         db.text_factory = lambda raw: raw.decode(errors="replace")
         return db
