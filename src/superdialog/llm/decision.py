@@ -185,6 +185,8 @@ class DecisionBackend(Protocol):
     # False: ``choice`` cannot return field values, so callers leave any step that
     # collects details to the LLM instead of asking.
     supports_extract: bool
+    # True: the text leaves our own systems, so callers mask known details first.
+    external: bool
 
     @property
     def model(self) -> str: ...
@@ -336,6 +338,7 @@ def _parse(text: str, with_extract: bool) -> tuple[str, dict[str, Any]]:
 
 class DecisionClient:
     supports_extract = True
+    external = False
 
     def __init__(
         self,

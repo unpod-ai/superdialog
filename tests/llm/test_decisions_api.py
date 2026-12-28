@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -16,7 +17,11 @@ import pytest
 
 from superdialog.llm import decisions_api
 from superdialog.llm.decision import Decision, DecisionClient, DecisionError, Option
-from superdialog.llm.decisions_api import DecisionsApiClient
+from superdialog.llm.decisions_api import (
+    DecisionsApiClient,
+    mask_details,
+    mask_numbers,
+)
 from superdialog.playbook.decider import TypedDecider, details_statement
 from superdialog.playbook.director import Director
 from superdialog.machine.decision_judge import DecisionCriteriaJudge
@@ -499,3 +504,168 @@ async def test_director_goodbye_confirmed_by_gemini() -> None:
     assert [json.loads(r.content)["questions"]["decision"]["type"] for r in sent] == [
         "noul"
     ]
+
+
+# --- masking: what may leave our systems --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "said,sent",
+    [
+        ("my number is 01234 56789", "my number is [number]"),
+        ("+91-01234-56789, call me", "+[number], call me"),
+        ("born 1986-06-04", "born [number]"),
+        ("मेरा नंबर ०१२३४५६७८९ है", "मेरा नंबर [number] है"),
+        ("nine eight double seven six", "[number]"),
+        ("pin is one 1 zero 0 five", "pin is [number]"),
+        ("nau aath saat chhe paanch", "[number]"),
+        ("नौ आठ सात छह पांच पे", "[number] पे"),
+        ("write to asha.rao+x@mail.example.in please", "write to [email] please"),
+    ],
+)
+def test_emails_and_long_numbers_are_masked(said: str, sent: str) -> None:
+    assert mask_numbers(said) == sent
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "",
+        "kal subah 10:30 baje",
+        "No, make it Thursday, 5 October",
+        "3 BHK for 2 people, room 101",
+        "one two three fourteen",
+        "one or two of us, three at most",
+        "someone phoned",  # "one" inside words is not a digit
+        "मुझे दोस्त के लिए चाहिए",
+        "stop calling me",
+    ],
+)
+def test_what_decides_the_turn_stays_readable(said: str) -> None:
+    assert mask_numbers(said) == said
+
+
+def test_known_personal_details_are_replaced_by_their_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SUPERDIALOG_REDACT_FIELDS", raising=False)
+    known = {
+        "customer_name": "Asha Rao",
+        "visit_day": "Thursday",
+        "home_area": "Sector 9",
+        "address": {"line": "12 (B) Park St"},
+        "people": [{"name": "Om"}],
+        "email": None,
+    }
+    text = "Hi ASHA, Mrs Rao, Asha Rao? Rao's at 12 (B) Park St, Sector 9, Thursday. Om"
+    assert mask_details(text, known) == (
+        "Hi [customer_name], Mrs [customer_name], [customer_name]? [customer_name]'s "
+        "at [address], Sector 9, Thursday. [name]"
+    )
+    assert mask_details("Ashank and Natasha", known) == "Ashank and Natasha"
+    assert mask_details(text, {}) == text
+    monkeypatch.setenv("SUPERDIALOG_REDACT_FIELDS", "home_area")
+    assert "at [address], [home_area], Thursday" in mask_details(text, known)
+
+
+PRIVATE = ["Asha", "asha", "आशा", "0906", "u0906", "01234", "56789", "a@b.example"]
+
+
+def _private_call() -> tuple[Playbook, Any]:
+    pb, state = _state(
+        [
+            UtteranceEvent(role="assistant", text="Asha ji, आशा, on 01234 56789?"),
+            UtteranceEvent(
+                role="user", text="asha here, a@b.example, make it Thursday"
+            ),
+            SlotWriteEvent(key="name", value="Asha", status="confirmed", by="director"),
+            SlotWriteEvent(
+                key="full_name", value="आशा", status="confirmed", by="director"
+            ),
+        ]
+    )
+    return _details_elsewhere(pb), state
+
+
+def _sent_text(sent: list[httpx.Request]) -> list[str]:
+    bodies = [json.loads(r.content) for r in sent]
+    return [b.get("state") or b["input"] for b in bodies]
+
+
+@pytest.mark.parametrize("backend", ["jev", "gemini"])
+@pytest.mark.parametrize("mode", ["primary", "shadow"])
+async def test_no_known_personal_detail_is_sent(backend: str, mode: str) -> None:
+    pb, state = _private_call()
+    sent: list[httpx.Request] = []
+    decider = TypedDecider(_api(backend, _pb_answer, sent, mode=mode))
+    await decider.verdict(pb, pb.checkpoint("booking.collect"), state)
+    goodbye = next(i for i in pb.interrupts if i.id == "goodbye")
+    await decider.classify_goodbye(goodbye, state)
+    texts = _sent_text(sent)
+    assert len(texts) == 4  # interrupt, advance, detail, goodbye
+    for text in texts:
+        assert [p for p in PRIVATE if p in text] == []
+        assert "user: [name] here, [email], make it Thursday" in text
+    assert '"full_name": "[full_name]"' in texts[0]
+
+
+async def test_flow_judge_masks_what_it_sends() -> None:
+    sent: list[httpx.Request] = []
+    client = _api("gemini", lambda b: _choice("wants_human", 0.95)(b), sent)
+    node = _NODE.model_copy(
+        update={"edges": [_NODE.edges[1]], "completion_criteria": []}
+    )
+    history = [{"role": "user", "content": "Asha, 01234 56789, a human please"}]
+    known = {"contact": {"first_name": "Asha"}}
+    judge = DecisionCriteriaJudge(client, _LLMJudge())  # type: ignore[arg-type]
+    await judge._route(node, history, known)
+    (text,) = _sent_text(sent)
+    assert text.startswith("user: [first_name], [number], a human please")
+    assert "Asha" not in text
+
+
+async def test_our_own_server_gets_the_text_unmasked() -> None:
+    # It must read the details, and nothing leaves our systems.
+    seen: list[str] = []
+
+    class Own(DecisionClient):
+        async def choice(self, state: str, *a: Any, **k: Any) -> Decision:
+            seen.append(state)
+            raise DecisionError("enough")
+
+    pb, state = _private_call()
+    decider = TypedDecider(Own("http://own/v1", "gemma"))
+    await decider.verdict(pb, pb.checkpoint("booking.collect"), state)
+    assert "Asha ji, आशा, on 01234 56789?" in seen[0]
+    assert '"name":"Asha"' in seen[0]
+
+
+@pytest.mark.parametrize(
+    "name,asked", [("Plot 1204", False), ("Dr Asha", False), ("10:30 AM", True)]
+)
+async def test_look_up_items_the_mask_would_hide_go_to_the_llm(
+    name: str, asked: bool
+) -> None:
+    # Masked, "Plot 1204 or 1305?" no longer says which one the caller took.
+    pb, state = _resolve_from_state(with_candidates=True)
+    state.slots["name"] = _private_call()[1].slots["name"]
+    pb.checkpoint("main.collect").slots.pop("course_name")
+    state.tool_results["city_courses_result"].data["courses"][0]["name"] = name
+    sent: list[httpx.Request] = []
+    decider = TypedDecider(_api("jev", _choice("main.done", 0.95), sent))
+    await decider.verdict(pb, pb.checkpoint("main.collect"), state)
+    assert bool(sent) is asked
+
+
+def test_masking_a_long_unbroken_string_is_quick() -> None:
+    started = time.perf_counter()
+    for text in ("a" * 60_000, "a@" * 30_000, "1" + " " * 60_000):
+        assert mask_numbers(text) == text
+    assert time.perf_counter() - started < 2  # 8 s when the lengths are unbounded
+
+
+async def test_a_number_is_masked_before_the_text_is_cut() -> None:
+    sent: list[httpx.Request] = []
+    client = _api("jev", _choice("stay", 0.9), sent, max_state_chars=12)
+    await client.choice("user: call 0123456789 ok", "Which?", OPTS)
+    assert _sent_text(sent) == ["l [number] ok"[-12:]]
