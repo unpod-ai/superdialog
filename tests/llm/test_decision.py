@@ -7,8 +7,10 @@ continuation of the ``{"branch": "`` prefill exactly as vLLM would.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -16,7 +18,14 @@ import httpx
 import pytest
 
 from superdialog.flow.models import CompletionCriterion, Edge, FlowNode
-from superdialog.llm.decision import DecisionClient, DecisionError, Option
+from superdialog.llm import decision as decision_module
+from superdialog.llm.decision import (
+    DecisionClient,
+    DecisionError,
+    Option,
+    llm_with_shadow,
+    router_or_llm,
+)
 from superdialog.machine.decision_judge import DecisionCriteriaJudge
 from superdialog.machine.models import CriteriaResult
 from superdialog.playbook.decider import TypedDecider
@@ -27,7 +36,7 @@ from tests.playbook.test_director import CannedLLM, _state
 Decide = Callable[[str, dict[str, Any]], tuple[str, dict[str, Any] | None, float]]
 
 
-def _client(decide: Decide, mode: str = "primary", min_prob: float = 0.6) -> DecisionClient:
+def _handler(decide: Decide) -> Callable[[httpx.Request], httpx.Response]:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         task = "noul" if "statement holds" in body["messages"][0]["content"] else "choice"
@@ -48,7 +57,11 @@ def _client(decide: Decide, mode: str = "primary", min_prob: float = 0.6) -> Dec
             200, json={"choices": [{"message": {"content": text}, "logprobs": logprobs}]}
         )
 
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return handler
+
+
+def _client(decide: Decide, mode: str = "primary", min_prob: float = 0.6) -> DecisionClient:
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_handler(decide)))
     return DecisionClient("http://router/v1", mode=mode, min_prob=min_prob, client=http)  # type: ignore[arg-type]
 
 
@@ -375,6 +388,7 @@ async def test_director_shadow_log_carries_router_confidence(caplog: pytest.LogC
     decider = TypedDecider(_client(_pb_answers(), mode="shadow"))
     with caplog.at_level("INFO", logger="superdialog"):
         await Director(pb, llm, decider=decider).evaluate(state)
+        await _background_done()
     line = next(r.getMessage() for r in caplog.records if "[decision-shadow]" in r.getMessage())
     assert "agree=True" in line and "advance=booking.confirm@0.90" in line and "interrupt=none@0.95" in line
 
@@ -383,6 +397,7 @@ async def test_judge_shadow_log_carries_router_confidence(caplog: pytest.LogCapt
     judge = DecisionCriteriaJudge(_client(_answers(("city_given", {}, 0.9)), mode="shadow"), _LLMJudge())  # type: ignore[arg-type]
     with caplog.at_level("INFO", logger="superdialog"):
         await judge.evaluate(_NODE, [{"role": "user", "content": "Pune"}], {})
+        await _background_done()
     line = next(r.getMessage() for r in caplog.records if "[decision-shadow]" in r.getMessage())
     assert "router p=0.90" in line
 
@@ -401,6 +416,7 @@ async def test_shadow_agree_when_both_pick_the_same_interrupt(caplog: pytest.Log
     llm = CannedLLM({"slots": {}, "advance": None, "interrupt": "goodbye"})
     with caplog.at_level("INFO", logger="superdialog"):
         await Director(pb, llm, decider=TypedDecider(_client(decide, mode="shadow"))).evaluate(state)
+        await _background_done()
     line = next(r.getMessage() for r in caplog.records if "[decision-shadow]" in r.getMessage())
     assert "agree=True" in line
 
@@ -413,3 +429,189 @@ async def test_router_failure_logs_one_line_without_traceback(caplog: pytest.Log
         assert await decider.verdict(pb, pb.checkpoint("booking.collect"), state) is None
     rec = next(r for r in caplog.records if "LLM decides" in r.getMessage())
     assert rec.exc_info is None and "HTTP 503" in rec.getMessage()
+
+
+# --- a slow router must not keep the caller waiting ---------------------------
+
+
+async def _background_done() -> None:
+    while decision_module._BACKGROUND:
+        await asyncio.wait(set(decision_module._BACKGROUND))
+
+
+def _slow(decide: Decide, delay: float, **kw: Any) -> DecisionClient:
+    answer = _handler(decide)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(delay)
+        return answer(request)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return DecisionClient("http://router/v1", model="ringg", client=http, **kw)
+
+
+class _SlowLLM(CannedLLM):
+    def __init__(self, answer: Any, delay: float) -> None:
+        super().__init__(answer)
+        self.delay, self.cancelled = delay, 0
+
+    async def complete(self, *args: Any, **kw: Any) -> str:
+        try:
+            await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return await super().complete(*args, **kw)
+
+
+@pytest.mark.parametrize("mode,limit", [("shadow", 0.25), ("primary", 0.55)])
+async def test_director_does_not_wait_for_a_slow_router(mode: str, limit: float) -> None:
+    pb, state = _state()
+    llm = CannedLLM({"slots": {}, "advance": "booking.confirm"})
+    decider = TypedDecider(_slow(_pb_answers(), 1.0, mode=mode))
+    began = time.perf_counter()
+    decision = await Director(pb, llm, decider=decider).evaluate(state)
+    assert time.perf_counter() - began < limit  # primary: the 0.3 s head start
+    assert not decision.degraded and len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("mode,limit", [("shadow", 0.25), ("primary", 0.55)])
+async def test_judge_does_not_wait_for_a_slow_router(mode: str, limit: float) -> None:
+    llm = _LLMJudge()
+    judge = DecisionCriteriaJudge(_slow(_answers(("city_given", {}, 0.9)), 1.0, mode=mode), llm)  # type: ignore[arg-type]
+    began = time.perf_counter()
+    r = await judge.evaluate(_NODE, [{"role": "user", "content": "Pune"}], {})
+    assert time.perf_counter() - began < limit
+    assert r.recommended_edge_id == "to_llm_pick" and llm.calls == 1
+
+
+async def test_goodbye_check_does_not_wait_for_a_slow_router() -> None:
+    pb, state = _state([UtteranceEvent(role="user", text="okay bye")])
+    decider = TypedDecider(_slow(lambda *_: ("false", None, 0.99), 1.0))
+    director = Director(pb, CannedLLM({"goodbye": True}), decider=decider)
+    began = time.perf_counter()
+    assert await director._classify_goodbye(pb.interrupts[0], state) is True
+    assert time.perf_counter() - began < 0.55
+
+
+@pytest.mark.parametrize("reply", [RuntimeError("429"), "not json", "[]"])
+@pytest.mark.parametrize("router,ends", [("true", True), ("false", False), ("unknown", False)])
+async def test_a_failed_goodbye_call_is_not_a_no(reply: Any, router: str, ends: bool) -> None:
+    # "I have to go now" has no deterministic backstop: the late router's yes counts.
+    class Broken:
+        async def complete(self, *args: Any, **kw: Any) -> str:
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    pb, state = _state([UtteranceEvent(role="user", text="I have to go now")])
+    decider = TypedDecider(_slow(lambda *_: (router, None, 0.97), 0.45))
+    director = Director(pb, Broken(), decider=decider)  # type: ignore[arg-type]
+    assert await director._classify_goodbye(pb.interrupts[0], state) is ends
+    alone = Director(pb, Broken())  # type: ignore[arg-type]
+    assert await alone._classify_goodbye(pb.interrupts[0], state) is False
+
+
+async def test_a_quick_router_never_starts_the_llm() -> None:
+    pb, state = _state()
+    llm = CannedLLM({})
+    await Director(pb, llm, decider=TypedDecider(_slow(_pb_answers(), 0.05))).evaluate(state)
+    assert llm.calls == []
+
+
+async def test_a_late_router_still_wins_when_it_beats_the_llm() -> None:
+    pb, state = _state()
+    llm = _SlowLLM({"slots": {}, "advance": None}, delay=5.0)
+    decision = await Director(pb, llm, decider=TypedDecider(_slow(_pb_answers(), 0.4))).evaluate(state)
+    assert any(isinstance(e, AdvanceEvent) for e in decision.events)
+    await asyncio.sleep(0)
+    assert llm.cancelled == 1
+
+
+async def test_a_late_unsure_router_uses_the_llm_call_already_running() -> None:
+    pb, state = _state()
+    llm = _SlowLLM({"slots": {}, "advance": "booking.confirm"}, delay=0.2)
+    decider = TypedDecider(_slow(_pb_answers(advance_prob=0.3), 0.35))
+    began = time.perf_counter()
+    await Director(pb, llm, decider=decider).evaluate(state)
+    assert time.perf_counter() - began < 0.7
+    assert (len(llm.calls), llm.cancelled) == (1, 0)
+
+
+async def test_a_failing_llm_waits_for_the_late_router() -> None:
+    pb, state = _state()
+    broken = CannedLLM("not json")
+    decision = await Director(pb, broken, decider=TypedDecider(_slow(_pb_answers(), 0.5))).evaluate(state)
+    assert not decision.degraded and len(broken.calls) == 1
+
+    async def fails() -> str:
+        raise RuntimeError("LLM down")
+
+    async def late(answer: str | None) -> str | None:
+        await asyncio.sleep(0.4)
+        return answer
+
+    assert await router_or_llm(late("router"), fails) == "router"
+    with pytest.raises(RuntimeError, match="LLM down"):
+        await router_or_llm(late(None), fails)
+
+
+@pytest.mark.parametrize("mode", ["primary", "shadow"])
+async def test_a_cancelled_turn_stops_both_calls(mode: str) -> None:
+    stopped: list[str] = []
+
+    async def call(name: str) -> str:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            stopped.append(name)
+            raise
+        return name
+
+    def ask_llm() -> Any:
+        return call("llm")
+
+    if mode == "primary":
+        turn = asyncio.ensure_future(router_or_llm(call("router"), ask_llm))
+    else:
+        turn = asyncio.ensure_future(llm_with_shadow(call("router"), ask_llm, lambda *_: None))
+    await asyncio.sleep(0.4)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    await asyncio.sleep(0)
+    assert sorted(stopped) == ["llm", "router"] and not decision_module._BACKGROUND
+
+
+@pytest.mark.parametrize("mode", ["primary", "shadow"])
+async def test_a_slow_router_still_trips_the_breaker(mode: str) -> None:
+    # Nobody waits for it any more, but its timeouts must still count.
+    client = _slow(_answers(("city_given", {}, 0.9)), 5.0, mode=mode, timeout=0.4)
+    judge = DecisionCriteriaJudge(client, _LLMJudge())  # type: ignore[arg-type]
+    for _ in range(3):
+        await judge.evaluate(_NODE, [{"role": "user", "content": "Pune"}], {})
+    await _background_done()
+    with pytest.raises(DecisionError, match="circuit open"):
+        await client.noul("s", "q")
+
+
+async def test_connections_outlive_the_pause_between_turns() -> None:
+    from superdialog.llm.decisions_api import DecisionsApiClient
+
+    for client in (DecisionClient("http://router/v1", model="m"), DecisionsApiClient("jev", "k")):
+        async with client._client() as http:
+            pool = http._transport._pool  # type: ignore[attr-defined]
+            assert pool._keepalive_expiry >= 60 and pool._max_connections == 100
+
+
+async def test_a_decider_that_is_off_is_never_asked() -> None:
+    pb, state = _state()
+    llm = CannedLLM({"slots": {}, "advance": None})
+    asked: list[str] = []
+
+    def decide(task: str, p: dict[str, Any]) -> tuple[str, dict | None, float]:
+        asked.append(task)
+        return _pb_answers()(task, p)
+
+    await Director(pb, llm, decider=TypedDecider(_client(decide, mode="off"))).evaluate(state)
+    assert not asked and len(llm.calls) == 1

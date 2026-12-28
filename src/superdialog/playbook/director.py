@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, Field
 
+from ..llm.decision import llm_with_shadow, router_or_llm
 from ..llm.prompt_cache import CACHE_PREFIX_KEY
 from ._canon import canonical_json
 from ._guidelines import (
@@ -984,22 +985,30 @@ class Director:
         _confirmed_goodbye backstop in evaluate() still applies regardless.
         """
         if self._decider is not None and self._decider.mode == "primary":
-            routed = await self._decider.classify_goodbye(gb, state)
-            if routed is not None:
-                return routed
+            answer = await router_or_llm(
+                self._decider.classify_goodbye(gb, state),
+                lambda: self._llm_goodbye(gb, state),
+                usable=lambda out: out is not None,
+            )
+        else:
+            answer = await self._llm_goodbye(gb, state)
+        return answer is True
+
+    async def _llm_goodbye(self, gb: Any, state: ConversationState) -> bool | None:
+        """The LLM's yes or no; None when the call failed or made no sense."""
         prompt = _goodbye_classifier_prompt(gb.when, state)
         try:
             raw = await self._llm.complete(
                 prompt, **({"json_mode": True} if self._structured_output else {})
             )
         except Exception:
-            return False
+            return None
         raw = getattr(raw, "text", raw)
         try:
             verdict = json.loads(_strip_fences(raw))
         except ValueError:
-            return False
-        return isinstance(verdict, dict) and verdict.get("goodbye") is True
+            return None
+        return verdict.get("goodbye") is True if isinstance(verdict, dict) else None
 
     def _ends_call(self, spec: Any) -> bool:
         """True when ``spec`` is an LLM-judged interrupt that ends the call."""
@@ -1154,18 +1163,14 @@ class Director:
     ) -> dict[str, Any] | DirectorDecision:
         """The raw verdict dict: the router first when configured, else the LLM.
 
-        shadow mode runs both and logs agreement; the LLM verdict is used.
+        shadow mode uses the LLM verdict without waiting for the router, and logs
+        agreement once both are there.
         """
         decider = self._decider
-        if decider is not None and decider.mode == "primary":
-            verdict = await decider.verdict(self._pb, cp, state)
-            if verdict is not None:
-                return verdict
-        if decider is not None and decider.mode == "shadow":
-            llm_out, routed_out = await asyncio.gather(
-                self._llm_verdict(cp, state),
-                decider.verdict(self._pb, cp, state),
-            )
+        if decider is None or decider.mode == "off":
+            return await self._llm_verdict(cp, state)
+
+        def compare(llm_out: Any, routed_out: Any) -> None:
             if isinstance(llm_out, dict):
                 logger.info(
                     "[decision-shadow] checkpoint=%s agree=%s llm=%s/%s router=%s %s",
@@ -1178,8 +1183,17 @@ class Director:
                     else f"{routed_out.get('advance')}/{routed_out.get('interrupt')}",
                     (routed_out or {}).get("router_p", ""),
                 )
-            return llm_out
-        return await self._llm_verdict(cp, state)
+
+        routed: Any = decider.verdict(self._pb, cp, state)
+        if decider.mode == "shadow":
+            return await llm_with_shadow(
+                routed, lambda: self._llm_verdict(cp, state), compare
+            )
+        return await router_or_llm(
+            routed,
+            lambda: self._llm_verdict(cp, state),
+            usable=lambda out: isinstance(out, dict),  # else the LLM call failed
+        )
 
     async def _llm_verdict(
         self, cp: Checkpoint, state: ConversationState
