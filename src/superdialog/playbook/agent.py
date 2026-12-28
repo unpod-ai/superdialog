@@ -578,6 +578,11 @@ class PlaybookAgent:
         #: new step speaks after the cleanup below (see ``_speak_advanced``).
         stale_cut = False
         finishing = 0  # characters spoken past the advance, finishing a sentence
+        #: The Talker waited and answers from the step the Director settled on, so
+        #: the first ``led`` pass-through lines were spoken before its reply.
+        settled = False
+        led = 0
+        spoke_any = False
         try:
             async for chunk in speech:
                 if (
@@ -635,8 +640,22 @@ class PlaybookAgent:
                     # already relies on -- just applied live, per chunk,
                     # instead of only after the fact.
                     break
+                text = chunk.text
+                if text and not chunk.filler and not mark.spoke and quiescent.is_set():
+                    # The steps passed on the way come first: "All set, it is
+                    # booked." and then the goodbye or the next question.
+                    settled = True
+                    lines = [p.strip() for p in pass_through]
+                    own = text.strip()
+                    led = lines.index(own) if own in lines else len(lines)
+                    for line in pass_through[:led]:
+                        mark.spoke = True
+                        yield StreamChunk(text=(" " + line) if spoke_any else line)
+                        spoke_any = True
+                    if led:
+                        text = " " + text.lstrip()
                 talker_chunks.append(chunk)
-                if chunk.text:
+                if text:
                     # GeneratorExit may be thrown here on barge-in: it unwinds
                     # straight to the finally (no task group to exit), so the
                     # foreign-task abort is clean.
@@ -644,7 +663,8 @@ class PlaybookAgent:
                         mark.filler += chunk.text
                     else:
                         mark.spoke = True
-                    yield StreamChunk(text=chunk.text)
+                    spoke_any = True
+                    yield StreamChunk(text=text)
             else:
                 completed_normally = True
         finally:
@@ -680,10 +700,12 @@ class PlaybookAgent:
                 # clean. The new checkpoint's verbatim pass-through is the
                 # authoritative reply. (Live-streamed Talker chunks were
                 # already yielded; that is an accepted streaming limitation.)
+                # A Talker that waited spoke from the new step: nothing is stale.
                 advanced = self.runtime.state.checkpoint_id != entry_cp
                 # Same when it spoke the very line the runtime already logged.
                 suppress = bool(pass_through) and (
-                    advanced or talker_text in [p.strip() for p in pass_through]
+                    (advanced and not settled)
+                    or talker_text in [p.strip() for p in pass_through]
                 )
                 if talker_text and not suppress:
                     # The runtime never sees Talker speech; log it here —
@@ -745,15 +767,15 @@ class PlaybookAgent:
         # A Talker that waited on the Director (hard gate) renders from the
         # ADVANCED state, so on a terminal step it has already streamed the
         # very say_verbatim the runtime also put in pass-through: the caller
-        # heard the goodbye twice. A line the Talker already spoke is not
-        # repeated. Each line that is spoken is separated from what came
-        # before by a space: hosts concatenate chunks, and "…hain" + "Koi
-        # baat nahi…" reached TTS as one glued word "hainKoi".
+        # heard the goodbye twice. A line already spoken, by the Talker or
+        # ahead of it (``led``), is not repeated. Each line that is spoken is
+        # separated from what came before by a space: hosts concatenate chunks,
+        # and "…hain" + "Koi baat nahi…" reached TTS as one glued word "hainKoi".
         already = {
             c.text.strip() for c in talker_chunks if c.text and not c.filler
         }
-        spoke_any = any(c.text for c in talker_chunks)
-        for line in pass_through:
+        spoke_any = spoke_any or any(c.text for c in talker_chunks)
+        for line in pass_through[led:]:
             if line.strip() in already:
                 continue
             mark.spoke = True
@@ -762,9 +784,8 @@ class PlaybookAgent:
         if suppress:
             full = " ".join(pass_through).strip()
         else:
-            full = talker_text
-            if pass_through:
-                full = (talker_text + " " + " ".join(pass_through)).strip()
+            said = [*pass_through[:led], talker_text, *pass_through[led:]]
+            full = " ".join(part for part in said if part).strip()
         if stale_cut and not pass_through and not self.runtime.state.ended:
             # The new step has nothing of its own to pass through (no
             # say_verbatim): without this the caller heard the cut reply and
