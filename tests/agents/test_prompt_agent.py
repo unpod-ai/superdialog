@@ -490,7 +490,8 @@ async def _cancel_while(agent: PromptAgent, gate: asyncio.Event, text: str) -> N
                 pass
 
     task = asyncio.create_task(consume())
-    await gate.wait()
+    async with asyncio.timeout(1):  # the turn may end without setting the gate
+        await gate.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
