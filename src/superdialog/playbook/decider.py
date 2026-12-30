@@ -31,6 +31,7 @@ working on normalized values (dates, times, enums, "none").
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any
@@ -44,6 +45,7 @@ from ..llm.decision import (
     Option,
     unique_id,
 )
+from ..llm.decisions_api import mask_details, mask_numbers
 from ._canon import canonical_json
 from .director import _is_meta_instruction, _last_user_text
 from .models import Checkpoint, InterruptSpec, Playbook, SlotSpec
@@ -143,17 +145,31 @@ class TypedDecider:
     def mode(self) -> str:
         return self._client.mode
 
+    @property
+    def _external(self) -> bool:
+        return getattr(self._client, "external", False)
+
+    def _outgoing(self, text: str, state: ConversationState) -> str:
+        """``text`` as the client may see it: masked if it leaves our systems."""
+        if not self._external:
+            return text
+        return mask_details(text, {k: v.value for k, v in state.slots.items()})
+
     def _state_text(self, pb: Playbook, state: ConversationState) -> str:
         from .render import visible_transcript  # lazy, as in director.py
 
         lines = [f"{m.role}: {m.text}" for m in visible_transcript(pb, state)[-_TRANSCRIPT_TURNS:]]
         known = {k: v.value for k, v in state.slots.items()}
-        if known:
+        if known and self._external:
+            # Readable, not \u-escaped: a Hindi name must be seen to be masked.
+            readable = json.dumps(known, ensure_ascii=False, sort_keys=True, default=str)
+            lines.append(f"[already known] {readable}")
+        elif known:
             lines.append(f"[already known] {canonical_json(known)}")
         if state.tool_results:
             tools = ", ".join(f"{k}: ok={r.ok}" for k, r in state.tool_results.items())
             lines.append(f"[tool results] {tools}")
-        return "\n".join(lines)
+        return self._outgoing("\n".join(lines), state)
 
     async def verdict(
         self,
@@ -204,6 +220,14 @@ class TypedDecider:
         if not extracts and _split_answer(state):
             # Every question is about the latest turn; "Thursday" may be in the one before.
             logger.info("[decision] checkpoint=%s split answer, LLM decides", cp.id)
+            return None
+        if self._external and any(
+            self._outgoing(mask_numbers(o.description), state) != o.description
+            for opts in resolvable.values()
+            for o in opts
+        ):
+            # "Plot 1204 or 1305?" reads "[number] or [number]?" once masked.
+            logger.info("[decision] checkpoint=%s masked items, LLM decides", cp.id)
             return None
 
         jobs: dict[str, Any] = {}
@@ -299,6 +323,7 @@ class TypedDecider:
     async def classify_goodbye(self, gb: InterruptSpec, state: ConversationState) -> bool | None:
         """True/False from the router, None (LLM classifier decides) on doubt."""
         convo = "\n".join(f"{m.role}: {m.text}" for m in state.transcript[-4:])
+        convo = self._outgoing(convo, state)
         try:
             d = await self._client.noul(
                 convo,

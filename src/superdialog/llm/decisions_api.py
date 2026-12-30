@@ -6,7 +6,11 @@ Same surface as :class:`superdialog.llm.decision.DecisionClient` (``choice`` /
 shape: a ``state`` (Gemini: ``input``) plus a map of keyed, typed questions; each
 answer comes back under its key with a probability.
 
-Wire format, as documented (no live request has been made yet):
+What is sent is masked first (:func:`mask_numbers`, :func:`mask_details`): emails,
+long numbers and personal details already collected. A name the caller says for the
+first time is still sent.
+
+Wire format, as documented (Gemini's was confirmed live in Dec 2026):
 
 * Jev: ``POST https://api.us.typesafe.ai/v1/systemone`` (processed only in the
   United States), ``Authorization: Bearer``, model ``jev-1.16.0``.
@@ -39,12 +43,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
 
+from ..observability.observer import redact_slots
 from .decision import (
     _BREAKER_COOLDOWN_S,
     _BREAKER_FAILS,
@@ -97,6 +104,63 @@ DIALECTS: dict[str, _Dialect] = {
 
 _SHARED: dict[tuple[Any, ...], DecisionsApiClient] = {}
 
+# Lengths are bounded so a long unbroken string cannot stall the call.
+_EMAIL = re.compile(r"[^\s@\"']{1,64}@[^\s@\"']{1,255}\.\w+")
+# Four or more digits in a row, as said on a call: "01234 56789", "९८७६", "nine eight
+# double seven", "nau aath saat ek". "10:30" and "5 October" stay readable.
+# ponytail: digit words in English and Hindi only; add a language when it goes live.
+_DIGIT = r"(?:\d|(?<!\w)(?:{})(?!\w))".format(
+    "zero|oh|one|two|three|four|five|six|seven|eight|nine|double|triple"
+    "|shunya|ek|do|teen|char|chaar|panch|paanch|che|chhe|saat|aath|nau"
+    "|शून्य|जीरो|ज़ीरो|एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ|डबल|ट्रिपल"
+)
+_LONG_NUMBER = re.compile(rf"{_DIGIT}(?:[\s,.()+/-]*{_DIGIT}){{3,}}", re.IGNORECASE)
+
+
+def mask_numbers(text: str) -> str:
+    """Replace emails and numbers of four or more digits."""
+    return _LONG_NUMBER.sub("[number]", _EMAIL.sub("[email]", text))
+
+
+def _is_personal(key: str) -> bool:
+    return redact_slots({key: "x"})[key] != "x"
+
+
+def _personal(data: Any, key: str = "") -> Iterator[tuple[str, str]]:
+    """Every personal detail in ``data``, by the rule that keeps them out of traces."""
+    if isinstance(data, dict):
+        inside = _is_personal(key)
+        for k, v in data.items():
+            yield from _personal(v, key if inside else str(k))
+    elif isinstance(data, (list, tuple)):
+        for v in data:
+            yield from _personal(v, key)
+    elif data not in (None, "") and _is_personal(key):
+        yield key, str(data).strip()
+
+
+def mask_details(text: str, known: dict[str, Any]) -> str:
+    """Replace personal details already in ``known`` with their key, "[name]".
+
+    Which keys are personal is :func:`redact_slots`'s rule; add more with
+    ``SUPERDIALOG_REDACT_FIELDS``. Each word of a name is replaced too.
+    """
+    found: dict[str, str] = {}
+    for key, value in _personal(known):
+        words = value.split() if "name" in key.lower() else []
+        for part in [value, *(w for w in words if len(w) > 2)]:
+            if len(part) > 1:
+                found.setdefault(part.casefold(), key)
+    if not found:
+        return text
+    longest_first = sorted(found, key=len, reverse=True)
+    return re.sub(
+        rf"(?<!\w)(?:{'|'.join(map(re.escape, longest_first))})(?!\w)",
+        lambda m: f"[{found.get(m[0].casefold(), 'hidden')}]",
+        text,
+        flags=re.IGNORECASE,
+    )
+
 
 def _probability(value: Any) -> float:
     """``value`` as a probability. Missing, non-numeric, NaN or out of range raises."""
@@ -111,6 +175,7 @@ def _probability(value: Any) -> float:
 
 class DecisionsApiClient:
     supports_extract = False
+    external = True
 
     def __init__(
         self,
@@ -255,9 +320,7 @@ class DecisionsApiClient:
             return self._fixed_http
         loop = asyncio.get_running_loop()
         if self._http is None or self._http_loop is not loop:
-            self._http = httpx.AsyncClient(
-                timeout=self._timeout, limits=HTTP_LIMITS
-            )
+            self._http = httpx.AsyncClient(timeout=self._timeout, limits=HTTP_LIMITS)
             self._http_loop = loop
         return self._http
 
@@ -265,9 +328,11 @@ class DecisionsApiClient:
         """Send one question and return its answer, behind the circuit breaker."""
         if time.monotonic() < self._open_until:
             raise DecisionError("circuit open")
+        # Masked before clipping, which could cut a phone number in two.
+        text = clip_state(mask_numbers(state), self.max_state_chars)
         body = {
             "model": self._model,
-            self._dialect.state_key: clip_state(state, self.max_state_chars),
+            self._dialect.state_key: text,
             "questions": {_QUESTION_KEY: question},
         }
         try:

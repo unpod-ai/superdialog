@@ -35,6 +35,7 @@ from superdialog.llm.decision import (
     router_or_llm,
     unique_id,
 )
+from superdialog.llm.decisions_api import mask_details
 from superdialog.llm.provider import LLMProvider
 from superdialog.machine.criteria import (
     _ROUTER_MAX_LIST_ITEMS,
@@ -147,6 +148,8 @@ class DecisionCriteriaJudge:
             logger.info("[decision] node=%s collects details, LLM decides", node.id)
             return None
         state = _render_state(history, userdata)
+        if getattr(self._client, "external", False):
+            state = mask_details(state, userdata)
         stay = unique_id("stay", {e.id for e in node.edges})
         goal = (node.instruction or node.static_text or node.name)[:400]
         options = [Option(e.id, e.condition or f"go to {e.target_node_id}") for e in node.edges]
