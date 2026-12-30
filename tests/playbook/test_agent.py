@@ -3,6 +3,7 @@
 from typing import AsyncIterator
 
 import anyio
+import pytest
 
 from superdialog.agent import Agent, TurnResult
 from superdialog.playbook import EventLog, PlaybookAgent
@@ -815,10 +816,16 @@ journeys:
 """
 
 
-def _booked_agent(next_step: str, delay: float = 0.0, **kwargs) -> PlaybookAgent:
+def _booked_agent(
+    next_step: str,
+    delay: float = 0.0,
+    tokens: tuple[str, ...] = ("Anything", " else?"),
+    yaml_text: str = _BOOKED_YAML,
+    **kwargs,
+) -> PlaybookAgent:
     return PlaybookAgent(
-        playbook=Playbook.from_yaml(_BOOKED_YAML.replace("NEXT", next_step)),
-        talker_llm=StreamLLM(["Anything", " else?"]),
+        playbook=Playbook.from_yaml(yaml_text.replace("NEXT", next_step)),
+        talker_llm=StreamLLM(list(tokens)),
         director_llm=_SlowDirector(
             {"slots": {}, "advance": "main.confirm", "note": None}, delay
         ),
@@ -909,3 +916,269 @@ async def test_cut_off_during_the_confirmation_the_booking_stands() -> None:
     # The caller heard it: their next words do not undo the step.
     await _spoken(agent, "one more thing")
     assert _agent_lines(agent).count("All set, it is booked.") == 1
+
+
+# -- The call moves on while the confirmation is being said --------------------
+
+
+async def test_a_note_during_the_confirmation_does_not_cost_the_question() -> None:
+    agent = _booked_agent("more", tokens=("Great.", " Anything", " else?"))
+    spoken = []
+    async for chunk in agent.stream_turn("yes, book it"):
+        spoken.append(chunk.text)
+        if chunk.text == "All set, it is booked.":
+            agent.assist("note")
+    said = "All set, it is booked. Great. Anything else?"
+    assert "".join(spoken) == said
+    assert chunk.turn.text == said
+    assert _agent_lines(agent) == ["All set, it is booked.", "Great. Anything else?"]
+
+
+async def test_a_note_before_the_first_token_does_not_cost_the_question() -> None:
+    class Noted(StreamLLM):
+        noted = False
+
+        async def stream(self, messages, **kwargs):
+            if not self.noted:
+                self.noted = True
+                agent.assist("note")
+            async for token in super().stream(messages, **kwargs):
+                yield token
+
+    agent = _booked_agent("more")
+    agent._talker_timer._inner = Noted(["Anything", " else?"])  # type: ignore[attr-defined]
+    spoken = "".join(await _spoken(agent, "yes, book it"))
+    assert spoken == "All set, it is booked. Anything else?"
+
+
+async def test_a_note_during_the_confirmation_does_not_cost_the_goodbye() -> None:
+    agent = _booked_agent("close")
+    spoken = []
+    async for chunk in agent.stream_turn("yes, book it"):
+        spoken.append(chunk.text)
+        if chunk.text == "All set, it is booked.":
+            agent.assist("note")
+    assert "".join(spoken) == "All set, it is booked. Thank you, goodbye."
+    assert _agent_lines(agent) == ["All set, it is booked.", "Thank you, goodbye."]
+
+
+async def test_the_line_of_a_step_the_call_has_left_is_not_spoken() -> None:
+    yaml_text = _BOOKED_YAML.replace(
+        '        guidance: "Ask if they need anything else."\n',
+        '        say_verbatim: "Would you like a receipt?"\n',
+    )
+    agent = _booked_agent("more", yaml_text=yaml_text)
+    spoken = []
+    async for chunk in agent.stream_turn("yes, book it"):
+        spoken.append(chunk.text)
+        if chunk.text == "All set, it is booked.":
+            await agent.runtime.redirect("main.close", "webhook")
+    assert agent.runtime.state.ended
+    # Whoever moved the call speaks the goodbye.
+    assert "".join(spoken) == "All set, it is booked."
+    assert _agent_lines(agent) == ["All set, it is booked.", "Thank you, goodbye."]
+
+
+# -- A line that is said twice in one turn -------------------------------------
+
+
+async def test_a_step_that_comes_back_repeats_its_line_after_the_reason() -> None:
+    yaml_text = """
+persona: "You are a booking assistant."
+journeys:
+  main:
+    checkpoints:
+      - id: ask
+        goal: "Get the date"
+        say_verbatim: "Which date?"
+        advance_when:
+          - {when: "caller gave a date", judge: llm, to: main.confirm}
+      - id: confirm
+        goal: "Say why not"
+        auto: true
+        say_verbatim: "Sorry, that date is full."
+        advance_when:
+          - {when: "said", judge: llm, to: main.ask}
+"""
+    agent = _booked_agent("ask", yaml_text=yaml_text)
+    chunks = [c async for c in agent.stream_turn("Saturday")]
+    said = "Which date? Sorry, that date is full. Which date?"
+    assert "".join(c.text for c in chunks) == said
+    assert chunks[-1].turn.text == said
+    assert _agent_lines(agent) == [
+        "Which date?",
+        "Sorry, that date is full.",
+        "Which date?",
+    ]
+
+
+async def test_a_goodbye_worded_like_an_earlier_line_still_comes_last() -> None:
+    yaml_text = (
+        _BOOKED_YAML.replace("All set, it is booked.", "Thank you.")
+        .replace("Thank you, goodbye.", "Thank you.")
+        .replace("to: main.NEXT", "to: main.booked")
+        .replace(
+            "      - id: more\n",
+            "      - id: booked\n"
+            '        goal: "Say it is booked"\n'
+            "        auto: true\n"
+            '        say_verbatim: "It is booked."\n'
+            "        advance_when:\n"
+            '          - {when: "said", judge: llm, to: main.close}\n'
+            "      - id: more\n",
+        )
+    )
+    agent = _booked_agent("close", yaml_text=yaml_text)
+    chunks = [c async for c in agent.stream_turn("yes, book it")]
+    said = "Thank you. It is booked. Thank you."
+    assert "".join(c.text for c in chunks) == said
+    assert chunks[-1].turn.text == said
+    assert _agent_lines(agent) == ["Thank you.", "It is booked.", "Thank you."]
+
+
+async def test_a_reply_that_begins_with_the_confirmation_does_not_repeat_it() -> None:
+    # ``never_say`` holds the reply back to whole sentences, so its first chunk
+    # can be the very line the runtime has logged.
+    yaml_text = _BOOKED_YAML.replace(
+        '        guidance: "Ask if they need anything else."\n',
+        '        guidance: "Ask if they need anything else."\n'
+        '        never_say: ["refund"]\n',
+    )
+    agent = _booked_agent(
+        "more", yaml_text=yaml_text, tokens=("All set, it is booked.", " Anything else?")
+    )
+    chunks = [c async for c in agent.stream_turn("yes, book it")]
+    said = "All set, it is booked. Anything else?"
+    assert "".join(c.text for c in chunks) == said
+    assert chunks[-1].turn.text == said
+    assert _agent_lines(agent) == ["All set, it is booked.", "Anything else?"]
+
+
+# -- Cut off in a turn of several lines ----------------------------------------
+
+_CUT = "[interrupted by caller]"
+
+
+def _heard_lines(agent: PlaybookAgent) -> list[str]:
+    """What the next verdict reads as the agent's words."""
+    transcript = agent.runtime.state.transcript
+    return [m.text.strip() for m in transcript if m.role == "assistant"]
+
+
+@pytest.mark.parametrize(
+    "heard, confirmation, question",
+    [
+        ("All set, it", f"All set, it {_CUT}", _CUT),
+        ("All set, it is book", f"All set, it is book {_CUT}", _CUT),
+        ("All set, it is booked", "All set, it is booked.", _CUT),
+        ("all set it is booked", "All set, it is booked.", _CUT),
+        ("All set, it is booked.", "All set, it is booked.", _CUT),
+        ("All set, it is booked. Any", "All set, it is booked.", f"Any {_CUT}"),
+        ("All set, it is booked Any", "All set, it is booked.", f"Any {_CUT}"),
+    ],
+)
+async def test_a_question_that_was_not_heard_was_not_asked(
+    heard: str, confirmation: str, question: str
+) -> None:
+    agent = _booked_agent("more")
+    await agent.turn("yes, book it")
+    assert agent.runtime.state.spoke_from_version  # a "yes" would be to the question
+    agent.mark_interrupted(heard)
+    assert _heard_lines(agent) == [confirmation, question]
+    assert agent.runtime.state.spoke_from_version == 0
+
+
+async def test_a_question_that_was_heard_was_asked() -> None:
+    agent = _booked_agent("more")
+    await agent.turn("yes, book it")
+    agent.mark_interrupted("All set, it is booked. Anything else?")
+    assert _heard_lines(agent)[0] == "All set, it is booked."
+    assert agent.runtime.state.spoke_from_version
+
+
+async def test_every_line_after_the_cut_is_unheard() -> None:
+    yaml_text = _BOOKED_YAML.replace("to: main.NEXT", "to: main.text").replace(
+        "      - id: more\n",
+        "      - id: text\n"
+        '        goal: "Say what follows"\n'
+        "        auto: true\n"
+        '        say_verbatim: "A text is on its way."\n'
+        "        advance_when:\n"
+        '          - {when: "said", judge: llm, to: main.more}\n'
+        "      - id: more\n",
+    )
+    agent = _booked_agent("more", yaml_text=yaml_text)
+    await agent.turn("yes, book it")
+    agent.mark_interrupted("All set,")
+    assert _heard_lines(agent) == [f"All set, {_CUT}", _CUT, _CUT]
+
+
+async def test_a_short_line_is_not_taken_for_the_start_of_a_longer_word() -> None:
+    agent = _agent()
+    for line in ("A", "Another day, then?"):
+        agent.runtime.log.append(UtteranceEvent(role="assistant", text=line))
+    agent.mark_interrupted("Another way")
+    assert _heard_lines(agent) == ["A", f"Another way {_CUT}"]
+
+
+_OPENING = "Hi, this is Lumina Spa calling about your massage booking today."
+
+
+def _opening_agent() -> PlaybookAgent:
+    """An agent that opens the call with a fixed line, then asks its question."""
+    yaml_text = f"""
+persona: "You are a booking assistant."
+journeys:
+  main:
+    checkpoints:
+      - id: hello
+        goal: "Greet"
+        auto: true
+        say_verbatim: "{_OPENING}"
+        advance_when:
+          - {{when: "said", judge: llm, to: main.ask}}
+      - id: ask
+        goal: "Agree the booking"
+        guidance: "Ask."
+"""
+    return PlaybookAgent(
+        playbook=Playbook.from_yaml(yaml_text),
+        talker_llm=StreamLLM(["Shall I", " book it?"]),
+        director_llm=CannedLLM(_IDLE_VERDICT),
+        http=FakeHttp([]),
+    )
+
+
+async def test_the_opening_line_is_not_taken_for_the_reply() -> None:
+    agent = _opening_agent()
+    result = await agent.turn("hello?")
+    assert result.text == f"{_OPENING} Shall I book it?"
+    agent.mark_interrupted("Hi, this is Lumina")
+    assert _heard_lines(agent) == [f"Hi, this is Lumina {_CUT}", _CUT]
+    assert agent.runtime.state.spoke_from_version == 0
+
+
+async def test_cut_off_during_the_opening_line_before_any_reply() -> None:
+    agent = _opening_agent()
+    stream = agent.stream_turn("hello?")
+    assert (await stream.__anext__()).text == _OPENING
+    await stream.aclose()
+    agent.mark_interrupted("Hi, this is Lumina")
+    assert _heard_lines(agent) == [f"Hi, this is Lumina {_CUT}"]
+
+
+async def test_the_opening_line_of_an_earlier_turn_is_left_alone() -> None:
+    agent = _opening_agent()
+    await agent.turn("hello?")
+    await agent.turn("who is this?")
+    agent.mark_interrupted("Shall")
+    assert _heard_lines(agent) == [_OPENING, "Shall I book it?", f"Shall {_CUT}"]
+
+
+async def test_a_line_said_outside_a_turn_leaves_the_opening_line_alone() -> None:
+    agent = _opening_agent()
+    await agent.turn("hello?")
+    # Logged by the host, with no reply to it: nothing of this turn to correct.
+    agent.runtime.log.append(UtteranceEvent(role="user", text="hello again"))
+    agent.mark_interrupted("One mo")
+    assert _heard_lines(agent) == [_OPENING, "Shall I book it?"]
