@@ -779,3 +779,133 @@ async def test_advance_mid_reply_logs_what_was_spoken() -> None:
     assert "ownership" not in " ".join(assistant)  # unspoken text never logged
     assert any("Aap kis din office" in t for t in assistant)
     assert "Aap kis din office aa sakte hain?" in result.text
+
+
+# -- What the call has done is said before what comes next ---------------------
+#
+# A step that waits speaks from the step the Director has settled on. The lines of
+# the steps passed on the way were said after it: the caller heard "Goodbye. All
+# set, it is booked." A question asked that way was not in the log either.
+
+_BOOKED_YAML = """
+persona: "You are a booking assistant."
+journeys:
+  main:
+    checkpoints:
+      - id: ask
+        goal: "Agree the booking"
+        guidance: "Read it back."
+        advance_when:
+          - {when: "caller agrees", judge: llm, to: main.confirm}
+      - id: confirm
+        goal: "Confirm"
+        auto: true
+        say_verbatim: "All set, it is booked."
+        advance_when:
+          - {when: "said", judge: llm, to: main.NEXT}
+      - id: more
+        goal: "Anything else"
+        guidance: "Ask if they need anything else."
+        advance_when:
+          - {when: "caller is done", judge: llm, to: main.close}
+      - id: close
+        terminal: true
+        outcome: done
+        say_verbatim: "Thank you, goodbye."
+"""
+
+
+def _booked_agent(next_step: str, delay: float = 0.0, **kwargs) -> PlaybookAgent:
+    return PlaybookAgent(
+        playbook=Playbook.from_yaml(_BOOKED_YAML.replace("NEXT", next_step)),
+        talker_llm=StreamLLM(["Anything", " else?"]),
+        director_llm=_SlowDirector(
+            {"slots": {}, "advance": "main.confirm", "note": None}, delay
+        ),
+        http=FakeHttp([]),
+        barrier_timeout=0.05,
+        **kwargs,
+    )
+
+
+def _agent_lines(agent: PlaybookAgent) -> list[str]:
+    return [
+        e.text
+        for e in agent.runtime.log.events
+        if isinstance(e, UtteranceEvent) and e.role == "assistant"
+    ]
+
+
+async def test_the_confirmation_is_spoken_before_the_goodbye() -> None:
+    agent = _booked_agent("close")
+    chunks = [c async for c in agent.stream_turn("yes, book it")]
+    said = "All set, it is booked. Thank you, goodbye."
+    assert "".join(c.text for c in chunks if c.text) == said
+    assert chunks[-1].turn.text == said
+    assert _agent_lines(agent) == ["All set, it is booked.", "Thank you, goodbye."]
+
+
+async def test_the_confirmation_is_spoken_before_the_next_question() -> None:
+    agent = _booked_agent("more")
+    chunks = [c async for c in agent.stream_turn("yes, book it")]
+    said = "All set, it is booked. Anything else?"
+    assert "".join(c.text for c in chunks if c.text) == said
+    assert chunks[-1].turn.text == said
+    # The question was asked, so the next verdict has to see it.
+    assert _agent_lines(agent) == ["All set, it is booked.", "Anything else?"]
+
+
+async def test_a_filler_still_comes_before_the_confirmation() -> None:
+    from superdialog.playbook.talker import FILLER
+
+    agent = _booked_agent("close", delay=0.2)
+    # Not a bare "yes": that one is settled without the model, so with no wait.
+    spoken = await _spoken(agent, "the massage on Saturday suits me")
+    assert [s.strip() for s in spoken] == [
+        FILLER,
+        "All set, it is booked.",
+        "Thank you, goodbye.",
+    ]
+
+
+async def test_the_confirmation_is_not_glued_to_the_hold_line() -> None:
+    from superdialog.playbook.talker import HOLD_LINE
+
+    agent = _booked_agent("close", delay=0.3, hold_timeout=0.05, extended_timeout=5)
+    spoken = "".join(await _spoken(agent, "the massage on Saturday suits me"))
+    assert f"{HOLD_LINE} All set, it is booked. Thank you, goodbye." in spoken
+
+
+async def test_a_reply_under_way_is_not_broken_into() -> None:
+    # The opening line is still to be said when the Director settles mid-reply.
+    yaml_text = _TWO_STEP_YAML.replace(
+        "      - id: plans\n",
+        "      - id: hello\n"
+        '        goal: "Greet"\n'
+        "        auto: true\n"
+        '        say_verbatim: "Welcome."\n'
+        "        advance_when:\n"
+        '          - {when: "said", judge: llm, to: main.plans}\n'
+        "      - id: plans\n",
+        1,
+    )
+    agent = PlaybookAgent(
+        playbook=Playbook.from_yaml(yaml_text),
+        talker_llm=_ScriptedStreamLLM([_FRESH]),
+        director_llm=_SlowDirector(_IDLE_VERDICT, 0.05),
+        http=FakeHttp([]),
+    )
+    spoken = "".join(await _spoken(agent, "dono plan mein kya farak hai?"))
+    assert "".join(_FRESH) in spoken
+    assert spoken.count("Welcome.") == 1
+
+
+async def test_cut_off_during_the_confirmation_the_booking_stands() -> None:
+    agent = _booked_agent("more")
+    stream = agent.stream_turn("yes, book it")
+    assert (await stream.__anext__()).text == "All set, it is booked."
+    await stream.aclose()
+    assert _agent_lines(agent) == ["All set, it is booked."]  # not the question
+    # The caller heard it: their next words do not undo the step.
+    await _spoken(agent, "one more thing")
+    assert _agent_lines(agent).count("All set, it is booked.") == 1
