@@ -291,7 +291,9 @@ def _known_info(pb: Playbook, state: ConversationState) -> str:
     )
 
 
-def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
+def _system_block(
+    pb: Playbook, state: ConversationState, has_memory: bool = False
+) -> tuple[str, str]:
     ns = template_namespace(pb, state)
     cp = pb.checkpoint(state.checkpoint_id) if state.checkpoint_id else None
     blocks = compose_guidelines(
@@ -457,18 +459,35 @@ def _system_block(pb: Playbook, state: ConversationState) -> tuple[str, str]:
         fact_sources = "Known information, Reference data, or the Knowledge base"
     else:
         fact_sources = "Known information or Reference data"
-    parts.append(
-        f"Only state facts present in {fact_sources}; "
-        "if asked something not there, say you are checking."
-    )
+    if has_memory:
+        # Otherwise this rule would forbid the passages, and contradict their own.
+        parts.append(
+            f"Only state facts present in {fact_sources}, or in the Reference "
+            "passages; if asked something not there, follow the rule given with "
+            "the Reference passages, and if there are none, say you are checking."
+        )
+    else:
+        parts.append(
+            f"Only state facts present in {fact_sources}; "
+            "if asked something not there, say you are checking."
+        )
     return "\n\n".join(p for p in parts if p), cache_prefix
 
 
 def render_view(
-    pb: Playbook, state: ConversationState, token_budget: int = 40000
+    pb: Playbook,
+    state: ConversationState,
+    token_budget: int = 40000,
+    passages: str = "",
+    has_memory: bool = False,
 ) -> RenderedView:
-    """Pack the Talker's view into ``token_budget`` estimated tokens."""
-    system, cache_prefix = _system_block(pb, state)
+    """Pack the Talker's view into ``token_budget`` estimated tokens.
+
+    ``passages``, a memory's block for this turn, goes just before the caller's
+    latest message, on top of the budget: counted in it, it would push out turns
+    that the rolling summary never sees. ``has_memory`` changes the fact rule.
+    """
+    system, cache_prefix = _system_block(pb, state, has_memory)
     used = estimate_tokens(system)
     chat: list[dict[str, str]] = []
     # Recent transcript gets a reserved share of the budget so a large system
@@ -511,6 +530,9 @@ def render_view(
         chat = [{"role": "user", "content": "[start]"}]
     elif chat[0]["role"] != "user":
         chat.insert(0, {"role": "user", "content": "[start]"})
+    if passages:
+        latest = max(i for i, m in enumerate(chat) if m["role"] == "user")
+        chat.insert(latest, {"role": "system", "content": passages})
     # Mark the stable prompt prefix (persona + static guideline block + anchor,
     # all session-constant) so the provider seam can cache it. The private key
     # is stripped (or split into cache blocks) at the provider seam; ``content``
