@@ -572,8 +572,13 @@ class Talker:
         self,
         state: ConversationState,
         director_done: Callable[[], Awaitable[ConversationState]] | None = None,
+        passages: Callable[[], Awaitable[str]] | None = None,
     ) -> AsyncIterator[SpeechChunk]:
         """Stream one spoken turn for ``state``, barriering at hard gates.
+
+        ``passages`` gives a memory's block for this turn. It is awaited only for
+        a reply the model writes, after any fixed line; its absence means the
+        agent has no memory.
 
         ``director_done`` contract:
 
@@ -670,7 +675,15 @@ class Talker:
                 )
             return
 
-        view = render_view(self._pb, state, token_budget=self._budget)
+        # ponytail: a Director that moves on during this wait leaves the reply to
+        # the old step, and the agent cuts it; re-check the step here if that shows.
+        view = render_view(
+            self._pb,
+            state,
+            token_budget=self._budget,
+            passages=await passages() if passages is not None else "",
+            has_memory=passages is not None,
+        )
         # NOTE: a partial stream that fails midway replays from the start on
         # retry — acceptable for v1 (the retry targets connect-time failures;
         # mid-stream resume is a host concern).

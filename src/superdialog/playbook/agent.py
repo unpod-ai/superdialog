@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,10 +25,20 @@ import anyio
 
 from ..agent import TurnResult
 from ..chat_context import ChatContext, ChatMessage, Role
+from ..memory.protocol import (
+    MemoryQuery,
+    MemoryResult,
+    TurnMemory,
+    build_query,
+    passages_block,
+    recall_safely,
+    remember_safely,
+)
 from ..stream import StreamChunk, Turn
 from .compact import compact
 from .director import AnchorMode, CompletesLLM
 from .events import EventLog, SpeechCorrectionEvent, SummaryEvent, UtteranceEvent
+from .lookup_skip import skip_reason
 from .models import Playbook
 from .render import render_view
 from .runtime import PlaybookRuntime
@@ -170,6 +181,10 @@ class PlaybookAgent:
         # G37 slot-evidence anchor: shadow audits anchor_miss, enforce rejects
         # unanchored writes, off disables (see Director._anchor_ok).
         anchor: AnchorMode = "shadow",
+        # An in-process memory, asked once per caller turn beside the Director;
+        # the Talker waits at most ``memory_timeout`` seconds from the turn's start.
+        memory: TurnMemory | None = None,
+        memory_timeout: float = 0.5,
     ) -> None:
         # Offline-eval knob: when True the Talker waits for the Director to
         # settle before speaking on EVERY turn (not just the greeting), so a
@@ -177,6 +192,10 @@ class PlaybookAgent:
         # actually chose. Off in live voice, where the Talker speaks
         # speculatively and only barriers at hard gates.
         self._settle_before_speak = settle_before_speak
+        self._memory = memory
+        self._memory_timeout = memory_timeout
+        #: The last query searched to the end, and what it found.
+        self._last_lookup: tuple[MemoryQuery, MemoryResult | None] | None = None
         self._pb = playbook
         self._director_timer = _LLMTimer(director_llm)
         self._talker_timer = _LLMTimer(talker_llm)
@@ -276,9 +295,9 @@ class PlaybookAgent:
         stamped on the user utterance so the reply adheres to the caller.
         """
         if stream:
-            return self._stream_turn(text, language)
+            return self._reply(text, language)
         final = Turn(text="")
-        async for chunk in self._stream_turn(text, language):
+        async for chunk in self._reply(text, language):
             if chunk.done and chunk.turn is not None:
                 final = chunk.turn
         return TurnResult(text=final.text, metadata=final.metadata)
@@ -290,7 +309,7 @@ class PlaybookAgent:
 
         No ``await`` needed: returns the async iterator directly.
         """
-        return self._stream_turn(text, language)
+        return self._reply(text, language)
 
     def assist(self, text: str) -> None:
         """Push a system-level note into the log; takes effect next turn."""
@@ -450,8 +469,59 @@ class PlaybookAgent:
 
     # ---- internals ------------------------------------------------------------
 
+    def _reply(self, text: str, language: str | None) -> AsyncIterator[StreamChunk]:
+        """One caller turn; with a memory, looked up beside it and remembered."""
+        if self._memory is None:
+            return self._stream_turn(text, language)
+        return self._remembered_turn(self._memory, text, language)
+
+    async def _remembered_turn(
+        self, memory: TurnMemory, text: str, language: str | None
+    ) -> AsyncIterator[StreamChunk]:
+        """``_stream_turn`` with the turn's lookup, and ``memory`` told once."""
+        said = [(e.role, e.text) for e in self.runtime.state.transcript]
+        query = build_query([*said, ("user", text)])
+        last = self._last_lookup
+        reason = skip_reason(query, last[0] if last else None, self._open_slot())
+        lookup: asyncio.Future[MemoryResult | None]
+        if reason is None:
+            lookup = self._start_lookup(memory, query)
+        else:
+            lookup = asyncio.get_running_loop().create_future()
+            lookup.set_result(last[1] if reason == "grew" and last else None)
+        spoken: list[str] = []
+        try:
+            async with aclosing(self._stream_turn(text, language, lookup)) as chunks:
+                async for chunk in chunks:
+                    spoken.append(chunk.text)
+                    yield chunk
+        finally:
+            lookup.cancel()  # does nothing to a finished lookup
+            if reason is None and lookup.done() and not lookup.cancelled():
+                self._last_lookup = (query, lookup.result())
+            # What was handed to the host: less than the reply after a barge-in.
+            remember_safely(memory, text, "".join(spoken).strip())
+
+    def _open_slot(self) -> bool:
+        """The current step still lacks a required detail."""
+        state = self.runtime.state
+        cp = self._pb.checkpoint(state.checkpoint_id) if state.checkpoint_id else None
+        return cp is not None and any(
+            s.required and not state.filled([k], entity=cp.entity)
+            for k, s in cp.slots.items()
+        )
+
+    def _start_lookup(
+        self, memory: TurnMemory, query: MemoryQuery
+    ) -> asyncio.Task[MemoryResult | None]:
+        """Ask ``memory`` now; ``recall_safely`` ends the lookup at the time limit."""
+        return asyncio.create_task(recall_safely(memory, query, self._memory_timeout))
+
     async def _stream_turn(
-        self, text: str, language: str | None = None
+        self,
+        text: str,
+        language: str | None = None,
+        lookup: asyncio.Future[MemoryResult | None] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Talker chunks live, then pass-through, then the done chunk.
 
@@ -573,7 +643,10 @@ class PlaybookAgent:
         speak_state = self.runtime.state
         talker_chunks: list[SpeechChunk] = []
         completed_normally = False
-        speech = self._talker.speak(speak_state, director_done=director_done)
+        passages = _passages_of(lookup)
+        speech = self._talker.speak(
+            speak_state, director_done=director_done, passages=passages
+        )
         #: The Director advanced mid-reply and the stale rest was dropped: the
         #: new step speaks after the cleanup below (see ``_speak_advanced``).
         stale_cut = False
@@ -791,7 +864,8 @@ class PlaybookAgent:
             # say_verbatim): without this the caller heard the cut reply and
             # then silence until he spoke again.
             fresh: list[str] = []
-            async with aclosing(self._speak_advanced(spoke_any, fresh)) as more:
+            more_speech = self._speak_advanced(spoke_any, fresh, passages)
+            async with aclosing(more_speech) as more:
                 async for chunk in more:
                     mark.spoke = mark.spoke or bool(chunk.text)
                     yield chunk
@@ -866,7 +940,10 @@ class PlaybookAgent:
         )
 
     async def _speak_advanced(
-        self, spoke_any: bool, out: list[str]
+        self,
+        spoke_any: bool,
+        out: list[str],
+        passages: Callable[[], Awaitable[str]] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Speak and log one reply from the (advanced) current step.
 
@@ -876,7 +953,7 @@ class PlaybookAgent:
         """
         chunks: list[SpeechChunk] = []
         done = False
-        speech = self._talker.speak(self.runtime.state)
+        speech = self._talker.speak(self.runtime.state, passages=passages)
         try:
             async for chunk in speech:
                 chunks.append(chunk)
@@ -911,7 +988,12 @@ class PlaybookAgent:
         state = self.runtime.state
         self._greeting_checkpoint = state.checkpoint_id
         talker_chunks: list[SpeechChunk] = []
-        async for chunk in self._talker.speak(state):
+        lookup = (
+            None
+            if self._memory is None
+            else self._start_lookup(self._memory, MemoryQuery(kind="greeting"))
+        )
+        async for chunk in self._talker.speak(state, passages=_passages_of(lookup)):
             talker_chunks.append(chunk)
             if chunk.text:
                 yield StreamChunk(text=chunk.text)
@@ -971,6 +1053,20 @@ class PlaybookAgent:
         if state.ended:
             meta["outcome"] = state.outcome
         return meta
+
+
+def _passages_of(
+    lookup: asyncio.Future[MemoryResult | None] | None,
+) -> Callable[[], Awaitable[str]] | None:
+    """What the Talker awaits for a reply: the turn's lookup as a prompt block."""
+    if lookup is None:
+        return None
+
+    async def block() -> str:
+        # Shielded: a reply that stops leaves the lookup to the one after it.
+        return passages_block(await asyncio.shield(lookup))
+
+    return block
 
 
 __all__ = ["PlaybookAgent"]

@@ -799,6 +799,17 @@ async def test_beside_translations_an_own_document_keeps_a_place(
     assert (texts(found)[3] == "The gym is closed.") is (translator is not None)
 
 
+@pytest.mark.parametrize("translator", [None, NoTranslation()])
+async def test_a_passage_in_both_comes_back_once(
+    tmp_path: Path, embedder: FakeEmbedder, translator: NoTranslation | None
+) -> None:
+    # Copies from the two searches have other scores, so they are never equal.
+    build([ROOMS, POOL], tmp_path / "a.zip", embedder=embedder, translator=translator)
+    memory = await indexed(await Memory.open(tmp_path / "a.zip", [POOL], embedder))
+    found = await memory.search("the pool is open")
+    assert sorted(texts(found)) == sorted([ROOMS.text, POOL.text])
+
+
 async def test_a_passage_that_only_its_words_find(tmp_path: Path) -> None:
     # It has no digits, whose sounds are compared too.
     names = map("".join, product("bdghklmnprst", repeat=3))

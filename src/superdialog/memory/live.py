@@ -292,12 +292,16 @@ def _find(
     complete = documents is None or documents.indexed == len(documents.rows)
     own = documents.search(vector, for_words) if documents else []
     found = own + (shared.search(vector, for_words) if shared else [])
-    found = sorted(found, key=lambda passage: passage.score, reverse=True)[:_BEST]
+    # A text in both is found by both, with other scores: only the better copy stays.
+    unique: dict[str, Passage] = {}
+    for passage in sorted(found, key=lambda passage: passage.score, reverse=True):
+        unique.setdefault(passage.text, passage)
+    found = list(unique.values())[:_BEST]
     # With translations, a built memory gains more from words than a call's own
     # documents can, and would often push out all of them. So the best of those keeps
     # a place.
     translated = shared is not None and shared.folder.manifest.translator
-    if translated and own and own[0] not in found:
+    if translated and own and own[0].text not in {passage.text for passage in found}:
         found[-1] = own[0]
     times.append(time.perf_counter())
     return found, complete

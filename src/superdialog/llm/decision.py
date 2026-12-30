@@ -32,7 +32,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
@@ -185,6 +185,8 @@ class DecisionBackend(Protocol):
     # False: ``choice`` cannot return field values, so callers leave any step that
     # collects details to the LLM instead of asking.
     supports_extract: bool
+    # True: the text leaves our own systems, so callers mask known details first.
+    external: bool
 
     @property
     def model(self) -> str: ...
@@ -197,9 +199,14 @@ class DecisionBackend(Protocol):
         question: str,
         options: list[Option],
         extract: dict[str, dict[str, str]] | None = None,
+        *,
+        known: Mapping[str, Any] | None = None,
     ) -> Decision: ...
 
-    async def noul(self, state: str, statement: str) -> Decision: ...
+    # ``known``: details already collected. An external backend masks them.
+    async def noul(
+        self, state: str, statement: str, *, known: Mapping[str, Any] | None = None
+    ) -> Decision: ...
 
 
 # A client that cannot extract acts on a turn only when it is this sure the caller
@@ -336,6 +343,7 @@ def _parse(text: str, with_extract: bool) -> tuple[str, dict[str, Any]]:
 
 class DecisionClient:
     supports_extract = True
+    external = False
 
     def __init__(
         self,
@@ -435,6 +443,8 @@ class DecisionClient:
         question: str,
         options: list[Option],
         extract: dict[str, dict[str, str]] | None = None,
+        *,
+        known: Mapping[str, Any] | None = None,  # our own server: nothing is masked
     ) -> Decision:
         ids = [o.id for o in options]
         if len(set(ids)) != len(ids):
@@ -451,7 +461,9 @@ class DecisionClient:
             raise DecisionError(f"branch {decision.branch!r} not among options {ids}")
         return decision
 
-    async def noul(self, state: str, statement: str) -> Decision:
+    async def noul(
+        self, state: str, statement: str, *, known: Mapping[str, Any] | None = None
+    ) -> Decision:
         # ponytail: the card documents choice input only; noul reuses its
         # {"state", "question"} shape. Verified on a base Gemma-4 by scripts/probe_decisions.py.
         decision = await self._ask(

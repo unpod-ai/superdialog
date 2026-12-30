@@ -6,7 +6,13 @@ Same surface as :class:`superdialog.llm.decision.DecisionClient` (``choice`` /
 shape: a ``state`` (Gemini: ``input``) plus a map of keyed, typed questions; each
 answer comes back under its key with a probability.
 
-Wire format, as documented (no live request has been made yet):
+Everything sent is masked here, in the client (:func:`mask`): the state and the
+question's instructions, for emails, long numbers and the personal details a caller
+passes as ``known``. A name the caller says for the first time is still sent. An
+option's description is sent as it is, so a choice is refused when masking would change
+one; an id masking would change is sent as ``option_<n>``.
+
+Wire format, as documented (Gemini's was confirmed live in Dec 2026):
 
 * Jev: ``POST https://api.us.typesafe.ai/v1/systemone`` (processed only in the
   United States), ``Authorization: Bearer``, model ``jev-1.16.0``.
@@ -37,14 +43,18 @@ Config (env, see :meth:`DecisionsApiClient.from_env`):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
 
+from ..observability.observer import redact_slots
 from .decision import (
     _BREAKER_COOLDOWN_S,
     _BREAKER_FAILS,
@@ -55,6 +65,7 @@ from .decision import (
     Mode,
     Option,
     clip_state,
+    unique_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +108,70 @@ DIALECTS: dict[str, _Dialect] = {
 
 _SHARED: dict[tuple[Any, ...], DecisionsApiClient] = {}
 
+# Lengths are bounded so a long unbroken string cannot stall the call.
+_EMAIL = re.compile(r"[^\s@\"']{1,64}@[^\s@\"']{1,255}\.\w+")
+# Four or more digits in a row, as said on a call: "01234 56789", "९८७६", "nine eight
+# double seven", "nau aath saat ek". "10:30" and "5 October" stay readable.
+# ponytail: digit words in English and Hindi only; add a language when it goes live.
+_DIGIT = r"(?:\d|(?<!\w)(?:{})(?!\w))".format(
+    "zero|oh|one|two|three|four|five|six|seven|eight|nine|double|triple"
+    "|shunya|ek|do|teen|char|chaar|panch|paanch|che|chhe|saat|aath|nau"
+    "|शून्य|जीरो|ज़ीरो|एक|दो|तीन|चार|पांच|पाँच|छह|छः|सात|आठ|नौ|डबल|ट्रिपल"
+)
+_LONG_NUMBER = re.compile(rf"{_DIGIT}(?:[\s,.()+/-]*{_DIGIT}){{3,}}", re.IGNORECASE)
+
+
+def mask_numbers(text: str) -> str:
+    """Replace emails and numbers of four or more digits."""
+    return _LONG_NUMBER.sub("[number]", _EMAIL.sub("[email]", text))
+
+
+def _is_personal(key: str) -> bool:
+    return redact_slots({key: "x"})[key] != "x"
+
+
+def _personal(data: Any, key: str = "") -> Iterator[tuple[str, str]]:
+    """Every personal detail in ``data``, by the rule that keeps them out of traces."""
+    if isinstance(data, dict):
+        inside = _is_personal(key)
+        for k, v in data.items():
+            yield from _personal(v, key if inside else str(k))
+    elif isinstance(data, (list, tuple)):
+        for v in data:
+            yield from _personal(v, key)
+    elif data not in (None, "") and _is_personal(key):
+        yield key, str(data).strip()
+
+
+def mask_details(text: str, known: dict[str, Any]) -> str:
+    """Replace personal details already in ``known`` with their key, "[name]".
+
+    Which keys are personal is :func:`redact_slots`'s rule; add more with
+    ``SUPERDIALOG_REDACT_FIELDS``. Each word of a name is replaced too.
+    """
+    found: dict[str, str] = {}
+    for key, value in _personal(known):
+        words = value.split() if "name" in key.lower() else []
+        # As written in JSON too: a quote or a backslash would hide the value.
+        escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+        for part in [value, escaped, *(w for w in words if len(w) > 2)]:
+            if len(part) > 1:
+                found.setdefault(part.casefold(), key)
+    if not found:
+        return text
+    longest_first = sorted(found, key=len, reverse=True)
+    return re.sub(
+        rf"(?<!\w)(?:{'|'.join(map(re.escape, longest_first))})(?!\w)",
+        lambda m: f"[{found.get(m[0].casefold(), 'hidden')}]",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def mask(text: str, known: Mapping[str, Any] | None = None) -> str:
+    """``text`` as a hosted service may see it: details in ``known``, then numbers."""
+    return mask_numbers(mask_details(text, dict(known or {})))
+
 
 def _probability(value: Any) -> float:
     """``value`` as a probability. Missing, non-numeric, NaN or out of range raises."""
@@ -111,6 +186,7 @@ def _probability(value: Any) -> float:
 
 class DecisionsApiClient:
     supports_extract = False
+    external = True
 
     def __init__(
         self,
@@ -223,6 +299,8 @@ class DecisionsApiClient:
         question: str,
         options: list[Option],
         extract: dict[str, dict[str, str]] | None = None,
+        *,
+        known: Mapping[str, Any] | None = None,
     ) -> Decision:
         ids = [o.id for o in options]
         if len(set(ids)) != len(ids):
@@ -230,23 +308,43 @@ class DecisionsApiClient:
         if extract:
             # Before any request: not a backend failure, so the breaker stays shut.
             raise DecisionError(f"{self.backend} cannot extract fields")
+        if any(mask(o.description, known) != o.description for o in options):
+            # Before any request too: masked, an option no longer says which one it
+            # is. The caller's LLM decides instead.
+            raise DecisionError("an option holds a detail that is masked")
+        # An id the mask would change, such as a booking number, is never sent: it
+        # goes as option_<n> and is read back.
+        names = {
+            o.id: o.id
+            if mask(o.id, known) == o.id
+            else unique_id(f"option_{n}", set(ids))
+            for n, o in enumerate(options, 1)
+        }
         answer = await self._ask(
             state,
             {
                 "type": "choice",
                 "instructions": question,
-                "criteria": {o.id: o.description for o in options},
+                "criteria": {names[o.id]: o.description for o in options},
             },
+            known,
         )
-        branch = answer.get("choice")
-        if not isinstance(branch, str) or branch not in ids:
-            raise DecisionError(f"branch {branch!r} not among options {ids}")
+        sent = answer.get("choice")
+        ids_by_name = {name: id_ for id_, name in names.items()}
+        if not isinstance(sent, str) or sent not in ids_by_name:
+            raise DecisionError(
+                f"branch {sent!r} not among options {list(ids_by_name)}"
+            )
         probs = answer.get("probabilities")
-        prob = _probability(probs.get(branch) if isinstance(probs, dict) else None)
-        return Decision(branch=branch, prob=prob)
+        prob = _probability(probs.get(sent) if isinstance(probs, dict) else None)
+        return Decision(branch=ids_by_name[sent], prob=prob)
 
-    async def noul(self, state: str, statement: str) -> Decision:
-        answer = await self._ask(state, {"type": "noul", "instructions": statement})
+    async def noul(
+        self, state: str, statement: str, *, known: Mapping[str, Any] | None = None
+    ) -> Decision:
+        answer = await self._ask(
+            state, {"type": "noul", "instructions": statement}, known
+        )
         p = _probability(answer.get("noul"))
         return Decision(branch="true" if p >= 0.5 else "false", prob=max(p, 1.0 - p))
 
@@ -255,19 +353,25 @@ class DecisionsApiClient:
             return self._fixed_http
         loop = asyncio.get_running_loop()
         if self._http is None or self._http_loop is not loop:
-            self._http = httpx.AsyncClient(
-                timeout=self._timeout, limits=HTTP_LIMITS
-            )
+            self._http = httpx.AsyncClient(timeout=self._timeout, limits=HTTP_LIMITS)
             self._http_loop = loop
         return self._http
 
-    async def _ask(self, state: str, question: dict[str, Any]) -> dict[str, Any]:
+    async def _ask(
+        self,
+        state: str,
+        question: dict[str, Any],
+        known: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Send one question and return its answer, behind the circuit breaker."""
         if time.monotonic() < self._open_until:
             raise DecisionError("circuit open")
+        # Masked before clipping, which could cut a phone number in two.
+        text = clip_state(mask(state, known), self.max_state_chars)
+        question = {**question, "instructions": mask(question["instructions"], known)}
         body = {
             "model": self._model,
-            self._dialect.state_key: clip_state(state, self.max_state_chars),
+            self._dialect.state_key: text,
             "questions": {_QUESTION_KEY: question},
         }
         try:

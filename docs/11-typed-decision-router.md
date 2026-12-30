@@ -141,6 +141,40 @@ it. A late request still runs to its timeout, so the circuit breaker counts it. 
 late router wins, the LLM call is cancelled and sends no usage event, although the
 provider may charge for its input: usage reports can be too low on those turns.
 
+## Gemma on your own server, for speech and decisions
+
+One OpenAI-compatible server (vLLM) can do both jobs, so no caller text leaves your
+systems:
+
+```python
+from superdialog import DialogMachine
+from superdialog.llm.registry import register_llm_provider
+
+register_llm_provider("own", "https://gemma.internal.example/v1", api_key="...")
+machine = DialogMachine("agent.yaml", llm="custom/own/gemma-4-26b-a4b-it")
+```
+
+```bash
+export DECISION_ROUTER_URL=https://gemma.internal.example/v1   # the same server
+export DECISION_ROUTER_MODEL=gemma-4-26b-a4b-it
+export DECISION_ROUTER_API_KEY=...
+export DECISION_ROUTER_MODE=shadow            # say it: this backend defaults to primary
+unset DECISION_ROUTER_BACKEND SUPERDIALOG_LLM_FALLBACK_MODELS
+```
+
+- With `SUPERDIALOG_LLM_FALLBACK_MODELS` unset, a server that is down fails the turn
+  instead of passing the call to another provider.
+- Text goes to this server unmasked, because it has to read names and dates. Use HTTPS or
+  a private network, and a key.
+- Check `GET /v1/models`: one server can offer the same model under several names, and
+  `root` says which one really runs.
+- It can also read details, so steps that collect them can use it (hosted ones cannot).
+
+First run, 28 Dec 2026, invented text, one request at a time from a laptop: Gemma 4 26B
+answered all 14 sample questions in 100 to 348 ms (median 175). Thirteen were right; the
+other was a "may have changed a detail" that the LLM would have checked. That is far too
+few to put it in control, and it says nothing about speed under load.
+
 ## Hosted backends: TypeSafe Jev and Gemini Decision
 
 `DECISION_ROUTER_BACKEND=jev|gemini` swaps the self-hosted vLLM router for a
@@ -185,10 +219,39 @@ test it with the replay below before switching.
 LLM decides. Choice `prob` is the chosen option's probability. An answer with no
 usable probability is an error, and the LLM decides.
 
-**Before any live call, shadow included:** both modes send the transcript to the
-provider, and nothing here masks it. The data and a budget need approval first. The
-wire format follows the providers' public docs as of Dec 2026; no live request has
-been made.
+**What is masked.** Both modes, shadow included, send the transcript to the provider.
+Before that:
+
+| In the text | Sent as |
+|---|---|
+| email address | `[email]` |
+| four or more digits in a row, also spoken ones in English or Hindi | `[number]` |
+| a personal detail already collected (`name`, `phone`, `address`, `dob`, ...) | its key: `[name]` |
+
+The personal keys are the ones kept out of traces (`redact_slots`). Add your own, for
+example `SUPERDIALOG_REDACT_FIELDS=home_area,company`. If a look-up item holds anything
+the mask hides ("Plot 1204"), the LLM decides that turn.
+
+The hosted client does the masking, on the state and on each question's wording, so a
+new kind of question is masked too. Callers pass the details already collected as
+`known`. A backend of your own is called without `known`, as before. Options are sent
+as they are: a question whose option description the mask would change is not sent and
+the LLM decides, and an option id the mask would change goes as `option_<n>`.
+
+**What is not masked:**
+
+- a name or place the caller says for the first time, in the turn being judged
+- a name spelled or written differently from the stored one (`Asha` and `आशा`)
+- digits spoken in other languages, and numbers said as words ("ninety eight")
+- the names of look-up items, which are sent as options
+
+So some personal data still gets through on live calls. Get the data, the provider's
+terms and a budget approved first, and have a person check any set used offline.
+
+**First live run** (28 Dec 2026, 13 invented questions to Gemini from a laptop): all nine
+answers were right, but they took 2.0 to 3.9 s and four questions got none within 5 s.
+At the default 1.5 s limit the LLM would have decided every turn. Measure from your own
+servers before relying on it. Jev has not been called yet.
 
 ### Offline replay test
 
