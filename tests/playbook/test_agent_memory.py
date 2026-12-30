@@ -84,8 +84,10 @@ async def test_found_passages_go_just_before_the_callers_latest_message() -> Non
 
 
 async def test_a_turn_not_searched_adds_no_passages() -> None:
-    agent, talker = _agent(FakeMemory(result=None))
-    await agent.turn("ok")
+    memory = FakeMemory(result=None)
+    agent, talker = _agent(memory)
+    await agent.turn("my cousin came along")
+    assert len(memory.queries) == 1  # asked, and it chose not to search
     messages = talker.prompts[-1]
     assert [m["role"] for m in messages].count("system") == 1
     assert "follow the rule given with the Reference" in messages[0]["content"]
@@ -152,4 +154,42 @@ async def test_the_greeting_asks_the_memory_for_a_greeting() -> None:
         pass
     await asyncio.sleep(0)
     assert [q.kind for q in memory.queries] == ["greeting"]
+    assert PASSAGE in str(talker.prompts[-1])
+
+
+async def test_an_everyday_answer_to_a_slot_question_is_not_looked_up() -> None:
+    memory = FakeMemory()
+    agent, talker = _agent(memory)
+    await agent.turn("when is the pool open")
+    await agent.turn("ok")  # to "Which city?", while the step still needs details
+    assert [q.text for q in memory.queries] == ["when is the pool open"]
+    assert PASSAGE not in str(talker.prompts[-1])
+
+
+class LateFirstReply(SpyStreamLLM):
+    """The first reply starts late, so the caller can go on before it."""
+
+    def __init__(self) -> None:
+        super().__init__(["Which", " city?"])
+        self.late = True
+
+    async def stream(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+        if self.late:
+            self.late = False
+            await asyncio.sleep(5)
+        async for c in super().stream(messages, **kwargs):
+            yield c
+
+
+async def test_a_turn_that_grew_uses_the_same_passages() -> None:
+    memory = FakeMemory()
+    talker = LateFirstReply()
+    agent, _ = _agent(memory, talker=talker)
+    first = asyncio.create_task(agent.turn("when is the pool"))
+    await asyncio.sleep(0.05)  # the lookup is done; no reply has started
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await agent.turn("open")
+    assert [q.text for q in memory.queries] == ["when is the pool"]
     assert PASSAGE in str(talker.prompts[-1])
