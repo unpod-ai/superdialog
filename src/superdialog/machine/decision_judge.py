@@ -147,6 +147,9 @@ class DecisionCriteriaJudge:
             logger.info("[decision] node=%s collects details, LLM decides", node.id)
             return None
         state = _render_state(history, userdata)
+        # Only a client whose text leaves our systems is given details to mask.
+        external = getattr(self._client, "external", False)
+        masking = {"known": userdata} if external else {}
         stay = unique_id("stay", {e.id for e in node.edges})
         goal = (node.instruction or node.static_text or node.name)[:400]
         options = [Option(e.id, e.condition or f"go to {e.target_node_id}") for e in node.edges]
@@ -154,12 +157,19 @@ class DecisionCriteriaJudge:
         question = f"The assistant is at step '{node.name}'. Which option fits the latest user turn?"
 
         criteria = node.completion_criteria or []
-        calls = [self._client.choice(state, question, options, extract or None)]
-        calls += [self._client.noul(state, c.description) for c in criteria]
+        calls = [
+            self._client.choice(state, question, options, extract or None, **masking)
+        ]
+        calls += [
+            self._client.noul(state, c.description, **masking) for c in criteria
+        ]
         if node.allow_skip and criteria:
             calls.append(
                 self._client.noul(
-                    state, "The user insists on moving on without giving the requested information."
+                    state,
+                    "The user insists on moving on without giving the requested "
+                    "information.",
+                    **masking,
                 )
             )
         answers: list[Decision] = list(await asyncio.gather(*calls))
