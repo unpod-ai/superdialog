@@ -846,7 +846,7 @@ Checked against version 0.4.3 (commit `cab7d4c`).
 | 1. Memory files | Build, translate, zip, unpack, check and open. The embedding function, and the `memory` commands except `search`. No word tables yet | 2, 3, 5, 6, 8, 9, 16, 17 | Speed without word search, which step 0 has shown | Tests pass, and the Different CPUs check passes | Done. Draft pull request #23 |
 | 2. Memory for calls | Lookups, word search, the shared copy, documents passed at call start, and the `search` command | 2 to 8, 17, 22 | Steps 0 and 1 | The speed test passes again, using the real module | Merged into #23 with #24. The speed test missed two goals, see below. The fixes (#28) meet the audio goal on AMD and ARM, and have not run on Intel yet |
 | 3. Prompt agent hook | One lookup per caller turn in `PromptAgent` | 4, 10, 15, 18 | Nothing | Tests pass | Done. Draft pull request #22 |
-| 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Not started |
+| 4. Playbook agent hook | The same in `PlaybookAgent`, then `DialogMachine` and `chat --memory` | 9, 11 to 14, 19, 20 | Steps 2 and 3, and draft pull requests #15 to #19, which change the same files | Tests pass | Superseded by `2026-12-30-playbook-memory-lookup-plan.md` |
 | 5. Release | Documentation and version 0.5.0 | 15, 16, 21 | Steps 1 to 4 | Every goal is met, with the test or measurement recorded | Not started |
 
 Step 3 can ship on its own, because the hook needs none of the search code. Steps 1 and 2
