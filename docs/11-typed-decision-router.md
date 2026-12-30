@@ -234,7 +234,9 @@ the mask hides ("Plot 1204"), the LLM decides that turn.
 
 The hosted client does the masking, on the state and on each question's wording, so a
 new kind of question is masked too. Callers pass the details already collected as
-`known`. A backend of your own is called without `known`, as before.
+`known`. A backend of your own is called without `known`, as before. Options are sent
+as they are: a question whose option description the mask would change is not sent and
+the LLM decides, and an option id the mask would change goes as `option_<n>`.
 
 **What is not masked:**
 

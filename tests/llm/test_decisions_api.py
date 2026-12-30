@@ -421,9 +421,11 @@ async def test_an_unsure_look_up_pick_goes_to_the_llm(p: float, llm_calls: int) 
 
     def answer(body: dict[str, Any]) -> dict[str, Any]:
         options = body["questions"]["decision"]["criteria"]
-        if "course_ddfd8225" in options:
-            return _choice("course_ddfd8225", p)(body)
-        return _choice("main.done", 0.95)(body)
+        # Its id holds digits, so it goes under another name: found by what it says.
+        named = [
+            k for k, said in options.items() if said == "DLF Golf and Country Club"
+        ]
+        return _choice(named[0], p)(body) if named else _choice("main.done", 0.95)(body)
 
     llm = CannedLLM({"advance": None})
     decider = TypedDecider(_api("jev", answer, mode="primary"))
@@ -691,3 +693,37 @@ async def test_a_client_without_known_still_masks_numbers() -> None:
     client = _api("jev", lambda b: {"decision": {"type": "noul", "noul": 0.9}}, sent)
     await client.noul("user: Asha on 01234 56789", "Did the caller give a number?")
     assert _sent_text(sent) == ["user: Asha on [number]"]
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        Option("plot", "Plot 1204"),  # an item from the call
+        Option("mine", "Asha's own booking"),  # a known detail
+    ],
+)
+async def test_an_option_the_mask_would_change_is_never_sent(option: Option) -> None:
+    sent: list[httpx.Request] = []
+    client = _api("jev", _choice("stay", 0.9), sent)
+    with pytest.raises(DecisionError, match="masked"):
+        await client.choice(
+            "user: hi", "Which?", [option, OPTS[1]], known={"name": "Asha"}
+        )
+    assert sent == [] and client._fails == 0  # no request, so the breaker stays shut
+
+
+async def test_an_id_the_mask_would_change_is_sent_as_another_name() -> None:
+    sent: list[httpx.Request] = []
+    client = _api("gemini", _choice("option_1", 0.9), sent)
+    options = [Option("booking_9876543210", "the first booking"), OPTS[1]]
+    d = await client.choice("user: the first", "Which booking?", options)
+    assert (d.branch, d.prob) == ("booking_9876543210", 0.9)
+    assert "9876543210" not in sent[0].content.decode()
+    criteria = json.loads(sent[0].content)["questions"]["decision"]["criteria"]
+    assert criteria == {"option_1": "the first booking", "stay": "anything else"}
+
+
+def test_a_detail_is_masked_as_json_writes_it() -> None:
+    known = {"name": 'Asha "Ash" Rao'}
+    text = f"[already known] {json.dumps(known, ensure_ascii=False)}"
+    assert mask_details(text, known) == '[already known] {"name": "[name]"}'

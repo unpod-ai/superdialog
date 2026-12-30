@@ -8,9 +8,9 @@ answer comes back under its key with a probability.
 
 Everything sent is masked here, in the client (:func:`mask`): the state and the
 question's instructions, for emails, long numbers and the personal details a caller
-passes as ``known``. A name the caller says for the first time is still sent. Option
-descriptions are the author's and are sent as they are: :class:`TypedDecider` does not
-ask when masking would change an option it built from the call.
+passes as ``known``. A name the caller says for the first time is still sent. An
+option's description is sent as it is, so a choice is refused when masking would change
+one; an id masking would change is sent as ``option_<n>``.
 
 Wire format, as documented (Gemini's was confirmed live in Dec 2026):
 
@@ -43,6 +43,7 @@ Config (env, see :meth:`DecisionsApiClient.from_env`):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -64,6 +65,7 @@ from .decision import (
     Mode,
     Option,
     clip_state,
+    unique_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,7 +152,9 @@ def mask_details(text: str, known: dict[str, Any]) -> str:
     found: dict[str, str] = {}
     for key, value in _personal(known):
         words = value.split() if "name" in key.lower() else []
-        for part in [value, *(w for w in words if len(w) > 2)]:
+        # As written in JSON too: a quote or a backslash would hide the value.
+        escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+        for part in [value, escaped, *(w for w in words if len(w) > 2)]:
             if len(part) > 1:
                 found.setdefault(part.casefold(), key)
     if not found:
@@ -304,21 +308,36 @@ class DecisionsApiClient:
         if extract:
             # Before any request: not a backend failure, so the breaker stays shut.
             raise DecisionError(f"{self.backend} cannot extract fields")
+        if any(mask(o.description, known) != o.description for o in options):
+            # Before any request too: masked, an option no longer says which one it
+            # is. The caller's LLM decides instead.
+            raise DecisionError("an option holds a detail that is masked")
+        # An id the mask would change, such as a booking number, is never sent: it
+        # goes as option_<n> and is read back.
+        names = {
+            o.id: o.id
+            if mask(o.id, known) == o.id
+            else unique_id(f"option_{n}", set(ids))
+            for n, o in enumerate(options, 1)
+        }
         answer = await self._ask(
             state,
             {
                 "type": "choice",
                 "instructions": question,
-                "criteria": {o.id: o.description for o in options},
+                "criteria": {names[o.id]: o.description for o in options},
             },
             known,
         )
-        branch = answer.get("choice")
-        if not isinstance(branch, str) or branch not in ids:
-            raise DecisionError(f"branch {branch!r} not among options {ids}")
+        sent = answer.get("choice")
+        ids_by_name = {name: id_ for id_, name in names.items()}
+        if not isinstance(sent, str) or sent not in ids_by_name:
+            raise DecisionError(
+                f"branch {sent!r} not among options {list(ids_by_name)}"
+            )
         probs = answer.get("probabilities")
-        prob = _probability(probs.get(branch) if isinstance(probs, dict) else None)
-        return Decision(branch=branch, prob=prob)
+        prob = _probability(probs.get(sent) if isinstance(probs, dict) else None)
+        return Decision(branch=ids_by_name[sent], prob=prob)
 
     async def noul(
         self, state: str, statement: str, *, known: Mapping[str, Any] | None = None
