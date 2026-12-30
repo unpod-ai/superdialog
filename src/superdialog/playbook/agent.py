@@ -14,8 +14,9 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, cast
@@ -59,12 +60,39 @@ class _TurnMark:
     spoke: bool = False  # any non-filler reply text was handed to the host
     filler: str = ""  # handed to the host, but in no logged line
     over: bool = False  # the turn's cleanup is done
+    #: The opening lines of the call: logged before the caller's line, said after it.
+    opening: list[UtteranceEvent] = field(default_factory=list)
 
 
 def _mid_sentence(chunks: list[SpeechChunk]) -> bool:
     """True when the spoken (non-filler) text stops inside a sentence."""
     text = "".join(c.text for c in chunks if c.text and not c.filler).rstrip()
     return bool(text) and not _SENTENCE_END.search(text[-1])
+
+
+def _letters(text: str) -> str:
+    """``text`` without case, spaces and punctuation, which hosts report differently."""
+    kept = (c for c in text.casefold() if unicodedata.category(c)[0] not in "CPSZ")
+    return "".join(kept)
+
+
+def _heard_after(heard: str, line: str) -> str | None:
+    """What was heard after ``line``: "" when the caller cut in before its end or
+    right at it, None when ``heard`` does not begin with ``line``."""
+    said, wanted = _letters(heard), _letters(line)
+    if wanted.startswith(said):
+        return ""
+    if not wanted or not said.startswith(wanted):
+        return None
+    end, left = 0, len(wanted)
+    while left > 0:
+        left -= len(_letters(heard[end]))
+        end += 1
+    if _letters(heard[end]):
+        return None  # "A" is not the start of "Another"
+    while unicodedata.category(heard[end])[0] in "CPZ":
+        end += 1
+    return heard[end:]
 
 
 def _through_sentence_end(text: str) -> tuple[str, bool]:
@@ -318,10 +346,16 @@ class PlaybookAgent:
         utterance resets the record to full-text-plus-tag (the reverse scan
         reads the original event, not the prior correction) — acceptable
         because the SDK fires one interrupt per utterance.
+
+        A turn may have several lines. The one the caller cut into is truncated,
+        those before it stand, and those after it were not heard at all.
         """
-        lines: list[UtteranceEvent] = []  # this turn's: there may be two
+        mark = self._last_turn
+        lines: list[UtteranceEvent] = []  # this turn's, in the order they were said
         for event in reversed(self.runtime.log.events):
             if isinstance(event, UtteranceEvent) and event.role == "user":
+                if mark is not None and event.version == mark.user_version:
+                    lines = [*mark.opening, *lines]
                 break
             if isinstance(event, UtteranceEvent) and event.role == "assistant":
                 lines.insert(0, event)
@@ -331,28 +365,34 @@ class PlaybookAgent:
             # correcting an older one would corrupt history.
             return
         heard = " ".join((heard_text or "").split())
-        filler = " ".join(self._last_turn.filler.split()) if self._last_turn else ""
+        filler = " ".join(mark.filler.split()) if mark else ""
         if heard.startswith(filler):
-            heard = heard[len(filler) :]
+            heard = heard[len(filler) :].strip()
         elif filler.startswith(heard):
             heard = ""  # nothing of a logged line
-        words = heard.split()
-        if lines[-1].text.split()[: len(words)] == words:
-            lines = lines[-1:]  # the host reports the last line alone
-        for line in lines[:-1]:  # heard before the last line, so not part of it
-            before = line.text.split()
-            if words[: len(before)] == before[: len(words)]:
-                words = words[len(before) :]
-        base = " ".join(words) if heard_text else lines[-1].text
+        last = lines.pop()
+        cut: list[tuple[UtteranceEvent, str]] = []
+        # Unless nobody knows where the cut was, or the host reports the last line
+        # alone: what was heard of the lines before it is no part of it.
+        alone = bool(heard) and _letters(last.text).startswith(_letters(heard))
+        for line in lines if heard_text and not alone else []:
+            rest = _heard_after(heard, line.text)
+            if rest is None:
+                continue
+            if not rest and _letters(heard) != _letters(line.text):
+                cut.append((line, heard))
+            heard = rest
+        cut.append((last, heard if heard_text else last.text))
         # The append bumps log.version, so runtime.state refolds naturally — no
         # explicit cache invalidation needed.
-        self.runtime.log.append(
-            SpeechCorrectionEvent(
-                utterance_version=lines[-1].version,
-                heard_text=f"{base} [interrupted by caller]",
-                prefix_known=bool(heard_text),
+        for line, base in cut:
+            self.runtime.log.append(
+                SpeechCorrectionEvent(
+                    utterance_version=line.version,
+                    heard_text=f"{base} [interrupted by caller]",
+                    prefix_known=bool(heard_text),
+                )
             )
-        )
 
     def apply_memory(self, summary: str) -> None:
         """Seed prior-call context for a returning caller; takes effect next turn.
@@ -472,7 +512,15 @@ class PlaybookAgent:
         An async generator must therefore never ``yield`` inside an anyio
         task group / cancel scope; the background task sidesteps that.
         """
+        before = self.runtime.log.version
         pass_through = await self._ensure_started()
+        opening = [
+            e
+            for e in (self.runtime.log.events if pass_through else [])
+            if e.version > before
+            and isinstance(e, UtteranceEvent)
+            and e.role == "assistant"
+        ]
         await self._rewind_unanswered_fragment()
         # Post-terminal short-circuit: once the session has ended, a further
         # user turn must NOT resurrect the call. Both production Westgate
@@ -497,8 +545,10 @@ class PlaybookAgent:
         self._director_timer.begin_turn()
         self._talker_timer.begin_turn()
         quiescent = anyio.Event()
+        settled_version: int | None = None  # of the state the Director settled on
 
         async def run_director() -> None:
+            nonlocal settled_version
             # Shielded: a barge-in cancels the Talker, never the Director.
             # The shield is task-local to this background task — entered and
             # exited in the same task — so it is safe under a foreign abort.
@@ -522,6 +572,7 @@ class PlaybookAgent:
                         exc_info=True,
                     )
                 finally:
+                    settled_version = self.runtime.state.version
                     quiescent.set()
                 if mark.over:  # the turn was cut off before this landed
                     await self.runtime.check_repairs()
@@ -541,7 +592,11 @@ class PlaybookAgent:
         self.runtime.log.append(
             UtteranceEvent(role="user", text=text, language=language)
         )
-        mark = _TurnMark(user_version=self.runtime.hear(), started=time.monotonic())
+        mark = _TurnMark(
+            user_version=self.runtime.hear(),
+            started=time.monotonic(),
+            opening=opening,
+        )
         self._last_turn = mark
         entry_cp = self.runtime.state.checkpoint_id
 
@@ -582,9 +637,34 @@ class PlaybookAgent:
         #: the first ``led`` pass-through lines were spoken before its reply.
         settled = False
         led = 0
+        #: The last pass-through line, when the Talker's reply begins with it.
+        echoed = ""
         spoke_any = False
         try:
             async for chunk in speech:
+                text = chunk.text
+                begins = bool(text) and not chunk.filler and not mark.spoke
+                if (
+                    begins
+                    and settled_version is not None
+                    and chunk.spoke_from_version >= settled_version
+                ):
+                    # The steps passed on the way come first: "All set, it is
+                    # booked." and then the goodbye or the next question. Only the
+                    # last line can be the one the Talker is about to speak: an
+                    # earlier step may have the same words.
+                    settled = True
+                    lead = len(pass_through)
+                    if lead and pass_through[-1].strip() == text.strip():
+                        lead -= 1
+                    for line in pass_through[:lead]:
+                        led += 1
+                        mark.spoke = True
+                        yield StreamChunk(text=(" " + line) if spoke_any else line)
+                        spoke_any = True
+                    if led:
+                        text = " " + text.lstrip()
+                # Checked after those lines: the call can move on while they are said.
                 if (
                     quiescent.is_set()
                     and chunk.spoke_from_version < self.runtime.state.version
@@ -640,20 +720,9 @@ class PlaybookAgent:
                     # already relies on -- just applied live, per chunk,
                     # instead of only after the fact.
                     break
-                text = chunk.text
-                if text and not chunk.filler and not mark.spoke and quiescent.is_set():
-                    # The steps passed on the way come first: "All set, it is
-                    # booked." and then the goodbye or the next question.
-                    settled = True
-                    lines = [p.strip() for p in pass_through]
-                    own = text.strip()
-                    led = lines.index(own) if own in lines else len(lines)
-                    for line in pass_through[:led]:
-                        mark.spoke = True
-                        yield StreamChunk(text=(" " + line) if spoke_any else line)
-                        spoke_any = True
-                    if led:
-                        text = " " + text.lstrip()
+                if begins and settled and led < len(pass_through):
+                    echoed = chunk.text
+                    led += 1
                 talker_chunks.append(chunk)
                 if text:
                     # GeneratorExit may be thrown here on barge-in: it unwinds
@@ -690,9 +759,9 @@ class PlaybookAgent:
                         await director
                 except (asyncio.CancelledError, anyio.get_cancelled_exc_class()):
                     pass
-                talker_text = "".join(
-                    c.text for c in talker_chunks if not c.filler
-                ).strip()
+                talker_text = "".join(c.text for c in talker_chunks if not c.filler)
+                # The runtime has logged that line already.
+                talker_text = talker_text.removeprefix(echoed).strip()
                 # If the Director advanced the checkpoint this turn AND there
                 # is pass-through, the Talker spoke from the PRE-advance state:
                 # its reply is stale (e.g. re-asking for a slot just filled).
@@ -703,9 +772,10 @@ class PlaybookAgent:
                 # A Talker that waited spoke from the new step: nothing is stale.
                 advanced = self.runtime.state.checkpoint_id != entry_cp
                 # Same when it spoke the very line the runtime already logged.
-                suppress = bool(pass_through) and (
-                    (advanced and not settled)
-                    or talker_text in [p.strip() for p in pass_through]
+                suppress = (
+                    bool(pass_through)
+                    and not settled
+                    and (advanced or talker_text in [p.strip() for p in pass_through])
                 )
                 if talker_text and not suppress:
                     # The runtime never sees Talker speech; log it here —
@@ -786,10 +856,11 @@ class PlaybookAgent:
         else:
             said = [*pass_through[:led], talker_text, *pass_through[led:]]
             full = " ".join(part for part in said if part).strip()
-        if stale_cut and not pass_through and not self.runtime.state.ended:
+        owed = settled or not pass_through
+        if stale_cut and owed and not self.runtime.state.ended:
             # The new step has nothing of its own to pass through (no
-            # say_verbatim): without this the caller heard the cut reply and
-            # then silence until he spoke again.
+            # say_verbatim, or only lines of the steps before it): without this
+            # the caller heard the cut reply and then silence until he spoke again.
             fresh: list[str] = []
             async with aclosing(self._speak_advanced(spoke_any, fresh)) as more:
                 async for chunk in more:
